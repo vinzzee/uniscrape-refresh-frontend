@@ -1,8 +1,8 @@
 """
-UniScrape Backend - main.py v2.0
+UniScrape Backend - main.py v2.1
 Renders JavaScript-heavy university pages using Playwright.
 Returns rendered HTML, visible text, extracted links, program links,
-page stats, and warnings.
+program cards, page stats, and warnings.
 
 Endpoint: POST /render
 """
@@ -14,7 +14,7 @@ from typing import List
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, HttpUrl, Field
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 
@@ -35,7 +35,7 @@ USER_AGENT = (
     "Chrome/124.0.0.0 Safari/537.36"
 )
 
-NAVIGATION_TIMEOUT_MS  = 30_000
+NAVIGATION_TIMEOUT_MS   = 30_000
 NETWORK_IDLE_TIMEOUT_MS = 15_000
 POST_LOAD_WAIT_MS       = 2_000
 POST_SCROLL_WAIT_MS     = 800
@@ -43,8 +43,9 @@ POST_CLICK_WAIT_MS      = 1_500
 
 MAX_LINKS         = 1000
 MAX_PROGRAM_LINKS = 300
+MAX_PROGRAM_CARDS = 300
 
-# Keywords that suggest a link leads to a program or course page
+# Keywords that suggest a link/card leads to a program or course page
 PROGRAM_KEYWORDS = {
     "course", "courses", "programme", "programmes", "program", "programs",
     "undergraduate", "postgraduate", "bachelor", "bachelors", "masters",
@@ -52,6 +53,13 @@ PROGRAM_KEYWORDS = {
     "/ba-", "beng", "phd", "doctorate", "doctoral", "diploma", "certificate",
     "degree", "degrees", "study", "faculty", "school-of", "department",
     "postgrad", "undergrad",
+}
+
+PROGRAM_CARD_KEYWORDS = {
+    "duration", "intake", "start date", "start dates", "study mode", "mode",
+    "delivery", "delivered", "campus", "location", "fees", "fee", "tuition",
+    "entry", "requirements", "qualification", "award", "level", "ucas",
+    "full-time", "part-time", "online", "blended", "on campus", "on-campus",
 }
 
 # Cookie/consent button texts to try clicking
@@ -68,13 +76,22 @@ LOAD_MORE_TEXTS = [
     "more programmes", "more programs",
 ]
 
+# Buttons/tabs/accordions that may reveal details inside program cards
+DETAIL_REVEAL_TEXTS = [
+    "details", "course details", "programme details", "program details",
+    "overview", "course overview", "key information", "key info",
+    "entry requirements", "fees", "tuition", "intakes", "dates",
+    "duration", "study mode", "delivery", "show details", "more details",
+    "read more", "learn more",
+]
+
 
 # ---------------------------------------------------------------------------
 # Playwright browser lifecycle
 # ---------------------------------------------------------------------------
 
 _playwright = None
-_browser    = None
+_browser = None
 
 
 @asynccontextmanager
@@ -104,7 +121,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape Render API",
     description="Renders university pages with Playwright and returns structured extraction data.",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -131,11 +148,19 @@ class RenderLink(BaseModel):
     title: str = ""
 
 
+class ProgramCard(BaseModel):
+    title: str = ""
+    url: str = ""
+    text: str = ""
+    source: str = ""
+
+
 class RenderStats(BaseModel):
     htmlLength: int
     textLength: int
     linkCount: int
     programLinkCount: int
+    programCardCount: int
     renderTimeMs: int
 
 
@@ -143,10 +168,11 @@ class RenderResponse(BaseModel):
     url: str
     html: str
     text: str = ""
-    links: List[RenderLink] = []
-    programLinks: List[RenderLink] = []
+    links: List[RenderLink] = Field(default_factory=list)
+    programLinks: List[RenderLink] = Field(default_factory=list)
+    programCards: List[ProgramCard] = Field(default_factory=list)
     stats: RenderStats
-    warnings: List[str] = []
+    warnings: List[str] = Field(default_factory=list)
     source: str = "playwright"
 
 
@@ -161,12 +187,11 @@ async def dismiss_cookie_banners(page) -> None:
     """
     for text in COOKIE_BUTTON_TEXTS:
         try:
-            # Look for visible buttons or links whose text matches
             locator = page.get_by_role("button", name=text, exact=False)
             if await locator.first.is_visible(timeout=1000):
                 await locator.first.click(timeout=2000)
                 await asyncio.sleep(0.5)
-                return  # One successful dismiss is enough
+                return
         except Exception:
             pass
 
@@ -180,22 +205,37 @@ async def dismiss_cookie_banners(page) -> None:
             pass
 
 
-async def auto_scroll(page, max_scrolls: int = 8, delay_ms: int = 500) -> None:
+async def auto_scroll(page, max_scrolls: int = 10, delay_ms: int = 500) -> None:
     """
     Scroll down gradually to trigger lazy-loaded content.
     Stops early if the page height stops growing.
     """
     previous_height = 0
+    stable_rounds = 0
+
     for _ in range(max_scrolls):
         try:
             current_height = await page.evaluate("document.body.scrollHeight")
+
             if current_height == previous_height:
-                break  # Page stopped growing - no more lazy content
+                stable_rounds += 1
+            else:
+                stable_rounds = 0
+
+            if stable_rounds >= 2:
+                break
+
             previous_height = current_height
             await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             await asyncio.sleep(delay_ms / 1000)
         except Exception:
             break
+
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+        await asyncio.sleep(0.3)
+    except Exception:
+        pass
 
 
 async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = None) -> None:
@@ -205,11 +245,11 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
     if warnings is None:
         warnings = []
 
-    clicked = 0
     found_any = False
 
     for _ in range(max_clicks):
         clicked_this_round = False
+
         for text in LOAD_MORE_TEXTS:
             try:
                 locator = page.get_by_role("button", name=text, exact=False)
@@ -217,7 +257,6 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
                     found_any = True
                     await locator.first.click(timeout=2000)
                     await asyncio.sleep(POST_CLICK_WAIT_MS / 1000)
-                    clicked += 1
                     clicked_this_round = True
                     break
             except Exception:
@@ -229,17 +268,100 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
                     found_any = True
                     await locator.first.click(timeout=2000)
                     await asyncio.sleep(POST_CLICK_WAIT_MS / 1000)
-                    clicked += 1
                     clicked_this_round = True
                     break
             except Exception:
                 pass
 
         if not clicked_this_round:
-            break  # No more load-more buttons visible
+            break
 
     if not found_any:
         warnings.append("Load-more interaction failed or not found.")
+
+
+async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = None) -> None:
+    """
+    Try to reveal hidden detail sections, tabs, accordions, and <details> blocks
+    without navigating away from the page.
+    """
+    if warnings is None:
+        warnings = []
+
+    try:
+        await page.evaluate(
+            """
+            () => {
+                document.querySelectorAll('details').forEach(d => d.open = true);
+            }
+            """
+        )
+    except Exception:
+        warnings.append("Could not expand native details elements.")
+
+    clicked = 0
+
+    for text in DETAIL_REVEAL_TEXTS:
+        if clicked >= max_clicks:
+            break
+
+        # Buttons are safer than links because they usually reveal content in-place
+        try:
+            buttons = page.get_by_role("button", name=text, exact=False)
+            count = await buttons.count()
+
+            for i in range(min(count, 8)):
+                if clicked >= max_clicks:
+                    break
+
+                btn = buttons.nth(i)
+                try:
+                    if await btn.is_visible(timeout=500):
+                        await btn.click(timeout=1500)
+                        clicked += 1
+                        await asyncio.sleep(0.25)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    # Generic aria-expanded buttons are often accordions/tabs.
+    try:
+        expanded_count = await page.evaluate(
+            """
+            async () => {
+                const buttons = Array.from(document.querySelectorAll(
+                    'button[aria-expanded="false"], [role="button"][aria-expanded="false"]'
+                ));
+
+                let clicked = 0;
+                for (const b of buttons.slice(0, 40)) {
+                    const text = (b.innerText || b.textContent || '').toLowerCase();
+                    const useful = [
+                        'details', 'overview', 'entry', 'fees', 'tuition', 'duration',
+                        'intake', 'study', 'mode', 'delivery', 'course', 'programme',
+                        'program', 'key information'
+                    ].some(k => text.includes(k));
+
+                    if (!useful && text.length > 40) continue;
+
+                    try {
+                        b.click();
+                        clicked++;
+                        await new Promise(r => setTimeout(r, 150));
+                    } catch (e) {}
+                }
+                return clicked;
+            }
+            """
+        )
+        if expanded_count:
+            clicked += int(expanded_count)
+    except Exception:
+        pass
+
+    if clicked:
+        await asyncio.sleep(1)
 
 
 def is_likely_program_link(link: dict) -> bool:
@@ -250,6 +372,34 @@ def is_likely_program_link(link: dict) -> bool:
     href = (link.get("href") or "").lower()
     combined = text + " " + href
     return any(kw in combined for kw in PROGRAM_KEYWORDS)
+
+
+def clean_card_text(text: str) -> str:
+    """
+    Normalize noisy card text while preserving useful line breaks.
+    """
+    if not text:
+        return ""
+
+    lines = []
+    seen = set()
+
+    for raw_line in text.splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if not line:
+            continue
+        key = line.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(line)
+
+    cleaned = "\n".join(lines).strip()
+
+    if len(cleaned) > 2500:
+        cleaned = cleaned[:2500] + "\n[...card text truncated...]"
+
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -272,10 +422,11 @@ async def render(request: RenderRequest):
     - text: visible page text
     - links: all links on the page
     - programLinks: links likely pointing to program/course pages
+    - programCards: grouped visible program/card blocks with nearby details
     - stats: page size and render timing
     - warnings: issues encountered during rendering
     """
-    url_str  = str(request.url)
+    url_str = str(request.url)
     warnings = []
     start_ms = time.time() * 1000
 
@@ -283,6 +434,7 @@ async def render(request: RenderRequest):
         raise HTTPException(status_code=503, detail="Browser not ready. Try again in a moment.")
 
     context = None
+
     try:
         context = await _browser.new_context(
             user_agent=USER_AGENT,
@@ -291,7 +443,8 @@ async def render(request: RenderRequest):
         )
         page = await context.new_page()
 
-        # Block images, fonts, and media to speed up loading
+        # Block images, fonts, and media to speed up loading.
+        # Do NOT block scripts/XHR/fetch because university listings often load through JS.
         await page.route(
             "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,otf,mp4,mp3,pdf}",
             lambda route: route.abort()
@@ -310,25 +463,31 @@ async def render(request: RenderRequest):
         await dismiss_cookie_banners(page)
 
         # --- Step 4: Auto-scroll to trigger lazy-loaded content ---
-        await auto_scroll(page, max_scrolls=8, delay_ms=POST_SCROLL_WAIT_MS)
+        await auto_scroll(page, max_scrolls=10, delay_ms=POST_SCROLL_WAIT_MS)
 
         # --- Step 5: Click load-more buttons ---
         await click_load_more_buttons(page, max_clicks=5, warnings=warnings)
 
-        # --- Step 6: Final wait ---
+        # --- Step 6: Expand visible accordions/tabs/details ---
+        await expand_details_and_tabs(page, max_clicks=30, warnings=warnings)
+
+        # --- Step 7: One more scroll after expansions ---
+        await auto_scroll(page, max_scrolls=5, delay_ms=POST_SCROLL_WAIT_MS)
+
+        # --- Step 8: Final wait ---
         await asyncio.sleep(POST_LOAD_WAIT_MS / 1000)
 
-        # --- Step 7: Extract HTML ---
+        # --- Step 9: Extract HTML ---
         html = await page.content()
 
-        # --- Step 8: Extract visible text ---
+        # --- Step 10: Extract visible text ---
         text = ""
         try:
             text = await page.locator("body").inner_text(timeout=5000)
         except Exception:
             warnings.append("No visible body text extracted.")
 
-        # --- Step 9: Extract all links ---
+        # --- Step 11: Extract all links ---
         raw_links = []
         try:
             raw_links = await page.eval_on_selector_all(
@@ -340,44 +499,248 @@ async def render(request: RenderRequest):
                 })).filter(x => x.text || x.href)"""
             )
         except Exception:
-            pass
+            warnings.append("Could not extract page links.")
 
         # Deduplicate by href and cap
         seen_hrefs = set()
         links = []
+
         for lnk in raw_links:
             href = lnk.get("href", "")
             if href and href in seen_hrefs:
                 continue
             if href:
                 seen_hrefs.add(href)
+
             links.append(RenderLink(**lnk))
+
             if len(links) >= MAX_LINKS:
                 break
 
-        # --- Step 10: Filter program links ---
+        # --- Step 12: Filter program links ---
         program_links = [
             lnk for lnk in links
             if is_likely_program_link({"text": lnk.text, "href": lnk.href})
         ][:MAX_PROGRAM_LINKS]
 
-        # --- Step 11: Build warnings for missing data ---
+        # --- Step 13: Extract likely program cards ---
+        raw_cards = []
+        try:
+            raw_cards = await page.evaluate(
+                """
+                () => {
+                    const programKeywords = [
+                        'course', 'courses', 'programme', 'programmes', 'program', 'programs',
+                        'undergraduate', 'postgraduate', 'bachelor', 'master', 'masters',
+                        'msc', 'ma', 'mba', 'bsc', 'ba', 'beng', 'phd', 'doctorate',
+                        'diploma', 'certificate', 'degree', 'study'
+                    ];
+
+                    const detailKeywords = [
+                        'duration', 'intake', 'start date', 'study mode', 'mode',
+                        'delivery', 'delivered', 'campus', 'location', 'fees', 'fee',
+                        'tuition', 'entry', 'requirements', 'qualification', 'award',
+                        'level', 'full-time', 'part-time', 'online', 'blended', 'on campus',
+                        'on-campus'
+                    ];
+
+                    const badKeywords = [
+                        'cookie', 'privacy', 'newsletter', 'follow us', 'social',
+                        'login', 'sign in', 'menu', 'navigation'
+                    ];
+
+                    const selectors = [
+                        'article',
+                        'li',
+                        '[class*="course"]',
+                        '[class*="program"]',
+                        '[class*="programme"]',
+                        '[class*="card"]',
+                        '[class*="result"]',
+                        '[class*="listing"]',
+                        '[class*="item"]',
+                        '[data-testid*="course"]',
+                        '[data-testid*="program"]',
+                        '[data-testid*="programme"]',
+                        'section',
+                        'div'
+                    ];
+
+                    function norm(s) {
+                        return (s || '').replace(/\\s+/g, ' ').trim();
+                    }
+
+                    function lineText(el) {
+                        return (el.innerText || el.textContent || '').trim();
+                    }
+
+                    function hasAny(text, keywords) {
+                        const t = text.toLowerCase();
+                        return keywords.some(k => t.includes(k));
+                    }
+
+                    function scoreElement(el) {
+                        const text = lineText(el);
+                        const lower = text.toLowerCase();
+
+                        if (!text || text.length < 30 || text.length > 3500) return -999;
+                        if (hasAny(lower, badKeywords) && !hasAny(lower, programKeywords)) return -100;
+
+                        const links = Array.from(el.querySelectorAll('a[href]'));
+                        const headings = Array.from(el.querySelectorAll('h1,h2,h3,h4,h5,h6'));
+                        const detailHits = detailKeywords.filter(k => lower.includes(k)).length;
+                        const programHits = programKeywords.filter(k => lower.includes(k)).length;
+
+                        let score = 0;
+                        score += Math.min(text.length / 50, 35);
+                        score += links.length * 8;
+                        score += headings.length * 8;
+                        score += programHits * 12;
+                        score += detailHits * 18;
+
+                        const classBlob = ((el.id || '') + ' ' + (el.className || '')).toLowerCase();
+                        if (/course|program|programme|card|result|listing|item/.test(classBlob)) score += 25;
+                        if (/footer|header|nav|menu|cookie|modal|banner/.test(classBlob)) score -= 30;
+
+                        return score;
+                    }
+
+                    const nodeSet = new Set();
+
+                    selectors.forEach(sel => {
+                        document.querySelectorAll(sel).forEach(el => nodeSet.add(el));
+                    });
+
+                    const candidates = Array.from(nodeSet)
+                        .map(el => {
+                            const text = lineText(el);
+                            const links = Array.from(el.querySelectorAll('a[href]')).map(a => ({
+                                text: norm(a.innerText || a.textContent || ''),
+                                href: a.href || '',
+                                title: a.title || ''
+                            })).filter(x => x.text || x.href);
+
+                            const headings = Array.from(el.querySelectorAll('h1,h2,h3,h4,h5,h6'))
+                                .map(h => norm(h.innerText || h.textContent || ''))
+                                .filter(Boolean);
+
+                            let title = headings[0] || '';
+                            if (!title && links.length) title = links[0].text || links[0].title || '';
+
+                            const url = links.length ? links[0].href : '';
+
+                            return {
+                                title: norm(title).slice(0, 250),
+                                url,
+                                text,
+                                score: scoreElement(el),
+                                source: ((el.tagName || '').toLowerCase() + (el.className ? '.' + String(el.className).replace(/\\s+/g, '.') : '')).slice(0, 200)
+                            };
+                        })
+                        .filter(c => c.score > 35)
+                        .sort((a, b) => b.score - a.score);
+
+                    const unique = [];
+                    const seen = new Set();
+
+                    for (const c of candidates) {
+                        const titleKey = (c.title || '').toLowerCase();
+                        const textKey = (c.text || '').toLowerCase().slice(0, 250);
+                        const urlKey = (c.url || '').toLowerCase();
+                        const key = urlKey || titleKey || textKey;
+
+                        if (!key || seen.has(key)) continue;
+
+                        // Avoid keeping a huge parent if a more specific child is already present.
+                        const isDuplicateParent = unique.some(u => {
+                            const small = (u.text || '').toLowerCase();
+                            const big = (c.text || '').toLowerCase();
+                            return small.length > 60 && big.length > small.length * 1.8 && big.includes(small);
+                        });
+
+                        if (isDuplicateParent) continue;
+
+                        seen.add(key);
+                        unique.push(c);
+
+                        if (unique.length >= 300) break;
+                    }
+
+                    return unique.map(c => ({
+                        title: c.title,
+                        url: c.url,
+                        text: c.text,
+                        source: c.source
+                    }));
+                }
+                """
+            )
+        except Exception:
+            warnings.append("Could not extract grouped program cards.")
+
+        program_cards = []
+        seen_card_keys = set()
+
+        for card in raw_cards:
+            title = (card.get("title") or "").strip()
+            url = (card.get("url") or "").strip()
+            card_text = clean_card_text(card.get("text") or "")
+            source = (card.get("source") or "").strip()
+
+            if not card_text:
+                continue
+
+            blob = (title + " " + url + " " + card_text).lower()
+
+            has_program_signal = any(kw in blob for kw in PROGRAM_KEYWORDS)
+            has_detail_signal = any(kw in blob for kw in PROGRAM_CARD_KEYWORDS)
+
+            if not has_program_signal:
+                continue
+
+            # Prefer cards that contain actual attached details, but allow title/url-only cards if useful.
+            if not has_detail_signal and len(card_text) < 80:
+                continue
+
+            key = (url or title or card_text[:120]).lower()
+            if key in seen_card_keys:
+                continue
+
+            seen_card_keys.add(key)
+
+            program_cards.append(
+                ProgramCard(
+                    title=title,
+                    url=url,
+                    text=card_text,
+                    source=source,
+                )
+            )
+
+            if len(program_cards) >= MAX_PROGRAM_CARDS:
+                break
+
+        # --- Step 14: Build warnings for missing data ---
         if not text.strip():
             warnings.append("No visible body text extracted.")
         if len(links) < 5:
             warnings.append("Very few links found after rendering.")
         if not program_links:
             warnings.append("No likely program links found.")
+        if not program_cards:
+            warnings.append("No grouped program cards found.")
         if len(html) < 2000:
             warnings.append("Rendered HTML is short; page may not have fully loaded.")
 
-        # --- Step 12: Stats ---
+        # --- Step 15: Stats ---
         render_time_ms = int(time.time() * 1000 - start_ms)
+
         stats = RenderStats(
             htmlLength=len(html),
             textLength=len(text),
             linkCount=len(links),
             programLinkCount=len(program_links),
+            programCardCount=len(program_cards),
             renderTimeMs=render_time_ms,
         )
 
@@ -387,6 +750,7 @@ async def render(request: RenderRequest):
             text=text,
             links=links,
             programLinks=program_links,
+            programCards=program_cards,
             stats=stats,
             warnings=warnings,
             source="playwright",
