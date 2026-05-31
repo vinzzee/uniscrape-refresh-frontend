@@ -1,8 +1,8 @@
 """
-UniScrape Backend - main.py v2.1
+UniScrape Backend - main.py v2.2
 Renders JavaScript-heavy university pages using Playwright.
 Returns rendered HTML, visible text, extracted links, program links,
-program cards, page stats, and warnings.
+stricter program cards, page stats, and warnings.
 
 Endpoint: POST /render
 """
@@ -14,7 +14,7 @@ from typing import List
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, HttpUrl, Field
+from pydantic import BaseModel, Field, HttpUrl
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 
@@ -35,13 +35,13 @@ USER_AGENT = (
     "Chrome/124.0.0.0 Safari/537.36"
 )
 
-NAVIGATION_TIMEOUT_MS   = 30_000
+NAVIGATION_TIMEOUT_MS = 30_000
 NETWORK_IDLE_TIMEOUT_MS = 15_000
-POST_LOAD_WAIT_MS       = 2_000
-POST_SCROLL_WAIT_MS     = 800
-POST_CLICK_WAIT_MS      = 1_500
+POST_LOAD_WAIT_MS = 2_000
+POST_SCROLL_WAIT_MS = 800
+POST_CLICK_WAIT_MS = 1_500
 
-MAX_LINKS         = 1000
+MAX_LINKS = 1000
 MAX_PROGRAM_LINKS = 300
 MAX_PROGRAM_CARDS = 300
 
@@ -60,6 +60,17 @@ PROGRAM_CARD_KEYWORDS = {
     "delivery", "delivered", "campus", "location", "fees", "fee", "tuition",
     "entry", "requirements", "qualification", "award", "level", "ucas",
     "full-time", "part-time", "online", "blended", "on campus", "on-campus",
+}
+
+STRONG_PROGRAM_TITLE_KEYWORDS = {
+    "ba ", "bsc", "ma ", "msc", "mba", "phd", "beng", "llb", "hnd", "hnc",
+    "bachelor", "master", "diploma", "certificate", "foundation", "degree",
+}
+
+GENERIC_REJECT_KEYWORDS = {
+    "portfolio", "what is a portfolio", "why is a portfolio important",
+    "interview process", "cookie", "privacy", "newsletter", "follow us",
+    "social media", "login", "sign in", "menu", "navigation",
 }
 
 # Cookie/consent button texts to try clicking
@@ -121,7 +132,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape Render API",
     description="Renders university pages with Playwright and returns structured extraction data.",
-    version="2.1.0",
+    version="2.2.0",
     lifespan=lifespan,
 )
 
@@ -283,7 +294,7 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
 async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = None) -> None:
     """
     Try to reveal hidden detail sections, tabs, accordions, and <details> blocks
-    without navigating away from the page.
+    without intentionally navigating away from the page.
     """
     if warnings is None:
         warnings = []
@@ -305,7 +316,6 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
         if clicked >= max_clicks:
             break
 
-        # Buttons are safer than links because they usually reveal content in-place
         try:
             buttons = page.get_by_role("button", name=text, exact=False)
             count = await buttons.count()
@@ -325,7 +335,6 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
         except Exception:
             pass
 
-    # Generic aria-expanded buttons are often accordions/tabs.
     try:
         expanded_count = await page.evaluate(
             """
@@ -337,6 +346,7 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
                 let clicked = 0;
                 for (const b of buttons.slice(0, 40)) {
                     const text = (b.innerText || b.textContent || '').toLowerCase();
+
                     const useful = [
                         'details', 'overview', 'entry', 'fees', 'tuition', 'duration',
                         'intake', 'study', 'mode', 'delivery', 'course', 'programme',
@@ -351,6 +361,7 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
                         await new Promise(r => setTimeout(r, 150));
                     } catch (e) {}
                 }
+
                 return clicked;
             }
             """
@@ -362,6 +373,11 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
 
     if clicked:
         await asyncio.sleep(1)
+
+
+def has_any_keyword(text: str, keywords: set[str]) -> bool:
+    lower = (text or "").lower()
+    return any(kw in lower for kw in keywords)
 
 
 def is_likely_program_link(link: dict) -> bool:
@@ -388,9 +404,11 @@ def clean_card_text(text: str) -> str:
         line = " ".join(raw_line.split()).strip()
         if not line:
             continue
+
         key = line.lower()
         if key in seen:
             continue
+
         seen.add(key)
         lines.append(line)
 
@@ -400,6 +418,70 @@ def clean_card_text(text: str) -> str:
         cleaned = cleaned[:2500] + "\n[...card text truncated...]"
 
     return cleaned
+
+
+def is_strong_program_title(title: str) -> bool:
+    """
+    Checks whether the detected title looks like an actual academic program title.
+    """
+    if not title:
+        return False
+
+    lower = title.lower()
+
+    if len(title.strip()) < 3:
+        return False
+
+    if len(title.strip()) > 180:
+        return False
+
+    if has_any_keyword(lower, GENERIC_REJECT_KEYWORDS):
+        return False
+
+    return has_any_keyword(lower, STRONG_PROGRAM_TITLE_KEYWORDS) or has_any_keyword(lower, PROGRAM_KEYWORDS)
+
+
+def should_keep_program_card(title: str, url: str, card_text: str) -> bool:
+    """
+    Strict filter for grouped program cards.
+
+    Keeps only blocks that have a title or URL and look like real program cards.
+    Rejects generic content blocks such as portfolio advice, admissions text,
+    cookie blocks, navigation containers, etc.
+    """
+    title = (title or "").strip()
+    url = (url or "").strip()
+    card_text = (card_text or "").strip()
+
+    if not card_text:
+        return False
+
+    # Important: reject blocks like the LCCA portfolio/admissions content
+    # that have no detected program title and no program URL.
+    if not title and not url:
+        return False
+
+    blob = f"{title} {url} {card_text}".lower()
+
+    if has_any_keyword(blob, GENERIC_REJECT_KEYWORDS):
+        # Allow only if there is still a strong title or program URL.
+        if not is_strong_program_title(title) and not is_likely_program_link({"text": title, "href": url}):
+            return False
+
+    has_program_signal = has_any_keyword(blob, PROGRAM_KEYWORDS)
+    has_detail_signal = has_any_keyword(blob, PROGRAM_CARD_KEYWORDS)
+    has_strong_title = is_strong_program_title(title)
+    has_program_url = is_likely_program_link({"text": title, "href": url})
+
+    if not has_program_signal and not has_program_url and not has_strong_title:
+        return False
+
+    # Prefer cards with actual attached metadata/details.
+    # But allow title/url-only cards only when the title or URL is clearly program-like.
+    if not has_detail_signal and len(card_text) < 120:
+        return has_strong_title or has_program_url
+
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +504,7 @@ async def render(request: RenderRequest):
     - text: visible page text
     - links: all links on the page
     - programLinks: links likely pointing to program/course pages
-    - programCards: grouped visible program/card blocks with nearby details
+    - programCards: stricter grouped visible program/card blocks with nearby details
     - stats: page size and render timing
     - warnings: issues encountered during rendering
     """
@@ -507,8 +589,10 @@ async def render(request: RenderRequest):
 
         for lnk in raw_links:
             href = lnk.get("href", "")
+
             if href and href in seen_hrefs:
                 continue
+
             if href:
                 seen_hrefs.add(href)
 
@@ -523,8 +607,9 @@ async def render(request: RenderRequest):
             if is_likely_program_link({"text": lnk.text, "href": lnk.href})
         ][:MAX_PROGRAM_LINKS]
 
-        # --- Step 13: Extract likely program cards ---
+        # --- Step 13: Extract stricter likely program cards ---
         raw_cards = []
+
         try:
             raw_cards = await page.evaluate(
                 """
@@ -546,7 +631,8 @@ async def render(request: RenderRequest):
 
                     const badKeywords = [
                         'cookie', 'privacy', 'newsletter', 'follow us', 'social',
-                        'login', 'sign in', 'menu', 'navigation'
+                        'login', 'sign in', 'menu', 'navigation', 'portfolio advice',
+                        'what is a portfolio', 'why is a portfolio important'
                     ];
 
                     const selectors = [
@@ -558,12 +644,9 @@ async def render(request: RenderRequest):
                         '[class*="card"]',
                         '[class*="result"]',
                         '[class*="listing"]',
-                        '[class*="item"]',
                         '[data-testid*="course"]',
                         '[data-testid*="program"]',
-                        '[data-testid*="programme"]',
-                        'section',
-                        'div'
+                        '[data-testid*="programme"]'
                     ];
 
                     function norm(s) {
@@ -583,8 +666,8 @@ async def render(request: RenderRequest):
                         const text = lineText(el);
                         const lower = text.toLowerCase();
 
-                        if (!text || text.length < 30 || text.length > 3500) return -999;
-                        if (hasAny(lower, badKeywords) && !hasAny(lower, programKeywords)) return -100;
+                        if (!text || text.length < 30 || text.length > 2200) return -999;
+                        if (hasAny(lower, badKeywords) && !hasAny(lower, programKeywords)) return -200;
 
                         const links = Array.from(el.querySelectorAll('a[href]'));
                         const headings = Array.from(el.querySelectorAll('h1,h2,h3,h4,h5,h6'));
@@ -592,15 +675,19 @@ async def render(request: RenderRequest):
                         const programHits = programKeywords.filter(k => lower.includes(k)).length;
 
                         let score = 0;
-                        score += Math.min(text.length / 50, 35);
-                        score += links.length * 8;
-                        score += headings.length * 8;
-                        score += programHits * 12;
-                        score += detailHits * 18;
+                        score += Math.min(text.length / 60, 25);
+                        score += links.length * 10;
+                        score += headings.length * 10;
+                        score += programHits * 15;
+                        score += detailHits * 20;
 
                         const classBlob = ((el.id || '') + ' ' + (el.className || '')).toLowerCase();
-                        if (/course|program|programme|card|result|listing|item/.test(classBlob)) score += 25;
-                        if (/footer|header|nav|menu|cookie|modal|banner/.test(classBlob)) score -= 30;
+
+                        if (/course|program|programme|card|result|listing/.test(classBlob)) score += 30;
+                        if (/footer|header|nav|menu|cookie|modal|banner|portfolio/.test(classBlob)) score -= 45;
+
+                        // Strong preference for elements that actually contain links/headings.
+                        if (!links.length && !headings.length) score -= 30;
 
                         return score;
                     }
@@ -614,6 +701,7 @@ async def render(request: RenderRequest):
                     const candidates = Array.from(nodeSet)
                         .map(el => {
                             const text = lineText(el);
+
                             const links = Array.from(el.querySelectorAll('a[href]')).map(a => ({
                                 text: norm(a.innerText || a.textContent || ''),
                                 href: a.href || '',
@@ -625,7 +713,10 @@ async def render(request: RenderRequest):
                                 .filter(Boolean);
 
                             let title = headings[0] || '';
-                            if (!title && links.length) title = links[0].text || links[0].title || '';
+
+                            if (!title && links.length) {
+                                title = links[0].text || links[0].title || '';
+                            }
 
                             const url = links.length ? links[0].href : '';
 
@@ -637,7 +728,7 @@ async def render(request: RenderRequest):
                                 source: ((el.tagName || '').toLowerCase() + (el.className ? '.' + String(el.className).replace(/\\s+/g, '.') : '')).slice(0, 200)
                             };
                         })
-                        .filter(c => c.score > 35)
+                        .filter(c => c.score > 45)
                         .sort((a, b) => b.score - a.score);
 
                     const unique = [];
@@ -651,11 +742,18 @@ async def render(request: RenderRequest):
 
                         if (!key || seen.has(key)) continue;
 
-                        // Avoid keeping a huge parent if a more specific child is already present.
+                        // Reject cards with neither a title nor URL before sending to Python.
+                        if (!c.title && !c.url) continue;
+
                         const isDuplicateParent = unique.some(u => {
                             const small = (u.text || '').toLowerCase();
                             const big = (c.text || '').toLowerCase();
-                            return small.length > 60 && big.length > small.length * 1.8 && big.includes(small);
+
+                            return (
+                                small.length > 80 &&
+                                big.length > small.length * 1.8 &&
+                                big.includes(small)
+                            );
                         });
 
                         if (isDuplicateParent) continue;
@@ -687,22 +785,11 @@ async def render(request: RenderRequest):
             card_text = clean_card_text(card.get("text") or "")
             source = (card.get("source") or "").strip()
 
-            if not card_text:
-                continue
-
-            blob = (title + " " + url + " " + card_text).lower()
-
-            has_program_signal = any(kw in blob for kw in PROGRAM_KEYWORDS)
-            has_detail_signal = any(kw in blob for kw in PROGRAM_CARD_KEYWORDS)
-
-            if not has_program_signal:
-                continue
-
-            # Prefer cards that contain actual attached details, but allow title/url-only cards if useful.
-            if not has_detail_signal and len(card_text) < 80:
+            if not should_keep_program_card(title, url, card_text):
                 continue
 
             key = (url or title or card_text[:120]).lower()
+
             if key in seen_card_keys:
                 continue
 
@@ -723,12 +810,16 @@ async def render(request: RenderRequest):
         # --- Step 14: Build warnings for missing data ---
         if not text.strip():
             warnings.append("No visible body text extracted.")
+
         if len(links) < 5:
             warnings.append("Very few links found after rendering.")
+
         if not program_links:
             warnings.append("No likely program links found.")
+
         if not program_cards:
             warnings.append("No grouped program cards found.")
+
         if len(html) < 2000:
             warnings.append("Rendered HTML is short; page may not have fully loaded.")
 
@@ -761,8 +852,10 @@ async def render(request: RenderRequest):
             status_code=504,
             detail=f"Page load timed out after {NAVIGATION_TIMEOUT_MS // 1000}s: {url_str}",
         )
+
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Render failed: {str(e)}")
+
     finally:
         if context:
             await context.close()
