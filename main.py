@@ -13,8 +13,11 @@ Endpoint: POST /render
 
 import asyncio
 import json
+import os
 import re
 import time
+
+import httpx
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
@@ -23,6 +26,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, HttpUrl
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
+
+# ---------------------------------------------------------------------------
+# Server-side extraction / model configuration
+# ---------------------------------------------------------------------------
+
+SHARED_PASSWORD      = os.environ.get("SHARED_PASSWORD", "")
+OPENROUTER_API_KEY   = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL     = os.environ.get("OPENROUTER_MODEL") or "deepseek/deepseek-chat-v3-0324:free"
+OPENROUTER_URL       = "https://openrouter.ai/api/v1/chat/completions"
+MAX_EXTRACTION_CHARS = 80_000
 
 # ---------------------------------------------------------------------------
 # Config
@@ -166,9 +179,9 @@ async def lifespan(app: FastAPI):
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="UniScrape Render API",
-    description="Renders university pages with Playwright, captures network data, returns structured extraction data.",
-    version="3.0.0",
+    title="UniScrape API",
+    description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
+    version="4.0.0",
     lifespan=lifespan,
 )
 
@@ -244,6 +257,71 @@ class RenderResponse(BaseModel):
     stats:            RenderStats
     warnings:         List[str] = Field(default_factory=list)
     source:           str = "playwright"
+
+
+class ExtractRequest(BaseModel):
+    url: HttpUrl
+    password: str = ""
+    debug: bool = False
+
+
+class ExtractedProgram(BaseModel):
+    name: str = ""
+    url: str = ""
+    level: str = ""
+    department: str = ""
+    faculty: str = ""
+    location: str = ""
+    mode: str = ""
+    duration: str = ""
+    language_of_instruction: str = ""
+    description: str = ""
+    intake_dates: str = ""
+    application_deadline: str = ""
+    fee_international: str = ""
+    fee_domestic: str = ""
+    fee_eu: str = ""
+    fee_state: str = ""
+    fee_out_of_state: str = ""
+    fee_per: str = ""
+    currency: str = ""
+    financial_aid: str = ""
+    scholarship: str = ""
+    scholarship_details: str = ""
+    accreditation: str = ""
+    entry_requirements_general: str = ""
+    entry_requirements_international: str = ""
+    entry_alevel: str = ""
+    entry_ib: str = ""
+    entry_gpa: str = ""
+    entry_sat: str = ""
+    entry_act: str = ""
+    entry_ielts: str = ""
+    entry_toefl: str = ""
+    entry_pte: str = ""
+    entry_duolingo: str = ""
+    entry_cambridge: str = ""
+    entry_other_english: str = ""
+    entry_gre: str = ""
+    entry_gmat: str = ""
+    entry_work_experience: str = ""
+    rec_letter: str = ""
+    personal_statement: str = ""
+    portfolio: str = ""
+    interview: str = ""
+    narrow_subject: str = ""
+    broad_subject: str = ""
+
+
+class ExtractResponse(BaseModel):
+    programs: List[ExtractedProgram] = Field(default_factory=list)
+    programCount: int = 0
+    markdown: str = ""
+    renderStats: Optional[RenderStats] = None
+    warnings: List[str] = Field(default_factory=list)
+    modelUsed: str = ""
+    source: str = ""
+    debug: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +476,292 @@ def normalise_level(raw: str) -> str:
     if any(x in lower for x in ["diploma", "certificate", "hnd", "hnc"]):
         return "Certificate / Diploma"
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Extraction helpers
+# ---------------------------------------------------------------------------
+
+def build_extraction_markdown(render_data: RenderResponse, source_url: str) -> str:
+    """
+    Build extraction markdown from RenderResponse data.
+
+    Priority order:
+    1. Captured APIs with strong signal or extracted program records
+    2. Program cards
+    3. Program links
+    4. Visible rendered text
+    5. Rendered HTML stripped to plain text
+    """
+    parts: list[str] = []
+    parts.append(f"# University program data\n\nSource: {source_url}\n")
+
+    # Priority 1: Captured API data
+    strong_apis = [
+        api for api in render_data.capturedApis
+        if api.hasStrongSignal or api.score >= 30 or api.programCount > 0
+    ]
+    strong_apis.sort(key=lambda api: api.score, reverse=True)
+
+    if strong_apis:
+        parts.append("# Network-captured course API data\n")
+        parts.append("These JSON/text responses were captured by the browser while the page loaded.")
+        parts.append("Treat them as the highest-priority source of programme/course records.\n")
+
+        for i, api in enumerate(strong_apis[:5], start=1):
+            parts.append(f"## Captured API {i}")
+            parts.append(f"Endpoint: {api.endpointUrl}")
+            parts.append(f"Score: {api.score}")
+            parts.append(f"Strong signal: {'yes' if api.hasStrongSignal else 'no'}")
+
+            if api.programs:
+                parts.append(f"\n### Extracted program records ({len(api.programs)} found)\n")
+                for prog in api.programs[:300]:
+                    lines = ["#### Program", f"Name: {prog.name}"]
+                    if prog.level:
+                        lines.append(f"Level: {prog.level}")
+                    if prog.url:
+                        lines.append(f"URL: {prog.url}")
+                    for key, value in (prog.extra or {}).items():
+                        if value:
+                            lines.append(f"{key}: {value}")
+                    parts.append("\n".join(lines))
+            elif api.bodyPreview:
+                parts.append(f"\n### Raw body preview\n```json\n{api.bodyPreview}\n```\n")
+
+    # Priority 2: Program cards
+    if render_data.programCards:
+        card_blocks = ["# Grouped program cards\n"]
+        seen_cards: set[str] = set()
+        for card in render_data.programCards[:300]:
+            key = (card.url or card.title or card.text[:120]).lower()
+            if not key or key in seen_cards:
+                continue
+            seen_cards.add(key)
+            lines = ["## Program card"]
+            if card.title:
+                lines.append(f"Title: {card.title}")
+            if card.url:
+                lines.append(f"URL: {card.url}")
+            if card.text:
+                lines.append("Text:")
+                lines.append(card.text[:2500])
+            card_blocks.append("\n".join(lines))
+        if len(card_blocks) > 1:
+            parts.append("\n\n".join(card_blocks))
+
+    # Priority 3: Program links
+    if render_data.programLinks:
+        link_lines = ["# Likely program links\n"]
+        seen_links: set[str] = set()
+        for link in render_data.programLinks[:300]:
+            key = f"{link.text}|{link.href}".lower()
+            if not link.text or key in seen_links:
+                continue
+            seen_links.add(key)
+            if link.href:
+                link_lines.append(f"- [{link.text}]({link.href})")
+            else:
+                link_lines.append(f"- {link.text}")
+        if len(link_lines) > 1:
+            parts.append("\n".join(link_lines))
+
+    # Priority 4: Visible page text
+    if render_data.text and render_data.text.strip():
+        parts.append("# Rendered visible page text\n")
+        parts.append(render_data.text.strip()[:45_000])
+
+    # Priority 5: Rendered HTML as plain text
+    if render_data.html and render_data.html.strip():
+        plain = re.sub(r"<script[\s\S]*?</script>", " ", render_data.html, flags=re.IGNORECASE)
+        plain = re.sub(r"<style[\s\S]*?</style>", " ", plain, flags=re.IGNORECASE)
+        plain = re.sub(r"<[^>]+>", " ", plain)
+        plain = re.sub(r"\s{2,}", " ", plain).strip()
+        if len(plain) > 500:
+            parts.append("# Rendered page plain text\n")
+            parts.append(plain[:30_000])
+
+    combined = "\n\n".join(part for part in parts if part and part.strip())
+    combined = "\n".join(combined.splitlines())
+
+    if len(combined) > MAX_EXTRACTION_CHARS:
+        combined = combined[:MAX_EXTRACTION_CHARS] + "\n\n[...truncated...]"
+
+    return combined
+
+
+def is_security_challenge_text(text: str) -> bool:
+    """Detect Cloudflare/security challenge pages before sending content to the model."""
+    lower = (text or "").lower()
+    if not lower:
+        return False
+
+    signals = [
+        "performing security verification",
+        "verify you are human",
+        "checking if the site connection is secure",
+        "enable javascript and cookies to continue",
+        "this website uses a security service to protect against malicious bots",
+        "challenges.cloudflare.com",
+        "/cdn-cgi/challenge-platform",
+        "cf-chl",
+        "turnstile",
+        "ray id:",
+        "performance and security by cloudflare",
+    ]
+    return any(signal in lower for signal in signals)
+
+
+def render_data_is_security_challenge(render_data: RenderResponse, markdown: str = "") -> bool:
+    """Check render output and captured responses for bot/security challenge content."""
+    pieces = [
+        markdown,
+        render_data.text,
+        render_data.html,
+        "\n".join(f"{link.text} {link.href}" for link in render_data.links[:50]),
+        "\n".join(f"{api.endpointUrl}\n{api.bodyPreview}" for api in render_data.capturedApis[:10]),
+    ]
+    return is_security_challenge_text("\n".join(p for p in pieces if p))
+
+
+def build_extraction_system_prompt(source_url: str) -> str:
+    return f"""You are a precise university data extraction tool. Extract every academic program from the content provided and return structured data as a JSON array.
+
+The content may come from a rendered university page, captured network API responses, grouped program cards, or a program listing page.
+
+Return ONLY a valid JSON array. No markdown fences, no explanation, no preamble. Start with [ and end with ].
+
+Each object must have exactly these keys. Use "" for any field not found. Never invent data.
+
+"name" - full official program name
+"url" - absolute URL to the program page. Resolve relative paths against {source_url}. Use "" if not found.
+"level" - exactly one of: "Bachelor's" / "Master's" / "PhD / Doctorate" / "Foundation" / "Certificate / Diploma" / "Other"
+  BSc/BA/BEng/BBA/BComm/LLB = Bachelor's
+  MSc/MA/MBA/MEng/MRes/MPhil/LLM/PgDip/PgCert/Postgraduate Diploma/Postgraduate Certificate = Master's
+  PhD/DPhil/DBA/EdD/Doctorate = PhD / Doctorate
+  Foundation Year/Access Course/Pathway = Foundation
+  HND/HNC/Associate Degree/short course/professional certificate = Certificate / Diploma
+"department" - department name if stated, otherwise ""
+"faculty" - faculty or college name if stated, otherwise ""
+"location" - campus city or name if stated. Use "Online" if fully online. Otherwise ""
+"mode" - exactly one of: "On-campus" / "Online" / "Blended" / ""
+  On-campus: in-person, face-to-face, classroom-based, physical classes, campus-based
+  Online: distance learning, distance education, e-learning, fully online, virtual, remote
+  Blended: hybrid, mixed-mode, partially online, flexible
+"duration" - program length if stated (e.g. "3 years", "18 months"), otherwise ""
+"language_of_instruction" - use "English" if confirmed English-medium, otherwise ""
+"description" - official program description only. Exclude: social media, marketing, navigation, cookie notices, calls to apply. Use simple HTML: <strong>, <ul><li>, <ol><li>, <p> only. Use "" if not found.
+"intake_dates" - start months or semesters if stated (e.g. "September", "January / September"), otherwise ""
+"application_deadline" - deadline if stated, otherwise ""
+"fee_international" - international/overseas tuition fee amount only, no currency symbol
+"fee_domestic" - domestic/local/home student fee amount only, no currency symbol
+"fee_eu" - EU student fee if separately stated, otherwise ""
+"fee_state" - in-state fee for US public universities, otherwise ""
+"fee_out_of_state" - out-of-state fee for US public universities, otherwise ""
+"fee_per" - exactly one of: "per year" / "per semester" / "per credit" / "total" / ""
+"currency" - ISO code: £=GBP $=USD €=EUR A$=AUD RM=MYR S$=SGD C$=CAD. Use "" if not found.
+"financial_aid" - use exactly "FINANCIAL_AID_AVAILABLE" if any financial aid, bursary, or grant is mentioned. Otherwise "".
+"scholarship" - "Yes" if scholarships mentioned, "No" if explicitly none, "" if not mentioned
+"scholarship_details" - brief description of scholarships if stated, otherwise ""
+"accreditation" - professional body accreditation if stated (e.g. "AACSB", "ABET"), otherwise ""
+"entry_requirements_general" - general academic entry requirements, otherwise ""
+"entry_requirements_international" - international-specific requirements if separately stated, otherwise ""
+"entry_alevel" - A-level requirements if stated, otherwise ""
+"entry_ib" - IB Diploma score if stated, otherwise ""
+"entry_gpa" - minimum GPA if stated, otherwise ""
+"entry_sat" - SAT score if stated, otherwise ""
+"entry_act" - ACT score if stated, otherwise ""
+"entry_ielts" - IELTS score and component requirements if stated, otherwise ""
+"entry_toefl" - TOEFL score if stated, otherwise ""
+"entry_pte" - PTE Academic score if stated, otherwise ""
+"entry_duolingo" - Duolingo English Test score if stated, otherwise ""
+"entry_cambridge" - Cambridge English qualification if stated, otherwise ""
+"entry_other_english" - other English qualifications if stated, otherwise ""
+"entry_gre" - GRE requirement if stated, otherwise ""
+"entry_gmat" - GMAT requirement if stated, otherwise ""
+"entry_work_experience" - work experience requirement if stated, otherwise ""
+"rec_letter" - "Yes" if references/recommendation letters required, "No" if explicitly not required, "" if not mentioned
+"personal_statement" - "Yes" / "No" / "" same rules
+"portfolio" - "Yes" / "No" / "" same rules
+"interview" - "Yes" / "No" / "" same rules
+"narrow_subject" - leave as ""
+"broad_subject" - leave as ""
+
+Rules:
+- Only extract genuine academic programs. Skip news, events, staff, login, FAQs, social media.
+- Never invent data. If not explicitly on the page, use "".
+- Deduplicate: same name and level = include once.
+- For listing pages where most detail fields are missing: extract the name, URL, and level at minimum. Leave other fields blank. Do not reject a program just because details are missing.
+- Prioritise captured API program records and grouped program cards when present.
+- Return every program found. Do not truncate the list."""
+
+
+async def call_openrouter(markdown: str, source_url: str) -> list[dict]:
+    """
+    Send extraction markdown to OpenRouter and return a parsed program list.
+    Raises ValueError if no programs are found or JSON cannot be parsed.
+    Raises httpx.HTTPStatusError on API errors.
+    """
+    if not OPENROUTER_API_KEY:
+        raise ValueError("OPENROUTER_API_KEY environment variable is not set.")
+
+    system_prompt = build_extraction_system_prompt(source_url)
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        response = await client.post(
+            OPENROUTER_URL,
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "HTTP-Referer": "https://www.uniscrape.com",
+                "X-Title": "UniScrape",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": OPENROUTER_MODEL,
+                "max_tokens": 8192,
+                "temperature": 0.1,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"Extract all academic programs from this content:\n\n{markdown}"},
+                ],
+            },
+        )
+
+        if response.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"OpenRouter returned HTTP {response.status_code}: {response.text[:500]}",
+                request=response.request,
+                response=response,
+            )
+
+    data = response.json()
+    try:
+        raw_text = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError(f"Unexpected OpenRouter response shape: {str(exc)}")
+
+    clean = raw_text.strip()
+    clean = re.sub(r"^```json\s*", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"^```\s*", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"```\s*$", "", clean).strip()
+
+    try:
+        parsed = json.loads(clean)
+        if isinstance(parsed, list):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\[[\s\S]*\]", clean)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    raise ValueError(f"Could not parse model response as JSON array. Raw response (first 500 chars): {raw_text[:500]}")
 
 
 # ---------------------------------------------------------------------------
@@ -559,8 +923,8 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
                 pass
         if not clicked_this_round:
             break
-    if not found_any:
-        warnings.append("Load-more interaction failed or not found.")
+    # No warning if no load-more button exists. That is normal for many pages.
+    # If a button exists and every click fails, the page interaction simply continues.
 
 
 async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = None) -> None:
@@ -1092,3 +1456,120 @@ async def render(request: RenderRequest):
     finally:
         if context:
             await context.close()
+
+
+@app.post("/extract", response_model=ExtractResponse)
+async def extract(request: ExtractRequest):
+    """
+    Full acquisition + extraction pipeline.
+
+    Secured with SHARED_PASSWORD.
+    Uses the existing /render logic to acquire page data, then builds extraction
+    markdown and calls OpenRouter unless debug=True.
+    """
+    url_str = str(request.url)
+
+    if not SHARED_PASSWORD:
+        raise HTTPException(status_code=503, detail="Server not configured: SHARED_PASSWORD not set.")
+
+    if request.password != SHARED_PASSWORD:
+        raise HTTPException(status_code=401, detail="Invalid password.")
+
+    if not OPENROUTER_API_KEY and not request.debug:
+        raise HTTPException(status_code=503, detail="Server not configured: OPENROUTER_API_KEY not set.")
+
+    # Reuse the existing render endpoint logic so /render remains the single
+    # source of truth for page acquisition.
+    render_data = await render(RenderRequest(url=request.url))
+    extraction_markdown = build_extraction_markdown(render_data, url_str)
+
+    warnings = list(render_data.warnings or [])
+
+    if render_data_is_security_challenge(render_data, extraction_markdown):
+        warning = "Rendered page appears to be a Cloudflare/security verification page, not university content."
+        warnings.append(warning)
+
+        if request.debug:
+            return ExtractResponse(
+                programs=[],
+                programCount=0,
+                markdown=extraction_markdown,
+                renderStats=render_data.stats,
+                warnings=warnings,
+                modelUsed=OPENROUTER_MODEL,
+                source="debug - blocked/security challenge detected",
+                debug=True,
+            )
+
+        raise HTTPException(
+            status_code=422,
+            detail=warning + " Run /extract with debug=true to inspect the markdown.",
+        )
+
+    if request.debug:
+        return ExtractResponse(
+            programs=[],
+            programCount=0,
+            markdown=extraction_markdown,
+            renderStats=render_data.stats,
+            warnings=warnings,
+            modelUsed=OPENROUTER_MODEL,
+            source="debug - no model call",
+            debug=True,
+        )
+
+    try:
+        raw_programs = await call_openrouter(extraction_markdown, url_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"OpenRouter request failed: {str(exc)}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Model extraction failed: {str(exc)}")
+
+    validated: list[ExtractedProgram] = []
+    seen: set[tuple[str, str]] = set()
+
+    for item in raw_programs:
+        if not isinstance(item, dict):
+            continue
+
+        name = str(item.get("name", "") or "").strip()
+        if not name:
+            continue
+
+        cleaned = {
+            key: str(value) if value is not None else ""
+            for key, value in item.items()
+            if key in ExtractedProgram.model_fields
+        }
+        cleaned.setdefault("name", name)
+
+        try:
+            program = ExtractedProgram(**cleaned)
+        except Exception:
+            continue
+
+        dedupe_key = (program.name.lower().strip(), program.level.lower().strip())
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        validated.append(program)
+
+    if not validated:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Model returned no valid programs. Markdown length: {len(extraction_markdown)}. Check /extract with debug=true to inspect content.",
+        )
+
+    return ExtractResponse(
+        programs=validated,
+        programCount=len(validated),
+        markdown=extraction_markdown,
+        renderStats=render_data.stats,
+        warnings=warnings,
+        modelUsed=OPENROUTER_MODEL,
+        source="playwright + openrouter",
+        debug=False,
+    )
