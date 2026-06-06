@@ -3026,7 +3026,7 @@ async def extract(request: ExtractRequest):
     # Reuse /render as the single source of truth for acquisition.
     render_data = await render(RenderRequest(url=request.url))
 
-    markdown = build_extraction_markdown(render_data)
+    markdown = build_extraction_markdown(render_data, url_str)
 
     markdown_before_preparser = markdown
     page_type = detect_page_type(markdown_before_preparser, url_str)
