@@ -1,14 +1,5 @@
 """
 UniScrape Backend - main.py v3.0
-Renders JavaScript-heavy university pages using Playwright.
-
-New in v3.0:
-- Network request capture: intercepts XHR/fetch responses during page load
-  to find hidden JSON course/programme APIs
-- Pagination detection and auto-navigation through numbered pages
-- All existing v2.2 behaviour preserved (cards, links, scroll, expand, etc.)
-
-Endpoint: POST /render
 """
 
 import asyncio
@@ -58,7 +49,6 @@ NETWORK_IDLE_TIMEOUT_MS = 15_000
 POST_LOAD_WAIT_MS       = 2_000
 POST_SCROLL_WAIT_MS     = 800
 POST_CLICK_WAIT_MS      = 1_500
-
 MAX_LINKS               = 1000
 MAX_PROGRAM_LINKS       = 300
 MAX_PROGRAM_CARDS       = 300
@@ -765,66 +755,552 @@ def preparse_program_blocks(markdown: str) -> str:
 
     return combined
 
+def strip_detail_page_listing_context(markdown: str) -> str:
+    """
+    Remove listing-only sections from detail-page markdown before sending it to the model.
+
+    This prevents a single programme detail page from returning many programmes just because
+    the page navigation/sidebar contains links to other courses.
+    """
+
+    if not markdown:
+        return markdown
+
+    blocked_headings = {
+        "# grouped program cards",
+        "# likely program links",
+        "# all rendered page links",
+        "# rendered page links",
+        "# program link candidates",
+        "# related program links",
+        "# related programmes",
+        "# related programs",
+        "# related courses",
+    }
+
+    lines = markdown.splitlines()
+    kept = []
+    skipping = False
+
+    for line in lines:
+        normalized = line.strip().lower()
+
+        if normalized.startswith("# "):
+            skipping = normalized in blocked_headings
+            if skipping:
+                continue
+
+        if skipping:
+            continue
+
+        kept.append(line)
+
+    cleaned = "\n".join(kept).replace("\n\n\n\n", "\n\n").strip()
+
+    return cleaned or markdown
+
+def _normalise_for_match(value: str) -> str:
+    import re
+
+    value = str(value or "").lower()
+    value = re.sub(r"https?://", "", value)
+    value = re.sub(r"www\.", "", value)
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    return " ".join(value.split())
+
+
+def _source_slug_keywords(source_url: str) -> list[str]:
+    slug = _last_url_slug(source_url)
+    words = _slug_to_words(slug)
+
+    ignored = {
+        "ba", "bsc", "beng", "bba", "ma", "msc", "mba", "phd", "hons",
+        "honours", "degree", "course", "courses", "program", "programme",
+        "programmes", "with", "and", "in", "of", "the", "for", "a", "an"
+    }
+
+    return [word for word in words if word not in ignored and len(word) >= 3]
+
+
+def enforce_single_program_for_detail_page(
+    programs: list,
+    source_url: str,
+    markdown: str,
+    page_type: str,
+) -> tuple[list, bool]:
+    """
+    If a detail page accidentally returns multiple programmes, keep the best source match.
+
+    Returns:
+    - filtered programs
+    - True if filtering happened
+    """
+
+    if page_type != "detail":
+        return programs, False
+
+    if not isinstance(programs, list) or len(programs) <= 1:
+        return programs, False
+
+    source_norm = _normalise_for_match(source_url)
+    source_path = _normalise_url_path(source_url).rstrip("/")
+    slug_keywords = _source_slug_keywords(source_url)
+    markdown_head = (markdown or "")[:6000].lower()
+
+    def score_program(program: dict) -> int:
+        if not isinstance(program, dict):
+            return -999
+
+        score = 0
+
+        name = str(program.get("name") or "")
+        url = str(program.get("url") or "")
+        name_norm = _normalise_for_match(name)
+        url_norm = _normalise_for_match(url)
+
+        if url:
+            candidate_path = _normalise_url_path(url).rstrip("/")
+            if candidate_path and candidate_path == source_path:
+                score += 120
+            elif source_path and candidate_path and (candidate_path in source_path or source_path in candidate_path):
+                score += 70
+
+        if url_norm and source_norm and (url_norm in source_norm or source_norm in url_norm):
+            score += 60
+
+        if name and name.lower() in markdown_head:
+            score += 50
+
+        if slug_keywords:
+            keyword_hits = sum(1 for keyword in slug_keywords if keyword in name_norm)
+            score += keyword_hits * 15
+
+            if keyword_hits >= max(1, min(3, len(slug_keywords))):
+                score += 40
+
+        # Prefer records with useful detail fields.
+        useful_fields = [
+            "duration",
+            "intake_dates",
+            "fee_international",
+            "fee_domestic",
+            "currency",
+            "entry_requirements_general",
+            "entry_ielts",
+            "description",
+        ]
+
+        for field in useful_fields:
+            if str(program.get(field) or "").strip():
+                score += 3
+
+        return score
+
+    best_program = max(programs, key=score_program)
+
+    return [best_program], True
+
+def _normalise_url_path(url: str) -> str:
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(str(url or ""))
+        path = parsed.path or ""
+    except Exception:
+        path = ""
+
+    path = path.strip().lower()
+    if not path.startswith("/"):
+        path = "/" + path
+
+    return path
+
+
+def _url_path_segments(url: str) -> list[str]:
+    path = _normalise_url_path(url)
+    return [segment for segment in path.strip("/").split("/") if segment]
+
+
+def _last_url_slug(url: str) -> str:
+    segments = _url_path_segments(url)
+    return segments[-1] if segments else ""
+
+
+def _slug_to_words(slug: str) -> list[str]:
+    import re
+
+    slug = str(slug or "").lower()
+    slug = re.sub(r"[^a-z0-9]+", " ", slug)
+    words = [w for w in slug.split() if w]
+    return words
+
+
+def _looks_like_listing_url(url: str) -> bool:
+    from urllib.parse import urlparse, parse_qs
+
+    listing_segments = {
+        "courses",
+        "course",
+        "programs",
+        "programmes",
+        "programme",
+        "undergraduate",
+        "postgraduate",
+        "graduate",
+        "degrees",
+        "degree",
+        "subjects",
+        "subject",
+        "study",
+        "areas",
+        "search",
+        "results",
+        "find-a-course",
+        "course-search",
+        "programme-search",
+        "program-search",
+        "online",
+        "part-time",
+        "full-time",
+    }
+
+    listing_query_keys = {
+        "level",
+        "subject",
+        "subjects",
+        "keyword",
+        "keywords",
+        "query",
+        "q",
+        "search",
+        "page",
+        "type",
+        "location",
+        "mode",
+    }
+
+    try:
+        parsed = urlparse(str(url or ""))
+        path = (parsed.path or "").strip("/").lower()
+        query = parse_qs(parsed.query or "")
+    except Exception:
+        return False
+
+    segments = [s for s in path.split("/") if s]
+
+    if not segments:
+        return False
+
+    # Exact listing roots like /courses/ or /programmes/
+    if len(segments) == 1 and segments[0] in listing_segments:
+        return True
+
+    # URLs with subject/category/search structures are usually listing pages.
+    if any(seg in {"subjects", "subject", "search", "results", "find-a-course", "course-search", "programme-search", "program-search"} for seg in segments):
+        return True
+
+    # Level/category URLs like /courses/undergraduate/ are listing pages.
+    if len(segments) >= 2 and segments[-1] in {
+        "undergraduate",
+        "postgraduate",
+        "graduate",
+        "online",
+        "part-time",
+        "full-time",
+        "foundation",
+        "international",
+        "business",
+        "arts",
+        "design",
+        "engineering",
+        "computing",
+        "law",
+        "health",
+        "education",
+    }:
+        previous = segments[-2]
+        if previous in {"courses", "course", "programs", "programmes", "programme", "study", "subjects", "subject"}:
+            return True
+
+    if any(key.lower() in listing_query_keys for key in query.keys()):
+        return True
+
+    return False
+
+
+def _looks_like_specific_program_slug(url: str) -> bool:
+    import re
+
+    slug = _last_url_slug(url)
+    if not slug:
+        return False
+
+    slug_words = " ".join(_slug_to_words(slug))
+
+    if not slug_words:
+        return False
+
+    generic_listing_slugs = {
+        "courses",
+        "course",
+        "programs",
+        "programmes",
+        "programme",
+        "undergraduate",
+        "postgraduate",
+        "graduate",
+        "subjects",
+        "subject",
+        "search",
+        "results",
+        "online",
+        "part time",
+        "full time",
+        "business",
+        "arts",
+        "design",
+        "engineering",
+        "computing",
+        "law",
+        "health",
+        "education",
+    }
+
+    if slug_words in generic_listing_slugs:
+        return False
+
+    degree_pattern = re.compile(
+        r"\b("
+        r"ba|bsc|beng|meng|bba|bcomm|llb|bed|barch|"
+        r"ma|msc|mba|mres|mphil|llm|pgdip|pgcert|"
+        r"phd|dphil|dba|edd|doctorate|"
+        r"fda|hnd|hnc"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    strong_program_words = {
+        "hons",
+        "honours",
+        "degree",
+        "foundation degree",
+        "top up",
+        "undergraduate degree",
+        "postgraduate degree",
+    }
+
+    if degree_pattern.search(slug_words):
+        return True
+
+    if any(word in slug_words for word in strong_program_words):
+        return True
+
+    # Slugs with 4+ meaningful words under /courses/... are often specific programme pages,
+    # but this is not enough by itself. It must be confirmed by page content later.
+    meaningful_words = [
+        w for w in _slug_to_words(slug)
+        if w not in {"and", "with", "in", "of", "the", "for", "a", "an"}
+    ]
+
+    return len(meaningful_words) >= 4
+
+
+def _count_markdown_program_links(markdown: str) -> int:
+    import re
+
+    text = markdown or ""
+    matches = re.findall(r"^- \[[^\]]+\]\(https?://[^)]+\)", text, flags=re.MULTILINE)
+    if not matches:
+        matches = re.findall(r"\[[^\]]+\]\(https?://[^)]+\)", text)
+
+    programish = 0
+    for match in matches:
+        lower = match.lower()
+        if any(token in lower for token in [
+            "/courses/",
+            "/course/",
+            "/programmes/",
+            "/programme/",
+            "/programs/",
+            "/program/",
+            "ba ",
+            "ba-",
+            "bsc",
+            "beng",
+            "bba",
+            "llb",
+            "msc",
+            "ma ",
+            "mba",
+            "phd",
+            "foundation degree",
+            "degree",
+        ]):
+            programish += 1
+
+    return programish
+
+def _detail_content_score(markdown: str, url: str) -> int:
+    import re
+
+    text = (markdown or "").lower()
+    score = 0
+
+    detail_phrases = [
+        "campus:",
+        "intakes:",
+        "duration:",
+        "study mode:",
+        "tuition fees:",
+        "funding:",
+        "overview",
+        "course structure",
+        "entry and admissions",
+        "entry requirements",
+        "english language",
+        "ielts",
+        "ucas",
+        "international baccalaureate",
+        "career outlook",
+        "modules",
+        "what you will study",
+        "apply now",
+    ]
+
+    for phrase in detail_phrases:
+        if phrase in text:
+            score += 2
+
+    slug_words = _slug_to_words(_last_url_slug(url))
+    ignored = {
+        "ba", "bsc", "beng", "bba", "ma", "msc", "mba", "phd", "hons",
+        "honours", "degree", "course", "courses", "program", "programme",
+        "programmes", "with", "and", "in", "of", "the", "for", "a", "an"
+    }
+
+    meaningful_slug_words = [w for w in slug_words if w not in ignored and len(w) >= 3]
+
+    if meaningful_slug_words:
+        hits = sum(1 for word in meaningful_slug_words if re.search(r"\b" + re.escape(word) + r"\b", text))
+        if hits >= max(1, min(3, len(meaningful_slug_words))):
+            score += 8
+
+    # A clear title-like programme name near the top is a strong detail-page signal.
+    first_chunk = text[:3500]
+    degree_title_patterns = [
+        r"\bba\s*\(hons\)\b",
+        r"\bbsc\s*\(hons\)\b",
+        r"\bma\s*\(hons\)\b",
+        r"\bbeng\s*\(hons\)\b",
+        r"\bbba\b",
+        r"\bmsc\b",
+        r"\bmba\b",
+        r"\bllm\b",
+        r"\bphd\b",
+        r"\bfoundation degree\b",
+        r"\bhnd\b",
+        r"\bhnc\b",
+    ]
+
+    if any(re.search(pattern, first_chunk, flags=re.IGNORECASE) for pattern in degree_title_patterns):
+        score += 8
+
+    return score
+
+
 def detect_page_type(markdown: str, url: str = "") -> str:
     """
-    Classify content before preparsing. Distinguish exact listing paths like
-    /courses/ from detail slugs like /courses/ba-hons-graphic-design/.
+    Classify a rendered university page as:
+    - "detail"  = one primary programme page
+    - "listing" = course/programme listing/search/category page
+    - "unknown" = not enough evidence
+
+    Important:
+    Detail pages must win when a specific programme URL and dominant programme content agree,
+    even if the navigation/sidebar contains many other programme links.
     """
+
     text = (markdown or "").lower()
-    url_l = (url or "").lower()
-    url_kind = infer_url_page_kind(url)
+    url_str = str(url or "")
 
-    listing_signals = [
-        "find a course", "search courses", "course search", "all courses",
-        "our courses", "browse courses", "filter by", "subject area",
-        "load more", "view course", "view programme", "view program",
-        "undergraduate courses", "postgraduate courses", "search results",
-        "likely program links", "grouped program cards",
+    listing_url = _looks_like_listing_url(url_str)
+    program_slug = _looks_like_specific_program_slug(url_str)
+    detail_score = _detail_content_score(markdown, url_str)
+    program_link_count = _count_markdown_program_links(markdown)
+
+    grouped_card_count = text.count("## program card")
+    likely_links_section = "# likely program links" in text
+
+    listing_text_signals = [
+        "find a course",
+        "search courses",
+        "course search",
+        "browse courses",
+        "filter by",
+        "subject area",
+        "all courses",
+        "our courses",
+        "undergraduate courses",
+        "postgraduate courses",
+        "load more",
+        "show more courses",
     ]
 
-    detail_signals = [
-        "course overview", "programme overview", "program overview",
-        "entry requirements", "admission requirements", "tuition fees",
-        "international fees", "modules", "what you will study",
-        "career opportunities", "apply now", "duration", "intake",
-        "start date", "study mode", "campus", "qualification",
-        "course content", "fees and funding", "how to apply", "course structure",
+    detail_text_signals = [
+        "campus:",
+        "intakes:",
+        "duration:",
+        "study mode:",
+        "tuition fees:",
+        "funding:",
+        "overview",
+        "course structure",
+        "entry and admissions",
+        "entry requirements",
+        "career outlook",
     ]
 
-    listing_score = sum(1 for s in listing_signals if s in text)
-    detail_score = sum(1 for s in detail_signals if s in text)
+    listing_score = 0
+    if listing_url:
+        listing_score += 8
+    if likely_links_section:
+        listing_score += 3
+    if program_link_count >= 5:
+        listing_score += 4
+    if grouped_card_count >= 3:
+        listing_score += 6
+    listing_score += sum(1 for signal in listing_text_signals if signal in text)
 
-    if url_kind == "listing":
-        listing_score += 5
-    elif url_kind == "detail":
-        detail_score += 4
+    strong_detail_score = 0
+    if program_slug:
+        strong_detail_score += 8
+    strong_detail_score += detail_score
+    strong_detail_score += sum(1 for signal in detail_text_signals if signal in text)
 
-    program_card_count = len(re.findall(r"^##\s+Program card\b", markdown or "", re.MULTILINE | re.IGNORECASE))
-    program_record_count = len(re.findall(r"^Name:\s*.+", markdown or "", re.MULTILINE))
-    likely_program_link_count = count_program_links_in_markdown(markdown or "")
-    all_link_count = len(re.findall(r"\[[^\]]+\]\((https?://[^)]+)\)", markdown or ""))
-
-    if program_record_count >= 5 or program_card_count >= 5:
-        return "listing"
-
-    # Many likely program links from a course root/listing should beat weak detail words.
-    if likely_program_link_count >= 5 and url_kind != "detail":
-        return "listing"
-    if likely_program_link_count >= 8 and listing_score >= 1:
-        return "listing"
-
-    # Exact detail slug + detail evidence should remain detail even with related course links.
-    if url_kind == "detail" and detail_score >= 3:
+    # Strong detail override:
+    # Specific programme-looking URL + real detail content beats nav/sidebar programme links.
+    if program_slug and detail_score >= 10:
         return "detail"
 
-    if listing_score >= 4 and all_link_count >= 5:
+    # Exact/category/search URLs should remain listings unless they have overwhelming detail evidence.
+    if listing_url and not (program_slug and detail_score >= 14):
         return "listing"
 
-    if detail_score >= 4 and listing_score < 3:
+    # A page with many cards/links and weak detail evidence is a listing.
+    if listing_score >= 10 and strong_detail_score < 14:
+        return "listing"
+
+    # A page with strong detail sections and a programme-like slug is a detail page.
+    if program_slug and strong_detail_score >= 12:
         return "detail"
 
-    if url_kind in {"listing", "detail"}:
-        return url_kind
+    # A page with strong detail sections but no obvious listing structure can still be detail.
+    if strong_detail_score >= 14 and program_link_count < 5:
+        return "detail"
+
+    # Many links/cards without a dominant detail signal = listing.
+    if program_link_count >= 6 or grouped_card_count >= 3:
+        return "listing"
 
     return "unknown"
 
@@ -1495,93 +1971,342 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
     # No warning if no load-more button exists. That is normal for many pages.
     # If a button exists and every click fails, the page interaction simply continues.
 
+async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = None, preserve_url: bool = True) -> None:
+    """
+    Safely expand accordions, tabs, disclosure panels, and hidden detail sections.
 
-async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = None, preserve_url: bool = True) -> None:
-    """Expand accordions/tabs safely. Do not allow helper clicks to navigate away."""
+    Goals:
+    - reveal entry requirements, fees/funding, modules, course structure, intakes, and key info
+    - avoid normal navigation links
+    - preserve the original page URL/path
+    - never let accordion clicks replace the programme page with another page
+    """
     if warnings is None:
         warnings = []
+
     original_url = page.url
 
+    async def restore_if_navigated(before_url: str, reason: str) -> bool:
+        """
+        Return True if navigation happened and we restored/stopped.
+        Hash-only changes are allowed because many tabs use #anchors.
+        """
+        if not preserve_url:
+            return False
+
+        try:
+            current_no_hash = page.url.split("#", 1)[0]
+            before_no_hash = before_url.split("#", 1)[0]
+            original_no_hash = original_url.split("#", 1)[0]
+        except Exception:
+            return False
+
+        if current_no_hash == before_no_hash or current_no_hash == original_no_hash:
+            return False
+
+        warnings.append(reason)
+
+        try:
+            await page.goto(before_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_load_state("networkidle", timeout=6000)
+            except PlaywrightTimeoutError:
+                pass
+            await asyncio.sleep(0.5)
+        except Exception:
+            try:
+                await page.goto(original_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+                await asyncio.sleep(0.5)
+            except Exception:
+                pass
+
+        return True
+
+    # 1. Open native <details> elements without clicking.
     try:
-        await page.evaluate("() => { document.querySelectorAll('details').forEach(d => d.open = true); }")
+        opened_details = await page.evaluate(
+            """
+            () => {
+                let opened = 0;
+                document.querySelectorAll('details').forEach((detail) => {
+                    if (!detail.open) {
+                        detail.open = true;
+                        opened++;
+                    }
+                });
+                return opened;
+            }
+            """
+        )
+        if opened_details:
+            await asyncio.sleep(0.25)
     except Exception:
         warnings.append("Could not expand native details elements.")
 
     clicked = 0
+
+    # 2. Click useful buttons by accessible name. This catches many standard accordions.
     for text in DETAIL_REVEAL_TEXTS:
         if clicked >= max_clicks:
             break
-        try:
-            buttons = page.get_by_role("button", name=text, exact=False)
-            count   = await buttons.count()
-            for i in range(min(count, 6)):
-                if clicked >= max_clicks:
-                    break
-                btn = buttons.nth(i)
-                try:
-                    if await btn.is_visible(timeout=500):
+
+        for role_name in ("button", "tab"):
+            if clicked >= max_clicks:
+                break
+
+            try:
+                controls = page.get_by_role(role_name, name=text, exact=False)
+                count = await controls.count()
+
+                for i in range(min(count, 10)):
+                    if clicked >= max_clicks:
+                        break
+
+                    control = controls.nth(i)
+
+                    try:
+                        if not await control.is_visible(timeout=500):
+                            continue
+
                         before_url = page.url
-                        await btn.click(timeout=1500)
-                        await asyncio.sleep(0.25)
+                        await control.click(timeout=2000)
                         clicked += 1
-                        if preserve_url and page.url != before_url:
-                            warnings.append("Skipped/undid a detail expansion click because it navigated away from the current page.")
-                            try:
-                                await page.goto(before_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
-                                await asyncio.sleep(0.5)
-                            except Exception:
-                                try:
-                                    await page.goto(original_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
-                                except Exception:
-                                    pass
+                        await asyncio.sleep(0.25)
+
+                        navigated = await restore_if_navigated(
+                            before_url,
+                            "Skipped/undid a detail expansion click because it navigated away from the current programme page.",
+                        )
+                        if navigated:
                             return
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+    # 3. Use DOM-level safe expansion for custom accordions/tabs.
+    #    This catches div/span accordion headers that Playwright role selectors miss.
+    try:
+        dom_result = await page.evaluate(
+            """
+            async ({ maxClicks }) => {
+                const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+                const usefulWords = [
+                    'overview',
+                    'details',
+                    'key information',
+                    'course information',
+                    'programme information',
+                    'program information',
+                    'entry',
+                    'admission',
+                    'admissions',
+                    'requirements',
+                    'fees',
+                    'fee',
+                    'funding',
+                    'tuition',
+                    'scholarship',
+                    'scholarships',
+                    'bursary',
+                    'financial aid',
+                    'intake',
+                    'intakes',
+                    'start date',
+                    'start dates',
+                    'duration',
+                    'study mode',
+                    'delivery',
+                    'modules',
+                    'module',
+                    'course structure',
+                    'programme structure',
+                    'program structure',
+                    'year 0',
+                    'year 1',
+                    'year 2',
+                    'year 3',
+                    'year 4',
+                    'foundation year',
+                    'career',
+                    'careers',
+                    'career outlook',
+                    'downloads',
+                    'specification',
+                    'english',
+                    'ielts',
+                    'toefl',
+                    'pte',
+                    'duolingo',
+                    'portfolio',
+                    'interview',
+                    'personal statement'
+                ];
+
+                const rejectWords = [
+                    'facebook',
+                    'instagram',
+                    'linkedin',
+                    'twitter',
+                    'youtube',
+                    'privacy',
+                    'cookie',
+                    'terms',
+                    'login',
+                    'sign in',
+                    'apply now',
+                    'enquire',
+                    'contact us',
+                    'download prospectus'
+                ];
+
+                const selector = [
+                    'button[aria-expanded="false"]',
+                    '[role="button"][aria-expanded="false"]',
+                    '[role="tab"]',
+                    '[aria-controls]',
+                    '[data-bs-toggle="collapse"]',
+                    '[data-toggle="collapse"]',
+                    '.accordion button',
+                    '.accordion-button',
+                    '.accordion-header',
+                    '.accordion-title',
+                    '.accordion-toggle',
+                    '.accordion__header',
+                    '.accordion__title',
+                    '.accordion-item button',
+                    '.collapse-toggle',
+                    '.tab',
+                    '.tabs button',
+                    '.tabs [role="tab"]',
+                    '.tabbed button',
+                    '.tabbed [role="tab"]',
+                    'summary'
+                ].join(',');
+
+                const candidates = Array.from(document.querySelectorAll(selector));
+                const seen = new Set();
+                let clicked = 0;
+                let skippedLinks = 0;
+                let skippedRejected = 0;
+
+                function visible(el) {
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    return style &&
+                        style.display !== 'none' &&
+                        style.visibility !== 'hidden' &&
+                        rect.width > 0 &&
+                        rect.height > 0;
+                }
+
+                function textOf(el) {
+                    return [
+                        el.innerText,
+                        el.textContent,
+                        el.getAttribute('aria-label'),
+                        el.getAttribute('title'),
+                        el.getAttribute('data-title'),
+                        el.getAttribute('data-tab'),
+                        el.getAttribute('data-target'),
+                        el.getAttribute('href')
+                    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
+                }
+
+                function isUnsafeLink(el) {
+                    const closestAnchor = el.closest && el.closest('a[href]');
+                    if (!closestAnchor) return false;
+
+                    const href = (closestAnchor.getAttribute('href') || '').trim().toLowerCase();
+
+                    if (!href || href === '#' || href.startsWith('#')) return false;
+                    if (href.startsWith('javascript:')) return false;
+
+                    return true;
+                }
+
+                function isUseful(el, text) {
+                    const expanded = (el.getAttribute('aria-expanded') || '').toLowerCase();
+                    const hasControls = Boolean(el.getAttribute('aria-controls'));
+                    const role = (el.getAttribute('role') || '').toLowerCase();
+                    const cls = (el.className || '').toString().toLowerCase();
+
+                    if (rejectWords.some(word => text.includes(word))) return false;
+
+                    if (usefulWords.some(word => text.includes(word))) return true;
+                    if (expanded === 'false' && (hasControls || role === 'button' || role === 'tab')) return true;
+                    if (/accordion|collapse|tab/.test(cls) && text.length <= 120) return true;
+
+                    return false;
+                }
+
+                for (const el of candidates) {
+                    if (clicked >= maxClicks) break;
+                    if (!el || seen.has(el)) continue;
+                    seen.add(el);
+
+                    if (!visible(el)) continue;
+
+                    const text = textOf(el);
+
+                    if (isUnsafeLink(el)) {
+                        skippedLinks++;
+                        continue;
+                    }
+
+                    if (!isUseful(el, text)) {
+                        skippedRejected++;
+                        continue;
+                    }
+
+                    try {
+                        el.scrollIntoView({ block: 'center', inline: 'nearest' });
+                        await sleep(80);
+                        el.click();
+                        clicked++;
+                        await sleep(180);
+                    } catch (e) {
+                        // ignore individual failed click
+                    }
+                }
+
+                return { clicked, skippedLinks, skippedRejected, candidates: candidates.length };
+            }
+            """,
+            {"maxClicks": max(0, max_clicks - clicked)}
+        )
+
+        if isinstance(dom_result, dict):
+            clicked += int(dom_result.get("clicked") or 0)
+    except Exception as exc:
+        warnings.append(f"DOM accordion expansion failed: {str(exc)[:120]}")
+
+    if preserve_url:
+        try:
+            original_no_hash = original_url.split("#", 1)[0]
+            current_no_hash = page.url.split("#", 1)[0]
+
+            if current_no_hash != original_no_hash:
+                warnings.append("Detail expansion changed the page URL; restoring the original URL.")
+                try:
+                    await page.goto(original_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=6000)
+                    except PlaywrightTimeoutError:
+                        pass
+                    await asyncio.sleep(0.5)
                 except Exception:
                     pass
         except Exception:
             pass
 
-    # Expand collapsed controls from JavaScript, but only buttons/role=button.
-    # Avoid anchors/links here because many sites use them for navigation.
-    try:
-        expanded_count = await page.evaluate(
-            """
-            async () => {
-                const buttons = Array.from(document.querySelectorAll(
-                    'button[aria-expanded="false"], [role="button"][aria-expanded="false"]'
-                ));
-                let clicked = 0;
-                for (const b of buttons.slice(0, 25)) {
-                    const tag = (b.tagName || '').toLowerCase();
-                    if (tag === 'a') continue;
-                    const text = (b.innerText || b.textContent || '').toLowerCase();
-                    const useful = [
-                        'details','overview','entry','fees','tuition','duration',
-                        'intake','study','mode','delivery','course','programme',
-                        'program','key information','modules','structure'
-                    ].some(k => text.includes(k));
-                    if (!useful && text.length > 40) continue;
-                    try { b.click(); clicked++; await new Promise(r => setTimeout(r, 150)); } catch(e) {}
-                }
-                return clicked;
-            }
-            """
-        )
-        if expanded_count:
-            clicked += int(expanded_count)
-    except Exception:
-        pass
-
-    if preserve_url and page.url != original_url:
-        warnings.append("Detail expansion changed the page URL; restoring the original URL.")
-        try:
-            await page.goto(original_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
-        except Exception:
-            pass
-
     if clicked:
+        try:
+            await page.wait_for_load_state("networkidle", timeout=4000)
+        except PlaywrightTimeoutError:
+            pass
         await asyncio.sleep(1)
-
-def has_any_keyword(text: str, keywords) -> bool:
     lower = (text or "").lower()
     return any(kw in lower for kw in keywords)
 
@@ -1683,22 +2408,22 @@ def should_keep_program_card(title: str, url: str, card_text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def infer_url_page_kind(url: str) -> str:
-    """Infer listing/detail from the URL shape only."""
-    from urllib.parse import urlparse
-    path = (urlparse(url).path or "/").lower()
-    path = re.sub(r"/+$", "/", path)
+    """
+    Infer listing/detail from URL shape only.
 
-    listing_paths = {
-        "/courses/", "/course/", "/programmes/", "/programme/",
-        "/programs/", "/program/", "/study/", "/study/courses/",
-    }
-    if path in listing_paths:
+    This is used during rendering before full markdown exists, so it must stay
+    conservative. It should never classify category URLs like
+    /courses/undergraduate/ as detail just because they contain one slug.
+    """
+    url_str = str(url or "")
+
+    if _looks_like_listing_url(url_str):
         return "listing"
 
-    if re.search(r"/(course|courses|programme|programmes|program|programs)/[^/]+/?$", path):
+    if _looks_like_specific_program_slug(url_str):
         return "detail"
 
-    if re.search(r"(course-search|find-a-course|courses/search|programmes/search|programs/search)", url.lower()):
+    if re.search(r"(course-search|find-a-course|courses/search|programmes/search|programs/search)", url_str.lower()):
         return "listing"
 
     return "unknown"
@@ -1959,13 +2684,13 @@ async def render(request: RenderRequest):
         # ----------------------------------------------------------------
         if url_page_kind == "detail":
             await auto_scroll(page, max_scrolls=4, delay_ms=POST_SCROLL_WAIT_MS)
-            await expand_details_and_tabs(page, max_clicks=12, warnings=warnings, preserve_url=True)
+            await expand_details_and_tabs(page, max_clicks=40, warnings=warnings, preserve_url=True)
             await auto_scroll(page, max_scrolls=2, delay_ms=POST_SCROLL_WAIT_MS)
             pages_followed = 0
         else:
             await auto_scroll(page, max_scrolls=10, delay_ms=POST_SCROLL_WAIT_MS)
             await click_load_more_buttons(page, max_clicks=5, warnings=warnings)
-            await expand_details_and_tabs(page, max_clicks=24, warnings=warnings, preserve_url=True)
+            await expand_details_and_tabs(page, max_clicks=60, warnings=warnings, preserve_url=True)
             await auto_scroll(page, max_scrolls=5, delay_ms=POST_SCROLL_WAIT_MS)
             pages_followed = 0
 
@@ -2298,16 +3023,18 @@ async def extract(request: ExtractRequest):
     # Reuse /render as the single source of truth for acquisition.
     render_data = await render(RenderRequest(url=request.url))
 
-    markdown = build_extraction_markdown(render_data, url_str)
+    markdown = build_extraction_markdown(render_data)
+
     markdown_before_preparser = markdown
     page_type = detect_page_type(markdown_before_preparser, url_str)
 
-    if page_type == "listing":
+    if page_type == "detail":
+        markdown = strip_detail_page_listing_context(markdown_before_preparser)
+        preparser_ran = False
+    elif page_type == "listing":
         markdown = preparse_program_blocks(markdown_before_preparser)
         preparser_ran = True
     else:
-        # Detail/unknown pages must stay untouched. This prevents sidebars,
-        # related courses, navigation, and social links from becoming fake records.
         markdown = markdown_before_preparser
         preparser_ran = False
 
@@ -2315,7 +3042,14 @@ async def extract(request: ExtractRequest):
     markdown_chars_after = len(markdown or "")
 
     warnings = list(render_data.warnings or [])
-    warnings.append(f"Detected page type: {page_type}; preparser ran: {'yes' if preparser_ran else 'no'}.")
+    warnings.append(
+        f"Detected page type: {page_type}; preparser ran: {'yes' if preparser_ran else 'no'}."
+    )
+
+    if page_type == "detail":
+        warnings.append(
+            "Detail-page safety active: listing links/cards were removed from model markdown and model output will be limited to the best matching programme."
+        )
 
     if render_data_is_security_challenge(render_data, markdown):
         warning = "Rendered page appears to be a Cloudflare/security verification page, not university content."
@@ -2360,6 +3094,19 @@ async def extract(request: ExtractRequest):
 
     try:
         raw_programs = await call_openrouter(markdown, url_str, page_type=page_type)
+
+        raw_programs, detail_filter_applied = enforce_single_program_for_detail_page(
+            raw_programs,
+            url_str,
+            markdown,
+            page_type,
+        )
+
+        if detail_filter_applied:
+            warnings.append(
+                "Detail page returned multiple programmes from the model; kept the best matching programme for the source URL."
+            )
+
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except httpx.HTTPStatusError as exc:
