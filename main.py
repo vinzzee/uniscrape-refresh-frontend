@@ -2307,6 +2307,9 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
         except PlaywrightTimeoutError:
             pass
         await asyncio.sleep(1)
+
+
+def has_any_keyword(text: str, keywords) -> bool:
     lower = (text or "").lower()
     return any(kw in lower for kw in keywords)
 
