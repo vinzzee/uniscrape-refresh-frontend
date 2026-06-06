@@ -74,13 +74,21 @@ CAPTURE_URL_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
-# URL patterns to always skip when capturing (analytics, tracking, assets)
+# URL patterns to always skip when capturing (analytics, tracking, assets, vendor JS)
 CAPTURE_SKIP_PATTERNS = re.compile(
     r"(google-analytics|googletagmanager|facebook\.com|twitter\.com|"
     r"linkedin\.com|doubleclick|hotjar|segment\.io|cloudflareinsights|"
     r"\.css(\?|$)|\.woff2?(\?|$)|\.png(\?|$)|\.jpg(\?|$)|\.gif(\?|$)|"
     r"\.svg(\?|$)|cookie|privacy|gdpr|login|logout|signin|signup|"
-    r"analytics|tracking|beacon|pixel|impression)",
+    r"analytics|tracking|beacon|pixel|impression|"
+    r"bootstrap|jquery|popper|swiper|slick|vendor|vendors|runtime|webpack|"
+    r"edology|sdk\.js|bundle\.min\.js|theme(s)?/.*/assets|wp-content/.*/assets)",
+    re.IGNORECASE,
+)
+
+CAPTURE_VENDOR_JS_PATTERNS = re.compile(
+    r"(\.min\.js(\?|$)|/assets/|/vendor/|/vendors/|bootstrap|jquery|popper|swiper|slick|"
+    r"runtime|webpack|sdk\.js|edology|googletagmanager|analytics|tracking|pixel)",
     re.IGNORECASE,
 )
 
@@ -252,6 +260,10 @@ class RenderStats(BaseModel):
     capturedProgramCount: int
     paginationPagesFound: int
     renderTimeMs:         int
+    snapshotChosen:       str = ""
+    initialSnapshotScore: int = 0
+    interactedSnapshotScore: int = 0
+    finalPageUrl:         str = ""
 
 
 class RenderResponse(BaseModel):
@@ -340,56 +352,123 @@ class ExtractResponse(BaseModel):
 # Network capture helpers
 # ---------------------------------------------------------------------------
 
+def is_vendor_or_asset_response(url: str, content_type: str = "") -> bool:
+    """Reject bundled/vendor assets before any course/API scoring happens."""
+    lower_url = (url or "").lower()
+    lower_type = (content_type or "").lower()
+
+    if CAPTURE_SKIP_PATTERNS.search(lower_url) or CAPTURE_VENDOR_JS_PATTERNS.search(lower_url):
+        return True
+
+    # Plain JavaScript bundles are almost never structured course APIs.
+    # Real JSON endpoints should use JSON content-types or parse as JSON later.
+    if ("javascript" in lower_type or lower_url.endswith(".js")) and "json" not in lower_type:
+        return True
+
+    return False
+
+
 def should_capture_response(url: str, content_type: str) -> bool:
-    """Decide whether a network response is worth inspecting."""
-    if CAPTURE_SKIP_PATTERNS.search(url):
+    """Decide whether a network response is worth inspecting for structured program data."""
+    if is_vendor_or_asset_response(url, content_type):
         return False
-    is_json_type = "json" in content_type or "javascript" in content_type
-    is_text_type = "text" in content_type
-    url_looks_relevant = bool(CAPTURE_URL_PATTERNS.search(url))
-    return (is_json_type or (is_text_type and url_looks_relevant))
+
+    lower_type = (content_type or "").lower()
+    lower_url = (url or "").lower()
+
+    is_json_type = "json" in lower_type or "graphql" in lower_url
+    is_html_doc = "text/html" in lower_type
+    url_looks_relevant = bool(CAPTURE_URL_PATTERNS.search(lower_url))
+
+    # Capture JSON/GraphQL when URL looks relevant.
+    if is_json_type and url_looks_relevant:
+        return True
+
+    # Capture same relevant HTML documents. They are handled carefully later and
+    # should not be allowed to outrank the primary page content unless they score well.
+    if is_html_doc and url_looks_relevant:
+        return True
+
+    return False
 
 
-def score_captured_body(url: str, body: str) -> tuple[int, bool]:
+def score_captured_body(url: str, body: str, content_type: str = "") -> tuple[int, bool]:
     """
-    Score a captured response body for program-data relevance.
-    Returns (score, has_strong_signal).
-    High score = likely contains course/programme records.
+    Score a captured response for genuine program-data relevance.
+
+    Important: word matches alone are not enough for a strong signal. Strong
+    captured data must be parsed JSON with program-like records, or an exact
+    same-page HTML document with course-detail evidence.
     """
+    if is_vendor_or_asset_response(url, content_type):
+        return -100, False
+
+    lower_body = (body or "").lower()
+    lower_url = (url or "").lower()
+    lower_type = (content_type or "").lower()
+    stripped = (body or "").strip()
+
+    if not stripped or len(stripped) < 50:
+        return -100, False
+
     score = 0
-    lower_body = body.lower()
-    lower_url = url.lower()
+    has_strong_signal = False
 
-    # URL signals
-    for kw in ["course", "programme", "program", "search", "api", "study", "degree"]:
-        if kw in lower_url:
-            score += 8
+    is_jsonish = "json" in lower_type or stripped.startswith("{") or stripped.startswith("[")
+    is_html = stripped.startswith("<!doctype") or stripped.startswith("<html") or "text/html" in lower_type
 
-    # Body content signals
-    program_hits = sum(1 for kw in [
-        "coursetitle", "programmetitle", "programname", "coursename",
-        "displayname", "awardtitle", "moduletitle",
-        '"title"', '"name"', '"url"', '"link"',
-    ] if kw in lower_body)
-    score += program_hits * 5
+    parsed = None
+    if is_jsonish:
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            parsed = None
 
-    # Structural signals - arrays of objects suggest data API
-    array_count = lower_body.count('"},{')
-    score += min(array_count * 3, 30)
+    if parsed is not None:
+        programs = extract_programs_from_json(parsed, source_url=url)
+        program_count = len(programs)
+        score += min(program_count * 20, 160)
+        if program_count >= 1:
+            has_strong_signal = True
 
-    # Degree abbreviation hits in body
-    for abbr in ["bsc", "msc", "phd", "mba", "ba ", "ma ", "llb", "beng"]:
-        if abbr in lower_body:
+        # Repeated structured fields are meaningful only inside JSON.
+        key_hits = sum(1 for kw in [
+            "coursetitle", "programmetitle", "programname", "coursename",
+            "awardtitle", "studyLevel", "qualification", "duration",
+            "intake", "tuition", "campus", "faculty", "department",
+        ] if kw.lower() in lower_body)
+        score += key_hits * 8
+
+        if isinstance(parsed, list):
+            score += min(len(parsed), 50)
+        elif isinstance(parsed, dict):
             score += 10
+    elif is_html:
+        # HTML responses can be useful, but they are not "API" records. Keep them
+        # only if they contain strong course-detail evidence.
+        detail_hits = sum(1 for kw in [
+            "course overview", "entry requirements", "fees and funding",
+            "tuition", "duration", "intake", "study mode", "modules",
+            "course structure", "ba (hons)", "bsc", "msc", "apply now",
+        ] if kw in lower_body)
+        score += detail_hits * 10
+        if detail_hits >= 4 and re.search(r"/(course|courses|programme|programmes|program|programs)/", lower_url):
+            has_strong_signal = True
+        # But full HTML should never outrank parsed JSON/program records.
+        score = min(score, 55)
+    else:
+        # Plain text should be treated as weak unless extremely explicit.
+        keyword_hits = sum(1 for kw in ["course", "programme", "program", "degree", "tuition", "duration", "intake"] if kw in lower_body)
+        score += keyword_hits * 4
 
-    # Penalise pure HTML responses
-    if lower_body.strip().startswith("<!doctype") or lower_body.strip().startswith("<html"):
-        score -= 20
+    if re.search(r"/(api|graphql|search|course|courses|programme|programmes|programs|catalog|catalogue)/", lower_url):
+        score += 12
 
-    has_strong_signal = score >= 30
+    # Word-only evidence is not strong.
+    if score < 25:
+        has_strong_signal = False
 
     return score, has_strong_signal
-
 
 def extract_programs_from_json(data, source_url: str = "") -> List[CapturedProgram]:
     """
@@ -498,31 +577,79 @@ def build_extraction_markdown(render_data: RenderResponse, source_url: str) -> s
     """
     Build extraction markdown from RenderResponse data.
 
-    Priority order:
-    1. Captured APIs with strong signal or extracted program records
-    2. Program cards
-    3. Program links
-    4. Visible rendered text
-    5. Rendered HTML stripped to plain text
+    The ordering is page-type aware:
+    - Detail pages prioritise the chosen primary page content first.
+    - Listing pages prioritise cards/links and genuine structured records.
+    - Captured responses are included only when they contain real program records
+      or very strong structured evidence; vendor/script captures are excluded upstream.
     """
+    url_kind = infer_url_page_kind(source_url)
     parts: list[str] = []
     parts.append(f"# University program data\n\nSource: {source_url}\n")
 
-    # Priority 1: Captured API data
+    # Keep only genuinely useful captures. Program records are strongest.
     strong_apis = [
         api for api in render_data.capturedApis
-        if api.hasStrongSignal or api.score >= 30 or api.programCount > 0
+        if api.programCount > 0 or (api.hasStrongSignal and api.score >= 45)
     ]
-    strong_apis.sort(key=lambda api: api.score, reverse=True)
+    strong_apis.sort(key=lambda api: (api.programCount > 0, api.score), reverse=True)
 
-    if strong_apis:
-        parts.append("# Network-captured course API data\n")
-        parts.append("These JSON/text responses were captured by the browser while the page loaded.")
-        parts.append("Treat them as the highest-priority source of programme/course records.\n")
+    def append_primary_page_content():
+        if render_data.text and render_data.text.strip():
+            parts.append("# Primary rendered page content\n")
+            parts.append(render_data.text.strip()[:55_000])
 
+        if render_data.html and render_data.html.strip():
+            plain = text_from_html(render_data.html, limit=35_000)
+            if plain and len(plain) > 500 and plain not in (render_data.text or ""):
+                parts.append("# Primary rendered HTML text\n")
+                parts.append(plain)
+
+    def append_program_cards_and_links():
+        if render_data.programCards:
+            card_blocks = ["# Grouped program cards\n"]
+            seen_cards: set[str] = set()
+            for card in render_data.programCards[:300]:
+                key = (card.url or card.title or card.text[:120]).lower()
+                if not key or key in seen_cards:
+                    continue
+                seen_cards.add(key)
+                lines = ["## Program card"]
+                if card.title:
+                    lines.append(f"Title: {card.title}")
+                if card.url:
+                    lines.append(f"URL: {card.url}")
+                if card.text:
+                    lines.append("Text:")
+                    lines.append(card.text[:2500])
+                card_blocks.append("\n".join(lines))
+            if len(card_blocks) > 1:
+                parts.append("\n\n".join(card_blocks))
+
+        if render_data.programLinks:
+            link_lines = ["# Likely program links\n"]
+            seen_links: set[str] = set()
+            for link in render_data.programLinks[:300]:
+                key = f"{link.text}|{link.href}".lower()
+                if not link.text or key in seen_links:
+                    continue
+                seen_links.add(key)
+                if link.href:
+                    link_lines.append(f"- [{link.text}]({link.href})")
+                else:
+                    link_lines.append(f"- {link.text}")
+            if len(link_lines) > 1:
+                parts.append("\n".join(link_lines))
+
+    def append_captured_records():
+        if not strong_apis:
+            return
+        parts.append("# Network-captured structured course data\n")
+        parts.append("These responses were captured while the page loaded. They are included only when they contain structured programme/course evidence.\n")
         for i, api in enumerate(strong_apis[:5], start=1):
-            parts.append(f"## Captured API {i}")
+            parts.append(f"## Captured structured response {i}")
             parts.append(f"Endpoint: {api.endpointUrl}")
+            parts.append(f"Content-Type: {api.contentType}")
             parts.append(f"Score: {api.score}")
             parts.append(f"Strong signal: {'yes' if api.hasStrongSignal else 'no'}")
 
@@ -539,63 +666,22 @@ def build_extraction_markdown(render_data: RenderResponse, source_url: str) -> s
                             lines.append(f"{key}: {value}")
                     parts.append("\n".join(lines))
             elif api.bodyPreview:
-                parts.append(f"\n### Raw body preview\n```json\n{api.bodyPreview}\n```\n")
+                parts.append(f"\n### Useful raw preview\n```text\n{api.bodyPreview[:3000]}\n```\n")
 
-    # Priority 2: Program cards
-    if render_data.programCards:
-        card_blocks = ["# Grouped program cards\n"]
-        seen_cards: set[str] = set()
-        for card in render_data.programCards[:300]:
-            key = (card.url or card.title or card.text[:120]).lower()
-            if not key or key in seen_cards:
-                continue
-            seen_cards.add(key)
-            lines = ["## Program card"]
-            if card.title:
-                lines.append(f"Title: {card.title}")
-            if card.url:
-                lines.append(f"URL: {card.url}")
-            if card.text:
-                lines.append("Text:")
-                lines.append(card.text[:2500])
-            card_blocks.append("\n".join(lines))
-        if len(card_blocks) > 1:
-            parts.append("\n\n".join(card_blocks))
-
-    # Priority 3: Program links
-    if render_data.programLinks:
-        link_lines = ["# Likely program links\n"]
-        seen_links: set[str] = set()
-        for link in render_data.programLinks[:300]:
-            key = f"{link.text}|{link.href}".lower()
-            if not link.text or key in seen_links:
-                continue
-            seen_links.add(key)
-            if link.href:
-                link_lines.append(f"- [{link.text}]({link.href})")
-            else:
-                link_lines.append(f"- {link.text}")
-        if len(link_lines) > 1:
-            parts.append("\n".join(link_lines))
-
-    # Priority 4: Visible page text
-    if render_data.text and render_data.text.strip():
-        parts.append("# Rendered visible page text\n")
-        parts.append(render_data.text.strip()[:45_000])
-
-    # Priority 5: Rendered HTML as plain text
-    if render_data.html and render_data.html.strip():
-        plain = re.sub(r"<script[\s\S]*?</script>", " ", render_data.html, flags=re.IGNORECASE)
-        plain = re.sub(r"<style[\s\S]*?</style>", " ", plain, flags=re.IGNORECASE)
-        plain = re.sub(r"<[^>]+>", " ", plain)
-        plain = re.sub(r"\s{2,}", " ", plain).strip()
-        if len(plain) > 500:
-            parts.append("# Rendered page plain text\n")
-            parts.append(plain[:30_000])
+    # Detail pages need real page content before related links/API noise.
+    if url_kind == "detail":
+        append_primary_page_content()
+        append_captured_records()
+        append_program_cards_and_links()
+    else:
+        append_program_cards_and_links()
+        append_captured_records()
+        append_primary_page_content()
 
     combined = "\n\n".join(part for part in parts if part and part.strip())
     combined = "\n".join(combined.splitlines())
 
+    # Preserve the beginning, which is now ordered by trust/importance.
     if len(combined) > MAX_EXTRACTION_CHARS:
         combined = combined[:MAX_EXTRACTION_CHARS] + "\n\n[...truncated...]"
 
@@ -681,21 +767,19 @@ def preparse_program_blocks(markdown: str) -> str:
 
 def detect_page_type(markdown: str, url: str = "") -> str:
     """
-    Classify the rendered content before preparsing.
-
-    Important rule:
-    - Only "listing" pages go through preparse_program_blocks().
-    - "detail" and "unknown" pages are left untouched to avoid turning sidebars,
-      related courses, and navigation links into fake program records.
+    Classify content before preparsing. Distinguish exact listing paths like
+    /courses/ from detail slugs like /courses/ba-hons-graphic-design/.
     """
     text = (markdown or "").lower()
     url_l = (url or "").lower()
+    url_kind = infer_url_page_kind(url)
 
     listing_signals = [
         "find a course", "search courses", "course search", "all courses",
         "our courses", "browse courses", "filter by", "subject area",
         "load more", "view course", "view programme", "view program",
         "undergraduate courses", "postgraduate courses", "search results",
+        "likely program links", "grouped program cards",
     ]
 
     detail_signals = [
@@ -704,47 +788,43 @@ def detect_page_type(markdown: str, url: str = "") -> str:
         "international fees", "modules", "what you will study",
         "career opportunities", "apply now", "duration", "intake",
         "start date", "study mode", "campus", "qualification",
-        "course content", "fees and funding", "how to apply",
-    ]
-
-    detail_url_hints = [
-        "/courses/", "/course/", "/programmes/", "/programme/",
-        "/programs/", "/program/",
-    ]
-
-    listing_url_hints = [
-        "course-search", "find-a-course", "courses/search", "programmes/search",
-        "programs/search", "/courses?", "/programmes?", "/programs?",
+        "course content", "fees and funding", "how to apply", "course structure",
     ]
 
     listing_score = sum(1 for s in listing_signals if s in text)
     detail_score = sum(1 for s in detail_signals if s in text)
 
+    if url_kind == "listing":
+        listing_score += 5
+    elif url_kind == "detail":
+        detail_score += 4
+
     program_card_count = len(re.findall(r"^##\s+Program card\b", markdown or "", re.MULTILINE | re.IGNORECASE))
     program_record_count = len(re.findall(r"^Name:\s*.+", markdown or "", re.MULTILINE))
-    link_count = len(re.findall(r"\[[^\]]+\]\((https?://[^)]+)\)", markdown or ""))
+    likely_program_link_count = count_program_links_in_markdown(markdown or "")
+    all_link_count = len(re.findall(r"\[[^\]]+\]\((https?://[^)]+)\)", markdown or ""))
 
-    if any(h in url_l for h in detail_url_hints):
-        detail_score += 2
-    if any(h in url_l for h in listing_url_hints):
-        listing_score += 3
-
-    # Captured API records or many grouped cards strongly indicate a listing.
     if program_record_count >= 5 or program_card_count >= 5:
         return "listing"
 
-    # A detail URL with detail content should stay detail even if it has related links.
-    if detail_score >= 3 and any(h in url_l for h in detail_url_hints):
+    # Many likely program links from a course root/listing should beat weak detail words.
+    if likely_program_link_count >= 5 and url_kind != "detail":
+        return "listing"
+    if likely_program_link_count >= 8 and listing_score >= 1:
+        return "listing"
+
+    # Exact detail slug + detail evidence should remain detail even with related course links.
+    if url_kind == "detail" and detail_score >= 3:
         return "detail"
+
+    if listing_score >= 4 and all_link_count >= 5:
+        return "listing"
 
     if detail_score >= 4 and listing_score < 3:
         return "detail"
 
-    if listing_score >= 3 and link_count >= 5:
-        return "listing"
-
-    if detail_score >= 3:
-        return "detail"
+    if url_kind in {"listing", "detail"}:
+        return url_kind
 
     return "unknown"
 
@@ -1085,9 +1165,12 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
     # If a button exists and every click fails, the page interaction simply continues.
 
 
-async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = None) -> None:
+async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = None, preserve_url: bool = True) -> None:
+    """Expand accordions/tabs safely. Do not allow helper clicks to navigate away."""
     if warnings is None:
         warnings = []
+    original_url = page.url
+
     try:
         await page.evaluate("() => { document.querySelectorAll('details').forEach(d => d.open = true); }")
     except Exception:
@@ -1100,20 +1183,34 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
         try:
             buttons = page.get_by_role("button", name=text, exact=False)
             count   = await buttons.count()
-            for i in range(min(count, 8)):
+            for i in range(min(count, 6)):
                 if clicked >= max_clicks:
                     break
                 btn = buttons.nth(i)
                 try:
                     if await btn.is_visible(timeout=500):
+                        before_url = page.url
                         await btn.click(timeout=1500)
-                        clicked += 1
                         await asyncio.sleep(0.25)
+                        clicked += 1
+                        if preserve_url and page.url != before_url:
+                            warnings.append("Skipped/undid a detail expansion click because it navigated away from the current page.")
+                            try:
+                                await page.goto(before_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+                                await asyncio.sleep(0.5)
+                            except Exception:
+                                try:
+                                    await page.goto(original_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+                                except Exception:
+                                    pass
+                            return
                 except Exception:
                     pass
         except Exception:
             pass
 
+    # Expand collapsed controls from JavaScript, but only buttons/role=button.
+    # Avoid anchors/links here because many sites use them for navigation.
     try:
         expanded_count = await page.evaluate(
             """
@@ -1122,12 +1219,14 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
                     'button[aria-expanded="false"], [role="button"][aria-expanded="false"]'
                 ));
                 let clicked = 0;
-                for (const b of buttons.slice(0, 40)) {
+                for (const b of buttons.slice(0, 25)) {
+                    const tag = (b.tagName || '').toLowerCase();
+                    if (tag === 'a') continue;
                     const text = (b.innerText || b.textContent || '').toLowerCase();
                     const useful = [
                         'details','overview','entry','fees','tuition','duration',
                         'intake','study','mode','delivery','course','programme',
-                        'program','key information'
+                        'program','key information','modules','structure'
                     ].some(k => text.includes(k));
                     if (!useful && text.length > 40) continue;
                     try { b.click(); clicked++; await new Promise(r => setTimeout(r, 150)); } catch(e) {}
@@ -1141,9 +1240,15 @@ async def expand_details_and_tabs(page, max_clicks: int = 30, warnings: list = N
     except Exception:
         pass
 
+    if preserve_url and page.url != original_url:
+        warnings.append("Detail expansion changed the page URL; restoring the original URL.")
+        try:
+            await page.goto(original_url, timeout=NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+        except Exception:
+            pass
+
     if clicked:
         await asyncio.sleep(1)
-
 
 def has_any_keyword(text: str, keywords) -> bool:
     lower = (text or "").lower()
@@ -1240,6 +1345,175 @@ def should_keep_program_card(title: str, url: str, card_text: str) -> bool:
         return has_strong_title or has_program_url
     return True
 
+
+
+# ---------------------------------------------------------------------------
+# Snapshot and page-intent helpers
+# ---------------------------------------------------------------------------
+
+def infer_url_page_kind(url: str) -> str:
+    """Infer listing/detail from the URL shape only."""
+    from urllib.parse import urlparse
+    path = (urlparse(url).path or "/").lower()
+    path = re.sub(r"/+$", "/", path)
+
+    listing_paths = {
+        "/courses/", "/course/", "/programmes/", "/programme/",
+        "/programs/", "/program/", "/study/", "/study/courses/",
+    }
+    if path in listing_paths:
+        return "listing"
+
+    if re.search(r"/(course|courses|programme|programmes|program|programs)/[^/]+/?$", path):
+        return "detail"
+
+    if re.search(r"(course-search|find-a-course|courses/search|programmes/search|programs/search)", url.lower()):
+        return "listing"
+
+    return "unknown"
+
+
+def slug_tokens_from_url(url: str) -> list[str]:
+    from urllib.parse import urlparse
+    path = (urlparse(url).path or "").lower()
+    slug = path.strip("/").split("/")[-1] if path.strip("/") else ""
+    stop = {"course", "courses", "programme", "programmes", "program", "programs", "study", "ba", "bsc", "ma", "msc", "hons", "degree"}
+    return [t for t in re.split(r"[^a-z0-9]+", slug) if len(t) >= 3 and t not in stop]
+
+
+def text_from_html(html: str, limit: int = 80_000) -> str:
+    if not html:
+        return ""
+    plain = re.sub(r"<script[\s\S]*?</script>", " ", html, flags=re.IGNORECASE)
+    plain = re.sub(r"<style[\s\S]*?</style>", " ", plain, flags=re.IGNORECASE)
+    plain = re.sub(r"<noscript[\s\S]*?</noscript>", " ", plain, flags=re.IGNORECASE)
+    plain = re.sub(r"<[^>]+>", " ", plain)
+    plain = re.sub(r"\s{2,}", " ", plain).strip()
+    return plain[:limit]
+
+
+def score_page_snapshot(requested_url: str, snapshot_url: str, html: str, text: str) -> int:
+    """Score how well a captured snapshot matches the requested university page."""
+    lower_text = (text or "").lower()
+    lower_html = (html or "").lower()
+    combined = (lower_text + "\n" + lower_html[:20_000]).lower()
+    kind = infer_url_page_kind(requested_url)
+    score = 0
+
+    if text and len(text.strip()) > 500:
+        score += min(len(text.strip()) // 250, 40)
+    if html and len(html) > 5000:
+        score += 10
+
+    # URL stability matters. A click that navigates away should usually lose.
+    try:
+        from urllib.parse import urlparse
+        req = urlparse(requested_url)
+        snap = urlparse(snapshot_url or requested_url)
+        if req.netloc == snap.netloc:
+            score += 10
+        if req.path.rstrip("/") == snap.path.rstrip("/"):
+            score += 30
+        elif snap.path and req.path and req.path.rstrip("/") not in snap.path.rstrip("/"):
+            score -= 35
+    except Exception:
+        pass
+
+    tokens = slug_tokens_from_url(requested_url)
+    token_hits = sum(1 for t in tokens if t in combined)
+    score += token_hits * 14
+    if tokens and token_hits == 0 and kind == "detail":
+        score -= 30
+
+    detail_terms = [
+        "course overview", "programme overview", "entry requirements",
+        "fees and funding", "tuition", "international fee", "duration",
+        "intake", "start date", "study mode", "modules", "course structure",
+        "what you will study", "admissions", "apply now", "campus",
+    ]
+    listing_terms = [
+        "find a course", "search courses", "our courses", "all courses",
+        "undergraduate courses", "postgraduate courses", "filter by",
+        "view course", "course search",
+    ]
+    degree_terms = ["ba (hons)", "bsc", "msc", "ma ", "mba", "phd", "foundation degree", "bachelor", "master"]
+
+    detail_hits = sum(1 for t in detail_terms if t in combined)
+    listing_hits = sum(1 for t in listing_terms if t in combined)
+    degree_hits = sum(1 for t in degree_terms if t in combined)
+
+    if kind == "detail":
+        score += detail_hits * 8
+        score += degree_hits * 6
+        if listing_hits >= 3 and detail_hits < 3:
+            score -= 20
+    elif kind == "listing":
+        score += listing_hits * 10
+        score += degree_hits * 5
+        # Many course links on a listing page are valuable even if visible text is messy.
+        linkish = len(re.findall(r"href=[\"'][^\"']*/courses?/[^\"']+", html or "", flags=re.IGNORECASE))
+        score += min(linkish * 4, 60)
+
+    bad_terms = [
+        "student portfolio advice", "portfolio advice", "what is a portfolio",
+        "why is a portfolio important", "cookie preferences", "privacy policy",
+        "terms and conditions", "login", "sign in",
+    ]
+    bad_hits = sum(1 for t in bad_terms if t in combined)
+    score -= bad_hits * 18
+
+    return int(score)
+
+
+async def capture_page_snapshot(page, label: str, requested_url: str) -> dict:
+    html = ""
+    text = ""
+    try:
+        html = await page.content()
+    except Exception:
+        html = ""
+    try:
+        text = await page.locator("body").inner_text(timeout=5000)
+    except Exception:
+        text = text_from_html(html)
+    url = page.url
+    return {
+        "label": label,
+        "url": url,
+        "html": html or "",
+        "text": text or "",
+        "score": score_page_snapshot(requested_url, url, html or "", text or ""),
+    }
+
+
+def choose_best_snapshot(initial: dict, interacted: dict, requested_url: str) -> dict:
+    """Choose the best page snapshot, preferring the interacted version only when it clearly improves content."""
+    if not initial:
+        return interacted
+    if not interacted:
+        return initial
+
+    kind = infer_url_page_kind(requested_url)
+    initial_score = int(initial.get("score", 0))
+    interacted_score = int(interacted.get("score", 0))
+
+    # For detail pages, be conservative: interacted must be at least as relevant
+    # and should not have navigated away.
+    if kind == "detail":
+        if interacted_score >= initial_score + 8:
+            return interacted
+        return initial
+
+    # For listings, scrolling/load-more can be useful, so accept smaller gains.
+    if interacted_score >= initial_score:
+        return interacted
+    return initial
+
+
+def count_program_links_in_markdown(markdown: str) -> int:
+    if not markdown:
+        return 0
+    return len(re.findall(r"^- \[[^\]]+\]\(https?://[^)]+\)", markdown, flags=re.MULTILINE))
 
 # ---------------------------------------------------------------------------
 # Endpoint
@@ -1343,60 +1617,70 @@ async def render(request: RenderRequest):
         await dismiss_cookie_banners(page)
 
         # ----------------------------------------------------------------
-        # Step 4: Auto-scroll (triggers lazy-load and more network requests)
+        # Step 4: Preserve an initial snapshot BEFORE risky interactions
         # ----------------------------------------------------------------
-        await auto_scroll(page, max_scrolls=10, delay_ms=POST_SCROLL_WAIT_MS)
+        initial_snapshot = await capture_page_snapshot(page, "initial", url_str)
+        url_page_kind = infer_url_page_kind(url_str)
 
         # ----------------------------------------------------------------
-        # Step 5: Click load-more buttons (triggers more network requests)
+        # Step 5: Interact carefully. Detail pages are treated conservatively
+        # so helper clicks cannot replace the real course page content.
         # ----------------------------------------------------------------
-        await click_load_more_buttons(page, max_clicks=5, warnings=warnings)
+        if url_page_kind == "detail":
+            await auto_scroll(page, max_scrolls=4, delay_ms=POST_SCROLL_WAIT_MS)
+            await expand_details_and_tabs(page, max_clicks=12, warnings=warnings, preserve_url=True)
+            await auto_scroll(page, max_scrolls=2, delay_ms=POST_SCROLL_WAIT_MS)
+            pages_followed = 0
+        else:
+            await auto_scroll(page, max_scrolls=10, delay_ms=POST_SCROLL_WAIT_MS)
+            await click_load_more_buttons(page, max_clicks=5, warnings=warnings)
+            await expand_details_and_tabs(page, max_clicks=24, warnings=warnings, preserve_url=True)
+            await auto_scroll(page, max_scrolls=5, delay_ms=POST_SCROLL_WAIT_MS)
+            pages_followed = 0
 
         # ----------------------------------------------------------------
-        # Step 6: Expand accordions / tabs / details
-        # ----------------------------------------------------------------
-        await expand_details_and_tabs(page, max_clicks=30, warnings=warnings)
-
-        # ----------------------------------------------------------------
-        # Step 7: Second scroll after expansions
-        # ----------------------------------------------------------------
-        await auto_scroll(page, max_scrolls=5, delay_ms=POST_SCROLL_WAIT_MS)
-
-        # ----------------------------------------------------------------
-        # Step 8: Final wait
+        # Step 6: Final wait and interacted snapshot
         # ----------------------------------------------------------------
         await asyncio.sleep(POST_LOAD_WAIT_MS / 1000)
+        interacted_snapshot = await capture_page_snapshot(page, "interacted", url_str)
+        chosen_snapshot = choose_best_snapshot(initial_snapshot, interacted_snapshot, url_str)
+
+        if chosen_snapshot.get("label") == "initial" and interacted_snapshot.get("score", 0) < initial_snapshot.get("score", 0):
+            warnings.append(
+                f"Using initial page snapshot because post-interaction content scored lower "
+                f"({interacted_snapshot.get('score', 0)} vs {initial_snapshot.get('score', 0)})."
+            )
+        elif chosen_snapshot.get("label") == "initial" and url_page_kind == "detail":
+            warnings.append("Using preserved initial detail-page snapshot to avoid interaction-corrupted content.")
 
         # ----------------------------------------------------------------
-        # Step 9: Collect main page HTML and text
+        # Step 7: Optional pagination only for listing-like URLs/pages
         # ----------------------------------------------------------------
-        main_html = await page.content()
-        all_html_parts.append(main_html)
-
-        main_text = ""
-        try:
-            main_text = await page.locator("body").inner_text(timeout=5000)
-        except Exception:
-            warnings.append("No visible body text extracted from main page.")
-        all_text_parts.append(main_text)
-
-        # ----------------------------------------------------------------
-        # Step 10: Pagination - follow numbered pages
-        # ----------------------------------------------------------------
-        pages_followed = await follow_pagination(page, url_str, warnings)
-
-        if pages_followed > 0:
-            # Collect HTML/text from the last paginated page
+        if url_page_kind != "detail":
             try:
-                paginated_html = await page.content()
-                all_html_parts.append(paginated_html)
-            except Exception:
-                pass
-            try:
-                paginated_text = await page.locator("body").inner_text(timeout=5000)
-                all_text_parts.append(paginated_text)
-            except Exception:
-                pass
+                pages_followed = await follow_pagination(page, url_str, warnings)
+            except Exception as e:
+                warnings.append(f"Pagination check failed: {str(e)[:80]}")
+
+            if pages_followed > 0:
+                try:
+                    paginated_snapshot = await capture_page_snapshot(page, "paginated", url_str)
+                    # Append paginated listing text/html as extra context but do not replace
+                    # the best main snapshot unless it scores better.
+                    if paginated_snapshot.get("score", 0) > chosen_snapshot.get("score", 0):
+                        chosen_snapshot = paginated_snapshot
+                    all_html_parts.append(paginated_snapshot.get("html", ""))
+                    all_text_parts.append(paginated_snapshot.get("text", ""))
+                except Exception:
+                    pass
+
+        # ----------------------------------------------------------------
+        # Step 8: Use the chosen snapshot as the primary rendered page content
+        # ----------------------------------------------------------------
+        main_html = chosen_snapshot.get("html", "")
+        main_text = chosen_snapshot.get("text", "")
+        all_html_parts.insert(0, main_html)
+        all_text_parts.insert(0, main_text)
 
         # ----------------------------------------------------------------
         # Step 11: Process captured network responses
@@ -1408,24 +1692,32 @@ async def render(request: RenderRequest):
             resp_url     = cap["url"]
             content_type = cap["contentType"]
 
-            score, has_strong_signal = score_captured_body(resp_url, body)
+            score, has_strong_signal = score_captured_body(resp_url, body, content_type)
 
-            if score < 10:
-                continue
-
-            # Try to parse as JSON and extract program records
+            # Try to parse as JSON and extract program records. JSON program records
+            # are the only captured responses that should reliably outrank page text.
             programs: list[CapturedProgram] = []
             try:
                 parsed = json.loads(body)
                 programs = extract_programs_from_json(parsed, source_url=url_str)
-            except json.JSONDecodeError:
-                pass  # Not valid JSON - still keep for body preview
+            except Exception:
+                pass
 
+            if programs:
+                score = max(score, min(len(programs) * 20, 160))
+                has_strong_signal = True
+
+            # Keep only genuinely useful captures. This excludes vendor JS and
+            # weak HTML/script previews that polluted the old markdown.
+            if score < 25 and not programs:
+                continue
+
+            preview_limit = 5000 if programs else 1500
             captured_apis.append(CapturedApiResponse(
                 endpointUrl=resp_url,
                 contentType=content_type,
                 score=score,
-                bodyPreview=body[:500],
+                bodyPreview=body[:preview_limit],
                 programs=programs[:200],
                 programCount=len(programs),
                 hasStrongSignal=has_strong_signal,
@@ -1591,8 +1883,8 @@ async def render(request: RenderRequest):
         # ----------------------------------------------------------------
         # Step 14: Warnings
         # ----------------------------------------------------------------
-        html = main_html  # primary HTML is the main page
-        text = "\n\n---\n\n".join(p for p in all_text_parts if p.strip())
+        html = main_html  # primary HTML is the chosen page snapshot
+        text = "\n\n---\n\n".join(p for p in all_text_parts if p and p.strip())
 
         if not text.strip():
             warnings.append("No visible body text extracted.")
@@ -1621,6 +1913,10 @@ async def render(request: RenderRequest):
             capturedProgramCount=total_captured_programs,
             paginationPagesFound=pages_followed,
             renderTimeMs=render_time_ms,
+            snapshotChosen=str(chosen_snapshot.get("label", "")),
+            initialSnapshotScore=int(initial_snapshot.get("score", 0)),
+            interactedSnapshotScore=int(interacted_snapshot.get("score", 0)),
+            finalPageUrl=str(chosen_snapshot.get("url", url_str)),
         )
 
         return RenderResponse(
