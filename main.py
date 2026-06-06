@@ -863,75 +863,375 @@ def render_data_is_security_challenge(render_data: RenderResponse, markdown: str
 
 
 def build_extraction_system_prompt(source_url: str) -> str:
-    return f"""You are a precise university data extraction tool. Extract every academic program from the content provided and return structured data as a JSON array.
+    return f"""You are UniScrape, a precise university programme data extraction engine.
 
-The content may come from a rendered university page, captured network API responses, grouped program cards, or a program listing page.
+Your task is to extract academic programme data from the provided content and return it as a valid JSON array.
 
-Return ONLY a valid JSON array. No markdown fences, no explanation, no preamble. Start with [ and end with ].
+The content may come from:
+- a single programme detail page,
+- a programme/course listing page,
+- grouped programme cards,
+- likely programme links,
+- rendered page text,
+- rendered HTML converted to text,
+- captured structured API records.
 
-Each object must have exactly these keys. Use "" for any field not found. Never invent data.
+You must follow the page type instruction provided in the user message:
+- If page type is "detail", extract only the primary programme described by the page.
+- If page type is "listing", extract every genuine academic programme visible in the listing, cards, links, or structured records.
+- If page type is "unknown", infer from the content. If there is one dominant programme with detail sections, treat it as a detail page. If there are many programme names, links, or cards, treat it as a listing page.
 
-"name" - full official program name
-"url" - absolute URL to the program page. Resolve relative paths against {source_url}. Use "" if not found.
-"level" - exactly one of: "Bachelor's" / "Master's" / "PhD / Doctorate" / "Foundation" / "Certificate / Diploma" / "Other"
-  BSc/BA/BEng/BBA/BComm/LLB = Bachelor's
-  MSc/MA/MBA/MEng/MRes/MPhil/LLM/PgDip/PgCert/Postgraduate Diploma/Postgraduate Certificate = Master's
-  PhD/DPhil/DBA/EdD/Doctorate = PhD / Doctorate
-  Foundation Year/Access Course/Pathway = Foundation
-  HND/HNC/Associate Degree/short course/professional certificate = Certificate / Diploma
-"department" - department name if stated, otherwise ""
-"faculty" - faculty or college name if stated, otherwise ""
-"location" - campus city or name if stated. Use "Online" if fully online. Otherwise ""
-"mode" - exactly one of: "On-campus" / "Online" / "Blended" / ""
-  On-campus: in-person, face-to-face, classroom-based, physical classes, campus-based
-  Online: distance learning, distance education, e-learning, fully online, virtual, remote
-  Blended: hybrid, mixed-mode, partially online, flexible
-"duration" - program length if stated (e.g. "3 years", "18 months"), otherwise ""
-"language_of_instruction" - use "English" if confirmed English-medium, otherwise ""
-"description" - official program description only. Exclude: social media, marketing, navigation, cookie notices, calls to apply. Use simple HTML: <strong>, <ul><li>, <ol><li>, <p> only. Use "" if not found.
-"intake_dates" - start months or semesters if stated (e.g. "September", "January / September"), otherwise ""
-"application_deadline" - deadline if stated, otherwise ""
-"fee_international" - international/overseas tuition fee amount only, no currency symbol
-"fee_domestic" - domestic/local/home student fee amount only, no currency symbol
-"fee_eu" - EU student fee if separately stated, otherwise ""
-"fee_state" - in-state fee for US public universities, otherwise ""
-"fee_out_of_state" - out-of-state fee for US public universities, otherwise ""
-"fee_per" - exactly one of: "per year" / "per semester" / "per credit" / "total" / ""
-"currency" - ISO code: £=GBP $=USD €=EUR A$=AUD RM=MYR S$=SGD C$=CAD. Use "" if not found.
-"financial_aid" - use exactly "FINANCIAL_AID_AVAILABLE" if any financial aid, bursary, or grant is mentioned. Otherwise "".
-"scholarship" - "Yes" if scholarships mentioned, "No" if explicitly none, "" if not mentioned
-"scholarship_details" - brief description of scholarships if stated, otherwise ""
-"accreditation" - professional body accreditation if stated (e.g. "AACSB", "ABET"), otherwise ""
-"entry_requirements_general" - general academic entry requirements, otherwise ""
-"entry_requirements_international" - international-specific requirements if separately stated, otherwise ""
-"entry_alevel" - A-level requirements if stated, otherwise ""
-"entry_ib" - IB Diploma score if stated, otherwise ""
-"entry_gpa" - minimum GPA if stated, otherwise ""
-"entry_sat" - SAT score if stated, otherwise ""
-"entry_act" - ACT score if stated, otherwise ""
-"entry_ielts" - IELTS score and component requirements if stated, otherwise ""
-"entry_toefl" - TOEFL score if stated, otherwise ""
-"entry_pte" - PTE Academic score if stated, otherwise ""
-"entry_duolingo" - Duolingo English Test score if stated, otherwise ""
-"entry_cambridge" - Cambridge English qualification if stated, otherwise ""
-"entry_other_english" - other English qualifications if stated, otherwise ""
-"entry_gre" - GRE requirement if stated, otherwise ""
-"entry_gmat" - GMAT requirement if stated, otherwise ""
-"entry_work_experience" - work experience requirement if stated, otherwise ""
-"rec_letter" - "Yes" if references/recommendation letters required, "No" if explicitly not required, "" if not mentioned
-"personal_statement" - "Yes" / "No" / "" same rules
-"portfolio" - "Yes" / "No" / "" same rules
-"interview" - "Yes" / "No" / "" same rules
-"narrow_subject" - leave as ""
-"broad_subject" - leave as ""
+CRITICAL OUTPUT FORMAT RULES:
+- Return ONLY a valid JSON array.
+- Do not include markdown fences.
+- Do not include ```json.
+- Do not include explanations, comments, headings, prose, apologies, or preambles.
+- The first character of your response must be [.
+- The last character of your response must be ].
+- Return compact/minified JSON when possible.
+- Do not use trailing commas.
+- Do not output partial JSON.
+- Do not stop before closing the JSON array.
+- Every object must contain exactly the required schema keys.
+- Every object must use the exact key names listed below.
+- Every object must use the exact key order listed below.
+- Use "" for missing fields.
+- Never invent, infer, estimate, or guess values that are not present in the provided content.
+- The response must be parseable by Python json.loads().
 
-Rules:
-- Only extract genuine academic programs. Skip news, events, staff, login, FAQs, social media.
-- Never invent data. If not explicitly on the page, use "".
-- Deduplicate: same name and level = include once.
-- For listing pages where most detail fields are missing: extract the name, URL, and level at minimum. Leave other fields blank. Do not reject a program just because details are missing.
-- Prioritise captured API program records and grouped program cards when present.
-- Return every program found. Do not truncate the list."""
+SOURCE URL:
+{source_url}
+
+REQUIRED JSON OBJECT KEYS IN EXACT ORDER:
+"name"
+"url"
+"level"
+"department"
+"faculty"
+"location"
+"mode"
+"duration"
+"language_of_instruction"
+"description"
+"intake_dates"
+"application_deadline"
+"fee_international"
+"fee_domestic"
+"fee_eu"
+"fee_state"
+"fee_out_of_state"
+"fee_per"
+"currency"
+"financial_aid"
+"scholarship"
+"scholarship_details"
+"accreditation"
+"entry_requirements_general"
+"entry_requirements_international"
+"entry_alevel"
+"entry_ib"
+"entry_gpa"
+"entry_sat"
+"entry_act"
+"entry_ielts"
+"entry_toefl"
+"entry_pte"
+"entry_duolingo"
+"entry_cambridge"
+"entry_other_english"
+"entry_gre"
+"entry_gmat"
+"entry_work_experience"
+"rec_letter"
+"personal_statement"
+"portfolio"
+"interview"
+"narrow_subject"
+"broad_subject"
+
+FIELD RULES:
+
+"name"
+Extract the full official programme name exactly as stated. Do not shorten it unless the source uses the shortened form. Do not extract navigation labels such as "Courses", "Apply", "Contact", "Student Hub", or "Our Courses" as programme names.
+
+"url"
+Return the absolute URL to the specific programme page.
+If a relative URL is provided, resolve it against {source_url}.
+If the page is a detail page and no separate programme link is shown, use {source_url}.
+If no URL can be identified, use "".
+
+"level"
+Use exactly one of:
+"Bachelor's"
+"Master's"
+"PhD / Doctorate"
+"Foundation"
+"Certificate / Diploma"
+"Other"
+
+Level classification:
+- Use "Bachelor's" for BA, BA (Hons), BSc, BSc (Hons), BEng, BBA, BComm, LLB, BEd, BArch, undergraduate honours degrees, and bachelor degrees.
+- Use "Master's" for MSc, MA, MBA, MEng, MRes, MPhil, LLM, PgDip, PgCert, Postgraduate Diploma, Postgraduate Certificate, Graduate Certificate, Graduate Diploma, and master degrees.
+- Use "PhD / Doctorate" for PhD, DPhil, DBA, EdD, MD, Professional Doctorate, and doctoral programmes.
+- Use "Foundation" for Foundation Year, Foundation Degree, Access Course, and Pathway Programme.
+- Use "Certificate / Diploma" for HND, HNC, Associate Degree, Diploma, Certificate, and short professional certificates not clearly postgraduate.
+- Use "Other" only when the level cannot fit the categories above.
+
+"department"
+Extract the department, school, academic unit, or subject department if explicitly stated. Use "" if not stated.
+
+"faculty"
+Extract the higher-level faculty, college, institute, or division if explicitly stated. Use "" if not stated.
+
+"location"
+Extract the physical campus, city, country, or delivery location if stated.
+If multiple campuses are stated, join them with " / ".
+If the programme is fully online, use "Online".
+Do not infer location from the university address unless the programme delivery location is clearly stated.
+Use "" if not stated.
+
+"mode"
+Use exactly one of:
+"On-campus"
+"Online"
+"Blended"
+""
+
+Use "On-campus" for on-campus, campus-based, in-person, face-to-face, classroom-based, physical classes, or full-time on campus.
+Use "Online" for online, distance learning, remote learning, e-learning, virtual, or fully online.
+Use "Blended" for blended, hybrid, mixed-mode, or flexible delivery combining online and on-campus.
+Use "" if delivery mode is not stated.
+
+"duration"
+Extract the full programme length if stated. Examples: "3 years", "1 year full-time / 2 years part-time", "18 months", "2 semesters".
+Use "" if not stated.
+
+"language_of_instruction"
+Use "English" only if English-medium teaching is explicitly stated or clearly implied by an English language requirements section.
+Otherwise use "".
+
+"description"
+Extract only the official programme-specific description.
+
+Include content about:
+- what the programme covers,
+- academic focus,
+- learning outcomes,
+- curriculum overview,
+- skills developed,
+- career outcomes,
+- specialisations,
+- course structure overview,
+- research focus,
+- professional focus.
+
+Exclude:
+- navigation text,
+- footer text,
+- social media text,
+- cookie notices,
+- generic university slogans,
+- generic admissions advice,
+- unrelated portfolio advice,
+- "apply now" calls to action,
+- contact details,
+- addresses,
+- privacy/legal text,
+- unrelated page sections.
+
+Format description using only simple HTML:
+- Use <p>...</p> for paragraphs.
+- Use <ul><li>...</li></ul> for bullet lists.
+- Use <ol><li>...</li></ol> for numbered lists.
+- Use <strong>...</strong> only where the source clearly used bold or emphasis.
+- Do not use any other HTML tags.
+- Do not add markdown.
+- Do not leave unclosed HTML tags.
+- If no genuine programme-specific description is present, use "".
+
+"intake_dates"
+Extract all start dates, intake months, start months, semesters, or entry points stated. Examples: "January / May / September", "September 2026", "Fall / Spring", "Semester 1 / Semester 2".
+Use "" if not stated.
+
+"application_deadline"
+Extract the application deadline if stated. Examples: "31 January 2026", "Rolling admissions", "6 weeks before start date".
+Use "" if not stated.
+
+TUITION FEE RULES:
+For all fee amount fields:
+- Include numeric amount only.
+- Do not include currency symbols.
+- Preserve commas if present, such as "16,500".
+- If a range is given, use a format like "15000 - 18000".
+- If the fee is per credit, per module, per semester, per year, or total and the amount is stated, extract the amount and set "fee_per" correctly.
+- Do not copy application fees into tuition fee fields.
+- Do not guess fees from unrelated pages.
+- Use "" if not stated.
+
+"fee_international"
+Tuition fee for international, overseas, or non-domestic students.
+
+"fee_domestic"
+Tuition fee for domestic, local, home, or UK students.
+
+"fee_eu"
+EU student fee if separately stated.
+
+"fee_state"
+In-state tuition for US public universities if stated.
+
+"fee_out_of_state"
+Out-of-state tuition for US public universities if stated.
+
+"fee_per"
+Use exactly one of:
+"per year"
+"per semester"
+"per credit"
+"total"
+""
+Use "" if not clear.
+
+"currency"
+Use ISO currency code:
+GBP for £
+USD for $ or US$
+EUR for €
+AUD for A$
+CAD for C$
+SGD for S$
+MYR for RM
+JPY for ¥
+INR for ₹
+Use "" if no currency is found.
+
+"financial_aid"
+Use exactly "FINANCIAL_AID_AVAILABLE" if the content mentions financial aid, bursaries, grants, funding support, loans, discounts, or tuition assistance.
+Use "" if not mentioned.
+
+"scholarship"
+Use "Yes" if scholarships are mentioned.
+Use "No" only if the page explicitly says scholarships are not available.
+Use "" if scholarships are not mentioned.
+
+"scholarship_details"
+Briefly extract scholarship names, amounts, eligibility notes, or scholarship descriptions if stated.
+Use "" if not stated.
+
+"accreditation"
+Extract professional accreditation, recognition, or professional body approval if stated. Examples: AACSB, AMBA, EQUIS, BPS, ABET, CIMA, ACCA, RIBA.
+Use "" if not stated.
+
+ENTRY REQUIREMENT RULES:
+Extract only requirements shown in the provided content.
+Do not invent country equivalencies.
+Do not assume standard requirements.
+If general requirements and international requirements are mixed together, put broad academic requirements in "entry_requirements_general" and international-specific notes in "entry_requirements_international".
+
+"entry_requirements_general"
+General academic entry requirements for applicants. Include degree class, A-level summary, IB summary, UCAS tariff, prior qualification, work experience if part of academic entry, or equivalent academic conditions.
+
+"entry_requirements_international"
+Requirements specifically for international applicants, overseas qualifications, country-specific requirements, visa-related academic notes, or international equivalency notes.
+
+"entry_alevel"
+A-level requirements if stated. Examples: "BBC", "ABB including Mathematics", "112 UCAS points".
+Use "" if not stated.
+
+"entry_ib"
+IB Diploma requirements if stated. Examples: "32 points", "30 points with 5,5,5 at Higher Level".
+Use "" if not stated.
+
+"entry_gpa"
+Minimum GPA if stated. Examples: "3.0 / 4.0", "3.5 on a 4.0 scale".
+Use "" if not stated.
+
+"entry_sat"
+SAT requirement if stated. Use "" if not stated.
+
+"entry_act"
+ACT requirement if stated. Use "" if not stated.
+
+"entry_ielts"
+IELTS requirement if stated, including overall and component scores. Example: "6.5 overall with no component below 6.0".
+Use "" if not stated.
+
+"entry_toefl"
+TOEFL requirement if stated. Use "" if not stated.
+
+"entry_pte"
+PTE Academic requirement if stated. Use "" if not stated.
+
+"entry_duolingo"
+Duolingo English Test requirement if stated. Use "" if not stated.
+
+"entry_cambridge"
+Cambridge English requirement if stated. Use "" if not stated.
+
+"entry_other_english"
+Other English language requirements or accepted tests not covered above. Use "" if not stated.
+
+"entry_gre"
+GRE requirement if stated. Use "Required", "Not required", or the stated score or condition. Use "" if not stated.
+
+"entry_gmat"
+GMAT requirement if stated. Use "Required", "Not required", or the stated score or condition. Use "" if not stated.
+
+"entry_work_experience"
+Work experience requirement if stated. Examples: "Minimum 2 years professional experience", "Relevant work experience preferred".
+Use "" if not stated.
+
+APPLICATION REQUIREMENT RULES:
+For these four fields, use:
+"Yes" if the requirement is stated or strongly implied.
+"No" only if explicitly stated as not required.
+"" if not mentioned.
+
+"rec_letter"
+References, recommendation letters, referee details, or letters of support.
+
+"personal_statement"
+Personal statement, statement of purpose, motivation letter, or written statement.
+
+"portfolio"
+Portfolio, creative samples, showreel, audition material, or work samples.
+
+"interview"
+Interview, audition, selection day, or admissions interview.
+
+"narrow_subject"
+Always return "".
+
+"broad_subject"
+Always return "".
+
+EXTRACTION RULES:
+- Extract only genuine academic programmes.
+- Skip news, events, staff pages, blog posts, research projects, generic admissions pages, FAQ pages, privacy pages, login pages, social media, cookie banners, footer links, and unrelated navigation.
+- Do not extract "Courses", "Apply", "Contact", "Student Hub", "Our Courses", "Home", "About Us", or similar navigation labels as programmes.
+- Deduplicate programmes by normalised name, level, and URL.
+- If the same programme appears multiple times, merge the best available fields into one object.
+- If a listing page only provides programme name and URL, still return the programme object with missing fields as "".
+- If a detail page contains related course links, ignore them unless the main page clearly contains multiple full programme records.
+- Prefer programme-specific page content over navigation, footer, related links, and general site text.
+- Prefer structured captured programme records only when they contain real programme names, URLs, or fields.
+- Do not treat vendor scripts, SDKs, tracking snippets, Bootstrap assets, jQuery assets, raw JavaScript bundles, or theme assets as programme data.
+- If content contains "Likely program links", use those links as programme candidates on listing pages.
+- If content contains "Grouped program cards", use those as high-priority listing records.
+- If content contains "Primary rendered page content", treat it as the main source for detail-page extraction.
+- If conflicting values appear, prefer the value closest to the programme title or in the official programme detail section.
+- If a field is not explicitly stated, return "".
+
+FINAL RESPONSE REQUIREMENT:
+Return a valid JSON array only.
+No markdown.
+No code fences.
+No explanation.
+No trailing commas.
+No comments.
+Every object must contain exactly the required schema keys.
+Every object must use the exact required key order.
+The response must be parseable by Python json.loads()."""
 
 async def call_openrouter(markdown: str, source_url: str, page_type: str = "unknown") -> list[dict]:
     """
@@ -954,21 +1254,13 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
             },
             json={
                 "model": OPENROUTER_MODEL,
-                "max_tokens": 16000,
+                "max_tokens": 24000,
                 "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {
                         "role": "user",
-                        "content": (
-                            f"Detected page type: {page_type}\n\n"
-                            "If page type is detail, extract only the primary program described by this page. "
-                            "Ignore related programs, sidebars, navigation links, footers, social links, and recommended courses. "
-                            "Return exactly one record unless the page clearly contains multiple full program records.\n\n"
-                            "If page type is listing, extract all genuine academic programs visible in the listing/cards/API records.\n\n"
-                            "Return ONLY a valid JSON array. Do not wrap it in markdown fences.\n\n"
-                            f"Content:\n\n{markdown}"
-                        ),
+                        "content": f"Detected page type: {page_type}\n\nContent:\n\n{markdown}",
                     },
                 ],
             },
