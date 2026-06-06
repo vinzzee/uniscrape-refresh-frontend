@@ -933,19 +933,17 @@ Rules:
 - Prioritise captured API program records and grouped program cards when present.
 - Return every program found. Do not truncate the list."""
 
-
 async def call_openrouter(markdown: str, source_url: str, page_type: str = "unknown") -> list[dict]:
     """
     Send extraction markdown to OpenRouter and return a parsed program list.
-    Raises ValueError if no programs are found or JSON cannot be parsed.
-    Raises httpx.HTTPStatusError on API errors.
+    Handles raw JSON arrays, fenced ```json blocks, and extra text around JSON.
     """
     if not OPENROUTER_API_KEY:
         raise ValueError("OPENROUTER_API_KEY environment variable is not set.")
 
     system_prompt = build_extraction_system_prompt(source_url)
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with httpx.AsyncClient(timeout=180.0) as client:
         response = await client.post(
             OPENROUTER_URL,
             headers={
@@ -960,7 +958,18 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
                 "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"Detected page type: {page_type}\n\nIf page type is detail, extract only the primary program described by this page. Ignore related programs, sidebars, navigation links, footers, social links, and recommended courses. Return exactly one record unless the page clearly contains multiple full program records.\n\nIf page type is listing, extract all genuine academic programs visible in the listing/cards/API records.\n\nContent:\n\n{markdown}"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Detected page type: {page_type}\n\n"
+                            "If page type is detail, extract only the primary program described by this page. "
+                            "Ignore related programs, sidebars, navigation links, footers, social links, and recommended courses. "
+                            "Return exactly one record unless the page clearly contains multiple full program records.\n\n"
+                            "If page type is listing, extract all genuine academic programs visible in the listing/cards/API records.\n\n"
+                            "Return ONLY a valid JSON array. Do not wrap it in markdown fences.\n\n"
+                            f"Content:\n\n{markdown}"
+                        ),
+                    },
                 ],
             },
         )
@@ -973,22 +982,34 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
             )
 
     data = response.json()
+
     try:
         raw_text = data["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"Unexpected OpenRouter response shape: {str(exc)}")
 
-        clean = raw_text.strip()
+    if not raw_text or not str(raw_text).strip():
+        raise ValueError("Model returned an empty response.")
 
-    # Handle model responses wrapped in markdown fences, e.g. ```json ... ```
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", clean, flags=re.IGNORECASE)
+    clean = str(raw_text).strip()
+
+    # Handle markdown fenced responses like:
+    # ```json
+    # [...]
+    # ```
+    fence_match = re.search(
+        r"```(?:json)?\s*([\s\S]*?)\s*```",
+        clean,
+        flags=re.IGNORECASE,
+    )
+
     if fence_match:
         clean = fence_match.group(1).strip()
     else:
         clean = re.sub(r"^```(?:json)?\s*", "", clean, flags=re.IGNORECASE).strip()
         clean = re.sub(r"\s*```$", "", clean).strip()
 
-    # First try parsing the cleaned response directly.
+    # Try direct parse first.
     try:
         parsed = json.loads(clean)
         if isinstance(parsed, list):
@@ -996,23 +1017,26 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
     except json.JSONDecodeError:
         pass
 
-    # Then try extracting the JSON array only.
+    # Fallback: extract the outermost JSON array from extra text.
     start = clean.find("[")
     end = clean.rfind("]")
 
     if start != -1 and end != -1 and end > start:
         json_text = clean[start:end + 1]
+
         try:
             parsed = json.loads(json_text)
             if isinstance(parsed, list):
                 return parsed
         except json.JSONDecodeError as exc:
             raise ValueError(
-                f"Could not parse extracted JSON array: {exc}. Raw response (first 500 chars): {raw_text[:500]}"
+                f"Could not parse extracted JSON array: {exc}. "
+                f"Raw response (first 500 chars): {str(raw_text)[:500]}"
             )
 
     raise ValueError(
-        f"Could not parse model response as JSON array. Raw response (first 500 chars): {raw_text[:500]}"
+        f"Could not parse model response as JSON array. "
+        f"Raw response (first 500 chars): {str(raw_text)[:500]}"
     )
 
 # ---------------------------------------------------------------------------
