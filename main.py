@@ -1221,6 +1221,8 @@ EXTRACTION RULES:
 - If content contains "Primary rendered page content", treat it as the main source for detail-page extraction.
 - If conflicting values appear, prefer the value closest to the programme title or in the official programme detail section.
 - If a field is not explicitly stated, return "".
+- Return every genuine academic programme found in the provided content. Do not arbitrarily truncate the programme list. If the content contains 9 genuine programme links, return 9 programme objects. If it contains 40 genuine programme cards, return 40 programme objects. Only skip duplicated or non-academic items such as navigation links, events, staff pages, blog posts, social media links, or generic admissions pages.
+- For the "description" field, use only programme-specific academic description text. Do not use generic university marketing text, navigation text, footer text, or social/promotional text as the description. Exclude phrases and sections such as "Follow us on Instagram", "Find us on Facebook", "Connect with us on LinkedIn", "Apply now", "Contact admissions", "Why study with us", "Explore our campus", "Join our community", cookie notices, privacy text, and generic slogans unless the text clearly describes the exact programme being extracted.
 
 FINAL RESPONSE REQUIREMENT:
 Return a valid JSON array only.
