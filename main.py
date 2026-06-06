@@ -125,6 +125,14 @@ GENERIC_REJECT_KEYWORDS = {
     "social media", "login", "sign in", "menu", "navigation",
 }
 
+JUNK_LINK_PATTERNS = re.compile(
+    r"(facebook\.com|instagram\.com|linkedin\.com|twitter\.com|x\.com|"
+    r"youtube\.com|youtu\.be|tiktok\.com|snapchat\.com|threads\.net|"
+    r"wa\.me|whatsapp\.com|mailto:|tel:|cookie|privacy|terms|gdpr|"
+    r"login|logout|signin|signup|share=|/share/|/social/)",
+    re.IGNORECASE,
+)
+
 COOKIE_BUTTON_TEXTS = [
     "accept all", "accept cookies", "accept", "agree", "i agree",
     "allow all", "allow cookies", "ok", "okay", "got it",
@@ -322,6 +330,10 @@ class ExtractResponse(BaseModel):
     modelUsed: str = ""
     source: str = ""
     debug: bool = False
+    pageType: str = "unknown"
+    preparserRan: bool = False
+    markdownCharsBeforePreparser: int = 0
+    markdownCharsAfterPreparser: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -667,6 +679,74 @@ def preparse_program_blocks(markdown: str) -> str:
 
     return combined
 
+def detect_page_type(markdown: str, url: str = "") -> str:
+    """
+    Classify the rendered content before preparsing.
+
+    Important rule:
+    - Only "listing" pages go through preparse_program_blocks().
+    - "detail" and "unknown" pages are left untouched to avoid turning sidebars,
+      related courses, and navigation links into fake program records.
+    """
+    text = (markdown or "").lower()
+    url_l = (url or "").lower()
+
+    listing_signals = [
+        "find a course", "search courses", "course search", "all courses",
+        "our courses", "browse courses", "filter by", "subject area",
+        "load more", "view course", "view programme", "view program",
+        "undergraduate courses", "postgraduate courses", "search results",
+    ]
+
+    detail_signals = [
+        "course overview", "programme overview", "program overview",
+        "entry requirements", "admission requirements", "tuition fees",
+        "international fees", "modules", "what you will study",
+        "career opportunities", "apply now", "duration", "intake",
+        "start date", "study mode", "campus", "qualification",
+        "course content", "fees and funding", "how to apply",
+    ]
+
+    detail_url_hints = [
+        "/courses/", "/course/", "/programmes/", "/programme/",
+        "/programs/", "/program/",
+    ]
+
+    listing_url_hints = [
+        "course-search", "find-a-course", "courses/search", "programmes/search",
+        "programs/search", "/courses?", "/programmes?", "/programs?",
+    ]
+
+    listing_score = sum(1 for s in listing_signals if s in text)
+    detail_score = sum(1 for s in detail_signals if s in text)
+
+    program_card_count = len(re.findall(r"^##\s+Program card\b", markdown or "", re.MULTILINE | re.IGNORECASE))
+    program_record_count = len(re.findall(r"^Name:\s*.+", markdown or "", re.MULTILINE))
+    link_count = len(re.findall(r"\[[^\]]+\]\((https?://[^)]+)\)", markdown or ""))
+
+    if any(h in url_l for h in detail_url_hints):
+        detail_score += 2
+    if any(h in url_l for h in listing_url_hints):
+        listing_score += 3
+
+    # Captured API records or many grouped cards strongly indicate a listing.
+    if program_record_count >= 5 or program_card_count >= 5:
+        return "listing"
+
+    # A detail URL with detail content should stay detail even if it has related links.
+    if detail_score >= 3 and any(h in url_l for h in detail_url_hints):
+        return "detail"
+
+    if detail_score >= 4 and listing_score < 3:
+        return "detail"
+
+    if listing_score >= 3 and link_count >= 5:
+        return "listing"
+
+    if detail_score >= 3:
+        return "detail"
+
+    return "unknown"
 
 def is_security_challenge_text(text: str) -> bool:
     """Detect Cloudflare/security challenge pages before sending content to the model."""
@@ -774,7 +854,7 @@ Rules:
 - Return every program found. Do not truncate the list."""
 
 
-async def call_openrouter(markdown: str, source_url: str) -> list[dict]:
+async def call_openrouter(markdown: str, source_url: str, page_type: str = "unknown") -> list[dict]:
     """
     Send extraction markdown to OpenRouter and return a parsed program list.
     Raises ValueError if no programs are found or JSON cannot be parsed.
@@ -800,7 +880,7 @@ async def call_openrouter(markdown: str, source_url: str) -> list[dict]:
                 "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"Extract all academic programs from this content:\n\n{markdown}"},
+                    {"role": "user", "content": f"Detected page type: {page_type}\n\nIf page type is detail, extract only the primary program described by this page. Ignore related programs, sidebars, navigation links, footers, social links, and recommended courses. Return exactly one record unless the page clearly contains multiple full program records.\n\nIf page type is listing, extract all genuine academic programs visible in the listing/cards/API records.\n\nContent:\n\n{markdown}"},
                 ],
             },
         )
@@ -1070,11 +1150,43 @@ def has_any_keyword(text: str, keywords) -> bool:
     return any(kw in lower for kw in keywords)
 
 
+def is_junk_link(href: str = "", text: str = "") -> bool:
+    """Reject social, auth, legal, and tracking links before program scoring."""
+    combined = f"{href or ''} {text or ''}".lower()
+    return bool(JUNK_LINK_PATTERNS.search(combined))
+
+
 def is_likely_program_link(link: dict) -> bool:
-    text     = (link.get("text") or "").lower()
-    href     = (link.get("href") or "").lower()
-    combined = text + " " + href
-    return any(kw in combined for kw in PROGRAM_KEYWORDS)
+    """Score links conservatively so social/footer links never outrank course URLs."""
+    text = (link.get("text") or "").strip()
+    href = (link.get("href") or "").strip()
+
+    if is_junk_link(href, text):
+        return False
+
+    text_l = text.lower()
+    href_l = href.lower()
+    combined = f"{text_l} {href_l}"
+
+    score = 0
+
+    # Strong URL patterns for actual course/program pages or course-search results.
+    if re.search(r"/(course|courses|programme|programmes|program|programs|study)/", href_l):
+        score += 4
+    if re.search(r"/(undergraduate|postgraduate|degrees?|subjects?)/", href_l):
+        score += 3
+
+    # Strong text/title evidence.
+    if has_any_keyword(text_l, STRONG_PROGRAM_TITLE_KEYWORDS):
+        score += 4
+    if has_any_keyword(combined, PROGRAM_KEYWORDS):
+        score += 2
+
+    # Very generic university links should not count unless paired with stronger evidence.
+    if text_l in {"study", "courses", "programmes", "programs", "undergraduate", "postgraduate"}:
+        score -= 1
+
+    return score >= 3
 
 
 def clean_card_text(text: str) -> str:
@@ -1556,15 +1668,29 @@ async def extract(request: ExtractRequest):
     if not OPENROUTER_API_KEY and not request.debug:
         raise HTTPException(status_code=503, detail="Server not configured: OPENROUTER_API_KEY not set.")
 
-    # Reuse the existing render endpoint logic so /render remains the single
-    # source of truth for page acquisition.
+    # Reuse /render as the single source of truth for acquisition.
     render_data = await render(RenderRequest(url=request.url))
-    extraction_markdown = build_extraction_markdown(render_data, url_str)
-    extraction_markdown = preparse_program_blocks(extraction_markdown)
+
+    markdown = build_extraction_markdown(render_data, url_str)
+    markdown_before_preparser = markdown
+    page_type = detect_page_type(markdown_before_preparser, url_str)
+
+    if page_type == "listing":
+        markdown = preparse_program_blocks(markdown_before_preparser)
+        preparser_ran = True
+    else:
+        # Detail/unknown pages must stay untouched. This prevents sidebars,
+        # related courses, navigation, and social links from becoming fake records.
+        markdown = markdown_before_preparser
+        preparser_ran = False
+
+    markdown_chars_before = len(markdown_before_preparser or "")
+    markdown_chars_after = len(markdown or "")
 
     warnings = list(render_data.warnings or [])
+    warnings.append(f"Detected page type: {page_type}; preparser ran: {'yes' if preparser_ran else 'no'}.")
 
-    if render_data_is_security_challenge(render_data, extraction_markdown):
+    if render_data_is_security_challenge(render_data, markdown):
         warning = "Rendered page appears to be a Cloudflare/security verification page, not university content."
         warnings.append(warning)
 
@@ -1572,12 +1698,16 @@ async def extract(request: ExtractRequest):
             return ExtractResponse(
                 programs=[],
                 programCount=0,
-                markdown=extraction_markdown,
+                markdown=markdown,
                 renderStats=render_data.stats,
                 warnings=warnings,
                 modelUsed=OPENROUTER_MODEL,
                 source="debug - blocked/security challenge detected",
                 debug=True,
+                pageType=page_type,
+                preparserRan=preparser_ran,
+                markdownCharsBeforePreparser=markdown_chars_before,
+                markdownCharsAfterPreparser=markdown_chars_after,
             )
 
         raise HTTPException(
@@ -1589,16 +1719,20 @@ async def extract(request: ExtractRequest):
         return ExtractResponse(
             programs=[],
             programCount=0,
-            markdown=extraction_markdown,
+            markdown=markdown,
             renderStats=render_data.stats,
             warnings=warnings,
             modelUsed=OPENROUTER_MODEL,
             source="debug - no model call",
             debug=True,
+            pageType=page_type,
+            preparserRan=preparser_ran,
+            markdownCharsBeforePreparser=markdown_chars_before,
+            markdownCharsAfterPreparser=markdown_chars_after,
         )
 
     try:
-        raw_programs = await call_openrouter(extraction_markdown, url_str)
+        raw_programs = await call_openrouter(markdown, url_str, page_type=page_type)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except httpx.HTTPStatusError as exc:
@@ -1633,22 +1767,29 @@ async def extract(request: ExtractRequest):
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-
         validated.append(program)
 
     if not validated:
         raise HTTPException(
             status_code=422,
-            detail=f"Model returned no valid programs. Markdown length: {len(extraction_markdown)}. Check /extract with debug=true to inspect content.",
+            detail=(
+                "Model returned no valid programs. "
+                f"Page type: {page_type}. Preparser ran: {'yes' if preparser_ran else 'no'}. "
+                f"Markdown length: {len(markdown)}. Run /extract with debug=true to inspect content."
+            ),
         )
 
     return ExtractResponse(
         programs=validated,
         programCount=len(validated),
-        markdown=extraction_markdown,
+        markdown=markdown,
         renderStats=render_data.stats,
         warnings=warnings,
         modelUsed=OPENROUTER_MODEL,
         source="playwright + openrouter",
         debug=False,
+        pageType=page_type,
+        preparserRan=preparser_ran,
+        markdownCharsBeforePreparser=markdown_chars_before,
+        markdownCharsAfterPreparser=markdown_chars_after,
     )
