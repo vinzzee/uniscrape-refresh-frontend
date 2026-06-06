@@ -11,6 +11,7 @@ import time
 import httpx
 from contextlib import asynccontextmanager
 from typing import List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -151,6 +152,64 @@ DETAIL_REVEAL_TEXTS = [
     "read more", "learn more",
 ]
 
+# ---- Depth-1 crawl config: Phase 1 link analysis only ----
+
+CRAWL_DEFAULT_MAX_PAGES = 20
+CRAWL_HARD_MAX_PAGES = 50
+
+# Present now for request compatibility, but not used for detail crawling in Phase 1.
+CRAWL_DEFAULT_DELAY_MS = 1500
+CRAWL_MIN_DELAY_MS = 800
+CRAWL_MAX_DELAY_MS = 5000
+
+# Minimum score for a link to be considered a likely programme detail page.
+CRAWL_LINK_SCORE_THRESHOLD = 10
+
+# URL path segments that are strong positive signals for programme detail pages.
+CRAWL_POSITIVE_PATH_SEGMENTS = re.compile(
+    r"/(course|courses|programme|programmes|program|programs|"
+    r"undergraduate|postgraduate|study|degrees|degree|modules|"
+    r"ba-|bsc-|beng-|bba-|llb-|ma-|msc-|mba-|meng-|mres-|mphil-|llm-|"
+    r"pgdip-|pgcert-|phd-|dphil-|dba-|foundation-)",
+    re.IGNORECASE,
+)
+
+# URL/path/link targets that are almost never programme detail pages.
+CRAWL_REJECT_PATTERNS = re.compile(
+    r"(\/apply|\/application|apply-now|\/admissions\/apply|"
+    r"\/contact|\/enquire|\/enquiry|\/enquiry-form|"
+    r"\/portfolio|\/events|\/news|\/blog|\/staff|\/about|"
+    r"\/login|\/register|\/sign-in|\/sign-up|\/account|"
+    r"\/search\?|\/find\?|\/privacy|\/cookie|\/terms|\/sitemap|"
+    r"\/accessibility|\/faqs|\/faq|\/help|\/support|"
+    r"\/alumni|\/research|\/library|\/careers|\/jobs|"
+    r"\/social|\/facebook|\/twitter|\/instagram|\/linkedin|\/youtube|"
+    r"\/press|\/media|\/news-and-events|"
+    r"javascript:|mailto:|tel:|"
+    r"\.pdf($|\?)|\.docx?($|\?)|\.xlsx?($|\?)|\.pptx?($|\?)|\.zip($|\?))",
+    re.IGNORECASE,
+)
+
+# Link text that usually indicates navigation/utility rather than a programme.
+CRAWL_REJECT_LINK_TEXT = re.compile(
+    r"^(apply|apply now|enquire|enquire now|contact us|find out more|"
+    r"read more|learn more|view more|more info|"
+    r"back to top|skip to|cookie|privacy|terms|login|sign in|"
+    r"home|search|menu|close|open|toggle|expand|collapse|"
+    r"facebook|twitter|x|instagram|linkedin|youtube|"
+    r"next|previous|back|forward|\d+)$",
+    re.IGNORECASE,
+)
+
+# Degree abbreviations in link text are strong programme signals.
+CRAWL_DEGREE_IN_TEXT = re.compile(
+    r"\b(BSc|BA|BEng|BBA|BComm|LLB|BEd|BArch|"
+    r"MSc|MA|MBA|MEng|MRes|MPhil|LLM|PgDip|PgCert|"
+    r"PhD|DPhil|DBA|EdD|"
+    r"HND|HNC|Foundation|Diploma|Certificate)\b",
+    re.IGNORECASE,
+)
+
 
 # ---------------------------------------------------------------------------
 # Playwright browser lifecycle
@@ -187,7 +246,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.0.0",
+    version="4.1.0",
     lifespan=lifespan,
 )
 
@@ -336,6 +395,48 @@ class ExtractResponse(BaseModel):
     preparserRan: bool = False
     markdownCharsBeforePreparser: int = 0
     markdownCharsAfterPreparser: int = 0
+
+
+class CrawlRequest(BaseModel):
+    url: HttpUrl
+    password: str = ""
+    max_pages: int = Field(
+        default=CRAWL_DEFAULT_MAX_PAGES,
+        ge=1,
+        le=CRAWL_HARD_MAX_PAGES,
+    )
+    delay_ms: int = Field(
+        default=CRAWL_DEFAULT_DELAY_MS,
+        ge=CRAWL_MIN_DELAY_MS,
+        le=CRAWL_MAX_DELAY_MS,
+    )
+    debug: bool = True
+
+
+class CrawlDiagnostics(BaseModel):
+    rootPageType: str = ""
+    candidateLinksFound: int = 0
+    linksAfterFiltering: int = 0
+    linksSkippedScore: int = 0
+    linksSkippedDomain: int = 0
+    linksSkippedPattern: int = 0
+    linksSkippedDuplicate: int = 0
+    totalSeedRenderTimeMs: int = 0
+
+
+class CrawlResponse(BaseModel):
+    seedUrl: str = ""
+    programmes: List[ExtractedProgram] = Field(default_factory=list)
+    programmeCount: int = 0
+    diagnostics: Optional[CrawlDiagnostics] = None
+    warnings: List[str] = Field(default_factory=list)
+    modelUsed: str = ""
+    source: str = "depth-1 crawl debug link analysis"
+    debug: bool = True
+
+    # Phase 1 debug outputs
+    debugFilteredLinks: List[dict] = Field(default_factory=list)
+    debugRejectedLinks: List[dict] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -2353,6 +2454,356 @@ def is_likely_program_link(link: dict) -> bool:
     return score >= 3
 
 
+def normalise_crawl_url(url: str) -> str:
+    """
+    Normalize URL for crawl deduplication.
+
+    Removes fragments.
+    Lowercases scheme/domain/path.
+    Strips trailing slash.
+    Keeps query string because some sites use query params for detail pages,
+    although query URLs receive a scoring penalty elsewhere.
+    """
+    if not url:
+        return ""
+
+    try:
+        parsed = urlparse(url.strip())
+        scheme = (parsed.scheme or "https").lower()
+        netloc = parsed.netloc.lower().replace("www.", "")
+        path = parsed.path.rstrip("/").lower()
+        query = parsed.query
+
+        normalised = f"{scheme}://{netloc}{path}"
+        if query:
+            normalised += f"?{query}"
+        return normalised
+    except Exception:
+        return url.strip().lower().rstrip("/")
+
+
+def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, str]:
+    """
+    Score a candidate link for how likely it is to be a programme detail page.
+
+    Returns:
+        (score, reject_reason)
+
+    If reject_reason is non-empty, the link must be discarded regardless of score.
+
+    A score >= CRAWL_LINK_SCORE_THRESHOLD means the link is worth keeping
+    for Phase 1 debug output and, in later phases, crawling.
+    """
+    if not href:
+        return 0, "empty href"
+
+    text_clean = (text or "").strip()
+
+    try:
+        parsed = urlparse(href)
+    except Exception:
+        return 0, "unparseable href"
+
+    link_domain = parsed.netloc.replace("www.", "")
+
+    # Reject external domains.
+    if link_domain and link_domain != base_domain:
+        return 0, f"external domain: {link_domain}"
+
+    # Reject obvious non-programme URLs.
+    if CRAWL_REJECT_PATTERNS.search(href):
+        return 0, "reject url pattern"
+
+    # Reject root, empty path, and same-page anchors.
+    if not parsed.path or parsed.path == "/":
+        return 0, "root or empty path"
+
+    if parsed.fragment and not parsed.path.rstrip("/"):
+        return 0, "anchor-only link"
+
+    # Reject utility/navigation text.
+    if CRAWL_REJECT_LINK_TEXT.match(text_clean):
+        return 0, "reject link text"
+
+    # Reject text that is too short to be meaningful.
+    if len(text_clean) < 3:
+        return 0, "text too short"
+
+    score = 0
+    href_lower = href.lower()
+    path_lower = parsed.path.lower()
+    text_lower = text_clean.lower()
+
+    # Strong positive: programme-like path segment.
+    if CRAWL_POSITIVE_PATH_SEGMENTS.search(href):
+        score += 25
+
+    # Strong positive: degree abbreviation in visible link text.
+    if CRAWL_DEGREE_IN_TEXT.search(text_clean):
+        score += 30
+
+    # Medium positive: degree abbreviation in URL/path.
+    if CRAWL_DEGREE_IN_TEXT.search(path_lower):
+        score += 20
+
+    # Specific programme pages often have deeper, hyphenated slugs.
+    path_segments = [s for s in path_lower.split("/") if s]
+    if len(path_segments) >= 2:
+        last_slug = path_segments[-1]
+        if len(last_slug) > 10 and "-" in last_slug:
+            score += 15
+
+    # Positive programme keywords in link text.
+    text_prog_hits = sum(
+        1
+        for kw in [
+            "bachelor",
+            "master",
+            "degree",
+            "honours",
+            "undergraduate",
+            "postgraduate",
+            "foundation",
+            "diploma",
+            "certificate",
+            "study",
+            "course",
+            "programme",
+            "program",
+        ]
+        if kw in text_lower
+    )
+    score += text_prog_hits * 8
+
+    # Positive programme keywords in URL.
+    url_prog_hits = sum(
+        1
+        for kw in [
+            "undergraduate",
+            "postgraduate",
+            "foundation",
+            "diploma",
+            "certificate",
+            "honours",
+            "degree",
+        ]
+        if kw in href_lower
+    )
+    score += url_prog_hits * 5
+
+    # Penalty: URL looks like a listing/category page rather than a detail page.
+    listing_signals = sum(
+        1
+        for pat in [
+            r"/courses?/?$",
+            r"/programmes?/?$",
+            r"/programs?/?$",
+            r"/undergraduate/?$",
+            r"/postgraduate/?$",
+            r"/study/?$",
+            r"/study/by-subject",
+            r"/search",
+            r"/all-courses",
+            r"/all-programmes",
+            r"/find-a-course",
+        ]
+        if re.search(pat, href, re.IGNORECASE)
+    )
+    score -= listing_signals * 20
+
+    # Penalty: query strings often indicate search/filter/listing pages.
+    if parsed.query:
+        score -= 10
+
+    return score, ""
+
+
+async def collect_and_filter_programme_links(
+    page,
+    seed_url: str,
+    max_pages: int,
+) -> tuple[list[dict], list[dict], CrawlDiagnostics]:
+    """
+    Extract all links from the currently rendered seed/listing page,
+    score them, filter to likely programme detail links,
+    and return:
+
+        (filtered_links, rejected_links, diagnostics)
+
+    Each filtered link dict has:
+        text
+        href
+        score
+
+    Each rejected link dict has:
+        text
+        href
+        score
+        reason
+
+    This function does not navigate and does not call OpenRouter.
+    """
+    base_domain = urlparse(seed_url).netloc.replace("www.", "")
+    diagnostics = CrawlDiagnostics()
+
+    try:
+        raw_links = await page.eval_on_selector_all(
+            "a",
+            """
+            els => els.map(a => ({
+                text:  (a.innerText || a.textContent || '').trim().slice(0, 250),
+                href:  a.href || '',
+                title: a.title || '',
+                aria:  a.getAttribute('aria-label') || ''
+            })).filter(x => x.href && x.href.startsWith('http'))
+            """,
+        )
+    except Exception:
+        raw_links = []
+
+    diagnostics.candidateLinksFound = len(raw_links)
+
+    seed_normalised = normalise_crawl_url(seed_url)
+    seen_normalised = set()
+    filtered: list[dict] = []
+    rejected: list[dict] = []
+
+    for raw in raw_links:
+        text = (
+            raw.get("text")
+            or raw.get("title")
+            or raw.get("aria")
+            or ""
+        ).strip()
+
+        href = (raw.get("href") or "").strip()
+
+        if not href:
+            continue
+
+        normalised = normalise_crawl_url(href)
+
+        if normalised == seed_normalised:
+            diagnostics.linksSkippedPattern += 1
+            rejected.append(
+                {
+                    "text": text,
+                    "href": href,
+                    "score": 0,
+                    "reason": "seed page or same-page anchor",
+                }
+            )
+            continue
+
+        if normalised in seen_normalised:
+            diagnostics.linksSkippedDuplicate += 1
+            continue
+
+        seen_normalised.add(normalised)
+
+        score, reject_reason = score_programme_link(
+            text=text,
+            href=href,
+            base_domain=base_domain,
+        )
+
+        if reject_reason:
+            if "domain" in reject_reason:
+                diagnostics.linksSkippedDomain += 1
+            else:
+                diagnostics.linksSkippedPattern += 1
+
+            rejected.append(
+                {
+                    "text": text,
+                    "href": href,
+                    "score": score,
+                    "reason": reject_reason,
+                }
+            )
+            continue
+
+        if score < CRAWL_LINK_SCORE_THRESHOLD:
+            diagnostics.linksSkippedScore += 1
+            rejected.append(
+                {
+                    "text": text,
+                    "href": href,
+                    "score": score,
+                    "reason": f"score {score} below threshold {CRAWL_LINK_SCORE_THRESHOLD}",
+                }
+            )
+            continue
+
+        filtered.append(
+            {
+                "text": text,
+                "href": href,
+                "score": score,
+            }
+        )
+
+    filtered.sort(key=lambda x: x["score"], reverse=True)
+    filtered = filtered[:max_pages]
+
+    diagnostics.linksAfterFiltering = len(filtered)
+
+    return filtered, rejected, diagnostics
+
+
+async def detect_seed_page_type_from_rendered_page(
+    page,
+    seed_url: str,
+    warnings: list[str],
+) -> str:
+    """
+    Best-effort page type detection for the seed page.
+
+    This is diagnostic only.
+    It must not affect link filtering.
+    It must not call OpenRouter.
+    """
+    try:
+        html = await page.content()
+
+        try:
+            text = await page.locator("body").inner_text(timeout=5000)
+        except Exception:
+            text = ""
+
+        render_stats = RenderStats(
+            htmlLength=len(html),
+            textLength=len(text),
+            linkCount=0,
+            programLinkCount=0,
+            programCardCount=0,
+            capturedApiCount=0,
+            capturedProgramCount=0,
+            paginationPagesFound=0,
+            renderTimeMs=0,
+        )
+
+        render_response = RenderResponse(
+            url=seed_url,
+            html=html,
+            text=text,
+            links=[],
+            programLinks=[],
+            programCards=[],
+            capturedApis=[],
+            stats=render_stats,
+            warnings=[],
+            source="playwright",
+        )
+
+        markdown = build_extraction_markdown(render_response, seed_url)
+        return detect_page_type(markdown, seed_url)
+
+    except Exception as e:
+        warnings.append(f"Seed page type detection skipped: {str(e)[:120]}")
+        return "unknown"
+
+
 def clean_card_text(text: str) -> str:
     if not text:
         return ""
@@ -3170,3 +3621,192 @@ async def extract(request: ExtractRequest):
         markdownCharsBeforePreparser=markdown_chars_before,
         markdownCharsAfterPreparser=markdown_chars_after,
     )
+
+
+@app.post("/crawl", response_model=CrawlResponse)
+async def crawl(request: CrawlRequest):
+    """
+    Phase 1 Depth-1 crawl endpoint.
+
+    This phase only performs seed-page link discovery and scoring.
+
+    It does not:
+    - visit detail pages
+    - call OpenRouter
+    - extract programmes
+    - deduplicate programme records
+
+    In this phase, request.debug must be true.
+    """
+    url_str = str(request.url)
+
+    if not SHARED_PASSWORD:
+        raise HTTPException(
+            status_code=503,
+            detail="SHARED_PASSWORD not configured.",
+        )
+
+    if request.password != SHARED_PASSWORD:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid password.",
+        )
+
+    if not request.debug:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Full depth-1 extraction is not implemented in Phase 1. "
+                "Set debug=true to run link analysis only."
+            ),
+        )
+
+    if _browser is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Browser not ready.",
+        )
+
+    warnings: list[str] = []
+    start_ms = time.time() * 1000
+
+    context = None
+    page = None
+
+    try:
+        context = await _browser.new_context(
+            user_agent=USER_AGENT,
+            viewport={"width": 1280, "height": 900},
+            java_script_enabled=True,
+        )
+
+        page = await context.new_page()
+
+        # Block heavy static assets. Do not block JS or XHR/fetch.
+        await page.route(
+            "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,otf,mp4,mp3,pdf}",
+            lambda route: route.abort(),
+        )
+
+        await page.goto(
+            url_str,
+            timeout=NAVIGATION_TIMEOUT_MS,
+            wait_until="domcontentloaded",
+        )
+
+        try:
+            await page.wait_for_load_state(
+                "networkidle",
+                timeout=NETWORK_IDLE_TIMEOUT_MS,
+            )
+        except PlaywrightTimeoutError:
+            warnings.append("networkidle timed out on seed page; continuing with rendered DOM.")
+
+        # Reuse existing interaction helpers if available.
+        try:
+            await dismiss_cookie_banners(page)
+        except Exception as e:
+            warnings.append(f"Cookie dismissal skipped/failed: {str(e)[:100]}")
+
+        try:
+            await auto_scroll(
+                page,
+                max_scrolls=10,
+                delay_ms=POST_SCROLL_WAIT_MS,
+            )
+        except Exception as e:
+            warnings.append(f"Auto-scroll skipped/failed: {str(e)[:100]}")
+
+        try:
+            await click_load_more_buttons(
+                page,
+                max_clicks=5,
+                warnings=warnings,
+            )
+        except NameError:
+            warnings.append("click_load_more_buttons helper not found; skipped.")
+        except Exception as e:
+            warnings.append(f"Load-more clicking skipped/failed: {str(e)[:100]}")
+
+        try:
+            try:
+                await expand_details_and_tabs(
+                    page,
+                    max_clicks=20,
+                    warnings=warnings,
+                    preserve_url=True,
+                )
+            except TypeError:
+                await expand_details_and_tabs(
+                    page,
+                    max_clicks=20,
+                    warnings=warnings,
+                )
+        except NameError:
+            warnings.append("expand_details_and_tabs helper not found; skipped.")
+        except Exception as e:
+            warnings.append(f"Accordion/tab expansion skipped/failed: {str(e)[:100]}")
+
+        try:
+            await asyncio.sleep(POST_LOAD_WAIT_MS / 1000)
+        except Exception:
+            pass
+
+        root_page_type = await detect_seed_page_type_from_rendered_page(
+            page=page,
+            seed_url=url_str,
+            warnings=warnings,
+        )
+
+        filtered_links, rejected_links, diagnostics = await collect_and_filter_programme_links(
+            page=page,
+            seed_url=url_str,
+            max_pages=request.max_pages,
+        )
+
+        diagnostics.rootPageType = root_page_type
+        diagnostics.totalSeedRenderTimeMs = int(time.time() * 1000 - start_ms)
+
+        if root_page_type == "detail":
+            warnings.append(
+                "Seed URL appears to be a detail page, not a listing page. "
+                "Phase 1 link analysis can still run, but Depth-1 crawling will work best from a listing/category/search URL."
+            )
+
+        return CrawlResponse(
+            seedUrl=url_str,
+            programmes=[],
+            programmeCount=0,
+            diagnostics=diagnostics,
+            warnings=warnings,
+            modelUsed=OPENROUTER_MODEL,
+            source="phase-1 depth-1 crawl debug link analysis",
+            debug=True,
+            debugFilteredLinks=filtered_links,
+            debugRejectedLinks=rejected_links[:300],
+        )
+
+    except PlaywrightTimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail="Seed page render timed out during crawl link analysis.",
+        )
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Crawl link analysis failed: {str(e)[:200]}",
+        )
+
+    finally:
+        if page:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+        if context:
+            try:
+                await context.close()
+            except Exception:
+                pass
