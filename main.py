@@ -956,7 +956,7 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
             },
             json={
                 "model": OPENROUTER_MODEL,
-                "max_tokens": 8192,
+                "max_tokens": 16000,
                 "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -978,11 +978,17 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"Unexpected OpenRouter response shape: {str(exc)}")
 
-    clean = raw_text.strip()
-    clean = re.sub(r"^```json\s*", "", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"^```\s*", "", clean, flags=re.IGNORECASE)
-    clean = re.sub(r"```\s*$", "", clean).strip()
+        clean = raw_text.strip()
 
+    # Handle model responses wrapped in markdown fences, e.g. ```json ... ```
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", clean, flags=re.IGNORECASE)
+    if fence_match:
+        clean = fence_match.group(1).strip()
+    else:
+        clean = re.sub(r"^```(?:json)?\s*", "", clean, flags=re.IGNORECASE).strip()
+        clean = re.sub(r"\s*```$", "", clean).strip()
+
+    # First try parsing the cleaned response directly.
     try:
         parsed = json.loads(clean)
         if isinstance(parsed, list):
@@ -990,17 +996,24 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
     except json.JSONDecodeError:
         pass
 
-    match = re.search(r"\[[\s\S]*\]", clean)
-    if match:
+    # Then try extracting the JSON array only.
+    start = clean.find("[")
+    end = clean.rfind("]")
+
+    if start != -1 and end != -1 and end > start:
+        json_text = clean[start:end + 1]
         try:
-            parsed = json.loads(match.group(0))
+            parsed = json.loads(json_text)
             if isinstance(parsed, list):
                 return parsed
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Could not parse extracted JSON array: {exc}. Raw response (first 500 chars): {raw_text[:500]}"
+            )
 
-    raise ValueError(f"Could not parse model response as JSON array. Raw response (first 500 chars): {raw_text[:500]}")
-
+    raise ValueError(
+        f"Could not parse model response as JSON array. Raw response (first 500 chars): {raw_text[:500]}"
+    )
 
 # ---------------------------------------------------------------------------
 # Pagination helper
