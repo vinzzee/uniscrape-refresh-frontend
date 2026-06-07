@@ -3,6 +3,7 @@ UniScrape Backend - main.py v3.0
 """
 
 import asyncio
+import html
 import json
 import os
 import re
@@ -140,6 +141,9 @@ API_NON_PROGRAMME_CONTENT_TYPE_HINTS_LOWER = {
 
 API_TITLE_KEYS = [
     "title",
+    "titleHtml",
+    "htmlTitle",
+    "resultTitle",
     "entryTitle",
     "name",
     "displayName",
@@ -158,6 +162,11 @@ API_URL_KEYS = [
     "path",
     "slug",
     "link",
+    "liveUrl",
+    "displayUrl",
+    "clickTrackingUrl",
+    "indexUrl",
+    "resultUrl",
     "canonicalUrl",
     "courseUrl",
     "programmeUrl",
@@ -167,8 +176,11 @@ API_URL_KEYS = [
 
 API_LEVEL_KEYS = [
     "level",
+    "Level",
     "studyLevel",
     "courseLevel",
+    "programme_level",
+    "study_level",
     "programmeLevel",
     "programLevel",
     "qualificationLevel",
@@ -178,6 +190,9 @@ API_LEVEL_KEYS = [
 API_RESULT_ARRAY_KEYS = [
     "items",
     "results",
+    "resultPacket",
+    "response",
+    "result",
     "entries",
     "programmes",
     "programs",
@@ -287,7 +302,6 @@ CRAWL_REJECT_PATTERNS = re.compile(
     r"\/student-support|"
     r"\/campus-life|"
     r"\/student-life|"
-    r"\/lcca-life|"
     r"\/life-at|"
     r"\/accommodation|"
     r"\/offer-holders|"
@@ -337,7 +351,7 @@ PROGRAMME_CANDIDATE_REJECT_PATTERNS = re.compile(
     r"/course-fees|/tuition-fees|/living-costs|"
     r"/how-to-apply|/apply|/application|/admissions|"
     r"/mature-students|/international-students|"
-    r"/student-support|/support|/student-life|/campus-life|/lcca-life|"
+    r"/student-support|/support|/student-life|/campus-life|"
     r"/open-days|/events|/visit-us|/campus-tours|"
     r"/clearing|"
     r"/why-study|"
@@ -607,7 +621,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.2.2",
+    version="4.2.3",
     lifespan=lifespan,
 )
 
@@ -872,6 +886,38 @@ class CrawlRequest(BaseModel):
         default=True,
         description="If true, truncate large debug arrays when returning a partial/runtime-limited response.",
     )
+    replay_search_apis: bool = Field(
+        default=True,
+        description="If true, deterministically discover and replay programme/course search API URLs from analysed source pages.",
+    )
+    max_replayed_search_api_urls: int = Field(
+        default=8,
+        ge=0,
+        le=30,
+        description="Maximum derived search API URLs to replay across each analysed source page.",
+    )
+    max_replayed_search_pages: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="Maximum result pages/start ranks to replay for each discovered search API template.",
+    )
+    search_api_num_ranks: int = Field(
+        default=12,
+        ge=5,
+        le=50,
+        description="num_ranks/page size used when deriving deterministic search API replay URLs.",
+    )
+    inspect_listing_scripts_for_search_apis: bool = Field(
+        default=True,
+        description="If true, inspect bounded listing/search script bundles for search API URL templates without executing them.",
+    )
+    max_listing_scripts_to_inspect: int = Field(
+        default=3,
+        ge=0,
+        le=8,
+        description="Maximum loaded script bundle URLs to fetch and inspect for search API templates per source page.",
+    )
 
 
 class CrawlSearchFormDiagnostic(BaseModel):
@@ -997,6 +1043,10 @@ class CrawlSourcePageCandidate(BaseModel):
     discoveredApiListingCandidateCount: int = 0
     apiListingExtractionAttempted: bool = False
     apiListingExtractionWarnings: List[str] = Field(default_factory=list)
+    searchApiReplayAttempted: bool = False
+    searchApiReplayUrlCount: int = 0
+    searchApiReplayCandidateCount: int = 0
+    searchApiReplayWarnings: List[str] = Field(default_factory=list)
     discoveryMode: str = ""
     warnings: List[str] = Field(default_factory=list)
     analysisWave: int = 0
@@ -1084,6 +1134,16 @@ class CrawlDiagnostics(BaseModel):
     capturedApiCandidateCount: int = 0
     listingStateCandidateCount: int = 0
     apiListingCandidateExtractionMs: int = 0
+    searchApiReplayEnabled: bool = False
+    searchApiReplayAttempted: bool = False
+    searchApiTemplatesDiscovered: int = 0
+    searchApiUrlsReplayed: int = 0
+    searchApiReplaySucceeded: int = 0
+    searchApiReplayFailed: int = 0
+    searchApiReplayCandidateCount: int = 0
+    searchApiReplayRecordsScanned: int = 0
+    searchApiReplayRecordsRejected: int = 0
+    searchApiReplayMs: int = 0
     sourceDiscoveryEnabled: bool = False
     sourceLinksScored: int = 0
     sourcePagesAnalysed: int = 0
@@ -1173,6 +1233,19 @@ class CrawlApiListingCandidateDiagnostic(BaseModel):
     confidence: int = 0
 
 
+class CrawlSearchApiReplayDiagnostic(BaseModel):
+    sourcePageUrl: str = ""
+    discoveredFrom: str = ""
+    templateUrl: str = ""
+    replayUrl: str = ""
+    status: str = ""
+    httpStatus: int = 0
+    candidateCount: int = 0
+    recordsScanned: int = 0
+    recordsRejected: int = 0
+    reason: str = ""
+
+
 class CrawlResponse(BaseModel):
     seedUrl: str = ""
     programmes: List[ExtractedProgram] = Field(default_factory=list)
@@ -1199,6 +1272,7 @@ class CrawlResponse(BaseModel):
     debugDetailExtraction: Optional[CrawlDetailExtractionSummary] = None
     debugDetailExtractions: List[CrawlDetailExtractionDiagnostic] = Field(default_factory=list)
     debugApiListingCandidates: List[CrawlApiListingCandidateDiagnostic] = Field(default_factory=list)
+    debugSearchApiReplay: List[CrawlSearchApiReplayDiagnostic] = Field(default_factory=list)
     debugSourceDiscovery: Optional[CrawlSourceDiscoverySummary] = None
     debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
     debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
@@ -1346,6 +1420,7 @@ def build_empty_partial_crawl_response(
         debugDetailExtraction=None,
         debugDetailExtractions=[],
         debugApiListingCandidates=[],
+        debugSearchApiReplay=[],
     )
 
 
@@ -1358,7 +1433,8 @@ def compact_debug_arrays_for_partial_response(
     debug_programme_candidates: list,
     debug_detail_extractions: list,
     debug_api_listing_candidates: list,
-) -> tuple[list, list, list, list, list, list, list]:
+    debug_search_api_replay: list,
+) -> tuple[list, list, list, list, list, list, list, list]:
     """
     Reduce debug payload size for partial/runtime-limited responses.
     """
@@ -1371,6 +1447,7 @@ def compact_debug_arrays_for_partial_response(
             debug_programme_candidates,
             debug_detail_extractions,
             debug_api_listing_candidates,
+            debug_search_api_replay,
         )
 
     return (
@@ -1381,6 +1458,7 @@ def compact_debug_arrays_for_partial_response(
         debug_programme_candidates[:50],
         debug_detail_extractions[:25],
         debug_api_listing_candidates[:25],
+        debug_search_api_replay[:25],
     )
 
 
@@ -3932,6 +4010,19 @@ def get_nested_sys_content_type(record: dict) -> str:
     return ""
 
 
+def strip_html_text(value: str) -> str:
+    """
+    Collapse HTML fragments to readable text for API fields such as titleHtml.
+    """
+    if not isinstance(value, str):
+        return ""
+
+    cleaned = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", value)
+    cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
 def first_string_from_keys(record: dict, keys: list[str]) -> str:
     """
     Return first non-empty string field from record using candidate keys.
@@ -3950,7 +4041,7 @@ def first_string_from_keys(record: dict, keys: list[str]) -> str:
             value = lower_record.get(str(key).lower())
 
         if isinstance(value, str) and value.strip():
-            return " ".join(value.split()).strip()
+            return strip_html_text(value)
 
         if isinstance(value, (int, float)):
             return str(value).strip()
@@ -3959,12 +4050,12 @@ def first_string_from_keys(record: dict, keys: list[str]) -> str:
             for nested_key in ["value", "text", "title", "url", "uri", "path", "href", "slug"]:
                 nested_value = value.get(nested_key)
                 if isinstance(nested_value, str) and nested_value.strip():
-                    return " ".join(nested_value.split()).strip()
+                    return strip_html_text(nested_value)
 
         if isinstance(value, list):
             for item in value[:5]:
                 if isinstance(item, str) and item.strip():
-                    return " ".join(item.split()).strip()
+                    return strip_html_text(item)
                 if isinstance(item, dict):
                     nested = first_string_from_keys(item, ["value", "text", "title", "url", "uri", "path", "href", "slug"])
                     if nested:
@@ -4057,11 +4148,27 @@ def score_api_listing_record_as_programme(
     values = collect_string_values_for_record(record)
     joined = " ".join(values).lower()
     url_l = url.lower()
+    source_l = (source_url or "").lower()
+    source_is_programme_api = (
+        "profile=programmes" in source_l
+        or "profile=courses" in source_l
+        or "sp-programmes" in source_l
+        or "sp-courses" in source_l
+        or "/search/programmes" in source_l
+    )
 
     score = 0
 
     if content_type_l in API_NON_PROGRAMME_CONTENT_TYPE_HINTS_LOWER:
         return 0, [f"non-programme contentTypeId={content_type_l}"], title, url, level, content_type
+
+    if source_is_programme_api:
+        score += 35
+        reasons.append("source API is programme/course search context")
+
+    if source_is_programme_api and title and url:
+        score += 35
+        reasons.append("programme search result has title and URL")
 
     if content_type_l in API_PROGRAMME_CONTENT_TYPE_HINTS_LOWER:
         score += 60
@@ -4329,6 +4436,554 @@ async def collect_embedded_state_objects_for_api_listing(page) -> list[dict]:
         if len(objects) >= 50:
             break
     return objects
+
+
+def append_search_api_replay_debug(
+    debug_search_api_replay: Optional[list[CrawlSearchApiReplayDiagnostic]],
+    source_page_url: str,
+    discovered_from: str,
+    template_url: str = "",
+    replay_url: str = "",
+    status: str = "",
+    http_status: int = 0,
+    candidate_count: int = 0,
+    records_scanned: int = 0,
+    records_rejected: int = 0,
+    reason: str = "",
+):
+    if debug_search_api_replay is None:
+        return
+    if len(debug_search_api_replay) >= 500:
+        return
+
+    debug_search_api_replay.append(
+        CrawlSearchApiReplayDiagnostic(
+            sourcePageUrl=source_page_url,
+            discoveredFrom=discovered_from,
+            templateUrl=template_url,
+            replayUrl=replay_url,
+            status=status,
+            httpStatus=http_status,
+            candidateCount=candidate_count,
+            recordsScanned=records_scanned,
+            recordsRejected=records_rejected,
+            reason=reason,
+        )
+    )
+
+
+def looks_like_search_api_url(url: str) -> bool:
+    """
+    Heuristically identify already-observed search/result API endpoints.
+    """
+    from urllib.parse import parse_qsl
+
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+
+    if parsed.scheme and parsed.scheme not in {"http", "https"}:
+        return False
+
+    lower = raw.lower()
+    path_l = (parsed.path or "").lower()
+
+    if re.search(r"\.(css|png|jpe?g|gif|webp|svg|woff2?|ttf|otf|mp4|mp3|pdf)(\?|$)", lower):
+        return False
+
+    if re.search(r"\.js(\?|$)", lower) and ".json" not in lower:
+        return False
+
+    try:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    except Exception:
+        pairs = []
+
+    query_keys = {str(k).lower() for k, _v in pairs}
+    query_blob = " ".join(f"{k}={v}" for k, v in pairs).lower()
+    path_search_signal = bool(
+        re.search(r"(search|results?|query|finder|catalog|catalogue|courses?|programmes?|programs?)", path_l)
+    )
+    endpoint_signal = bool(
+        path_search_signal
+        or "/api/" in path_l
+        or path_l.endswith("/api")
+    )
+    query_structure_signal = bool(
+        {"collection", "profile", "query", "q", "start_rank", "num_ranks", "region"} & query_keys
+        or any(k.startswith("f.") or k.startswith("gscope") for k in query_keys)
+    )
+    programme_context_signal = bool(
+        re.search(r"(courses?|programmes?|programs?|undergraduate|postgraduate|degree|study)", lower)
+        or re.search(r"(courses?|programmes?|programs?|undergraduate|postgraduate|degree|study)", query_blob)
+    )
+
+    if path_search_signal and ".json" in path_l:
+        return True
+
+    return endpoint_signal and (query_structure_signal or programme_context_signal)
+
+
+def source_page_is_programme_search_context(source_url: str, source_kind: str = "", text: str = "") -> bool:
+    """
+    Decide whether a rendered source page is a course/programme search/listing context.
+    """
+    joined = f"{source_url or ''} {source_kind or ''} {text or ''}".lower()
+
+    if re.search(
+        r"(course-search|course-finder|find-a-course|/search/(programmes?|programs?)|"
+        r"/courses?/?|/programmes?/?|/programs?/?|catalogue|catalog|"
+        r"undergraduate|postgraduate|degree|programme listing|program listing|course listing|"
+        r"search programmes|search programs|search courses|find a course)",
+        joined,
+    ):
+        return True
+
+    return any(
+        token in joined
+        for token in [
+            "programme_search",
+            "course_listing",
+            "programme_listing",
+            "undergraduate_listing",
+            "postgraduate_listing",
+            "listing_page",
+            "search_page",
+        ]
+    )
+
+
+def normalise_search_api_template_url(url: str, source_page_url: str = "") -> str:
+    """
+    Normalize observed API templates for deterministic dedupe.
+    """
+    from urllib.parse import parse_qsl, urlencode, urljoin, urlunparse
+
+    try:
+        absolute = urljoin(source_page_url or "", str(url or "").strip())
+        parsed = urlparse(absolute)
+        if not parsed.netloc:
+            return ""
+
+        volatile_keys = {
+            "_",
+            "cache",
+            "cachebuster",
+            "cb",
+            "callback",
+            "timestamp",
+            "ts",
+            "t",
+        }
+        paging_keys = {
+            "start",
+            "start_rank",
+            "page",
+            "offset",
+            "num_ranks",
+            "rows",
+            "limit",
+            "per_page",
+            "perpage",
+        }
+        pairs = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.lower() not in volatile_keys and k.lower() not in paging_keys
+        ]
+        query = urlencode(pairs).replace("~", "%7E")
+        return urlunparse((
+            parsed.scheme or "https",
+            parsed.netloc.lower(),
+            parsed.path,
+            "",
+            query,
+            "",
+        ))
+    except Exception:
+        return str(url or "").strip()
+
+
+def extract_search_api_templates_from_urls(
+    urls: list[str],
+    source_page_url: str = "",
+    discovered_from: str = "captured_api",
+) -> list[dict]:
+    """
+    Extract unique replay templates from already-observed API URLs.
+    """
+    from urllib.parse import urljoin
+
+    templates: list[dict] = []
+    seen: set[str] = set()
+
+    for raw_url in urls or []:
+        candidate_url = str(raw_url or "").strip()
+        if not candidate_url:
+            continue
+
+        if candidate_url.startswith("//"):
+            candidate_url = "https:" + candidate_url
+        elif candidate_url.startswith("/") and source_page_url:
+            candidate_url = urljoin(source_page_url, candidate_url)
+
+        if not looks_like_search_api_url(candidate_url):
+            continue
+
+        template_url = normalise_search_api_template_url(candidate_url, source_page_url)
+        key = normalise_crawl_url(template_url)
+        if not template_url or key in seen:
+            continue
+        seen.add(key)
+        templates.append({
+            "templateUrl": template_url,
+            "discoveredFrom": discovered_from,
+        })
+
+    return templates
+
+
+def extract_search_api_templates_from_script_text(
+    script_text: str,
+    source_page_url: str = "",
+) -> list[dict]:
+    """
+    Extract search API URL templates from bounded script text without executing JS.
+    """
+    from urllib.parse import urljoin
+
+    if not script_text:
+        return []
+
+    text = script_text[:500_000]
+    raw_values: list[str] = []
+
+    for pattern in [
+        r"""new\s+URL\(\s*["'`]([^"'`]+)["'`]""",
+        r"""["'`]([^"'`<>\s]{8,700})["'`]""",
+        r"""(https?:\\?/\\?/[^"'`\s<>)]+)""",
+    ]:
+        for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+            raw_values.append(match.group(1))
+
+    candidate_urls: list[str] = []
+    for raw in raw_values:
+        value = html.unescape(str(raw or "").strip())
+        value = value.replace("\\/", "/").replace("\\u0026", "&")
+        value = value.strip(");,")
+        if not value:
+            continue
+
+        if value.startswith("//"):
+            candidate = "https:" + value
+        elif value.startswith(("http://", "https://")):
+            candidate = value
+        elif value.startswith("/") and source_page_url:
+            candidate = urljoin(source_page_url, value)
+        else:
+            continue
+
+        candidate_urls.append(candidate)
+
+    return extract_search_api_templates_from_urls(
+        candidate_urls,
+        source_page_url=source_page_url,
+        discovered_from="script_bundle",
+    )
+
+
+def collect_search_api_url_strings_from_json(obj, source_page_url: str, max_values: int = 100) -> list[str]:
+    """
+    Collect search API URL strings embedded in JSON/state objects.
+    """
+    from urllib.parse import urljoin
+
+    urls: list[str] = []
+
+    def walk(value, depth=0):
+        if depth > 6 or len(urls) >= max_values:
+            return
+
+        if isinstance(value, str):
+            raw = html.unescape(value.strip()).replace("\\/", "/").replace("\\u0026", "&")
+            if raw.startswith("//"):
+                candidate = "https:" + raw
+            elif raw.startswith(("http://", "https://")):
+                candidate = raw
+            elif raw.startswith("/") and source_page_url:
+                candidate = urljoin(source_page_url, raw)
+            else:
+                return
+
+            if looks_like_search_api_url(candidate):
+                urls.append(candidate)
+        elif isinstance(value, dict):
+            for child in value.values():
+                walk(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value[:100]:
+                walk(child, depth + 1)
+
+    walk(obj)
+    return urls
+
+
+def derive_programme_search_api_replay_urls(
+    template_url: str,
+    source_page_url: str,
+    request: CrawlRequest,
+    source_kind: str = "",
+    source_text: str = "",
+) -> list[str]:
+    """
+    Derive bounded programme/course search API replay URLs from an observed template.
+    """
+    from urllib.parse import parse_qsl, urlencode, urljoin, urlunparse
+
+    max_urls = int(getattr(request, "max_replayed_search_api_urls", 0) or 0)
+    if max_urls <= 0:
+        return []
+
+    try:
+        template_absolute = urljoin(source_page_url or "", template_url)
+        parsed = urlparse(template_absolute)
+        source_parsed = urlparse(source_page_url or "")
+    except Exception:
+        return []
+
+    if not parsed.netloc:
+        return []
+
+    base_params: dict[str, str] = {}
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        key_l = key.lower()
+        if key_l in {"_", "cache", "cachebuster", "cb", "callback", "timestamp", "ts", "t"}:
+            continue
+        if key_l in {"start", "start_rank", "page", "offset", "num_ranks", "rows", "limit", "per_page", "perpage"}:
+            continue
+        base_params[key] = value
+
+    copy_exact = {"gscope1", "region", "profile", "collection", "query", "q"}
+    for key, value in parse_qsl(source_parsed.query, keep_blank_values=True):
+        key_l = key.lower()
+        if key_l in copy_exact or key_l.startswith("f.") or key_l.startswith("gscope"):
+            base_params[key] = value
+
+    def find_key(name: str) -> str:
+        for existing in base_params:
+            if existing.lower() == name.lower():
+                return existing
+        return name
+
+    def get_param(name: str) -> str:
+        for existing, value in base_params.items():
+            if existing.lower() == name.lower():
+                return value
+        return ""
+
+    programme_context = source_page_is_programme_search_context(source_page_url, source_kind, source_text)
+    collection_key = find_key("collection")
+    collection_value = get_param("collection")
+    collection_variants: list[str] = []
+    if collection_value:
+        if programme_context and "~sp-news" in collection_value.lower():
+            for replacement in ["~sp-programmes", "~sp-courses", "~sp-programs"]:
+                collection_variants.append(
+                    re.sub(r"~sp-news", replacement, collection_value, flags=re.IGNORECASE)
+                )
+        else:
+            collection_variants.append(collection_value)
+    else:
+        collection_variants.append("")
+
+    profile_key = find_key("profile")
+    profile_value = get_param("profile")
+    profile_variants: list[str] = []
+    profile_l = profile_value.lower()
+    if profile_l in {"programmes", "programs", "courses"}:
+        profile_variants.append(profile_value)
+    if programme_context:
+        for variant in ["programmes", "courses", "programs"]:
+            if variant not in {v.lower() for v in profile_variants}:
+                profile_variants.append(variant)
+    elif profile_value:
+        profile_variants.append(profile_value)
+    else:
+        profile_variants.append("")
+
+    max_pages = max(1, min(5, int(getattr(request, "max_replayed_search_pages", 1) or 1)))
+    num_ranks = max(5, min(50, int(getattr(request, "search_api_num_ranks", 12) or 12)))
+
+    replay_urls: list[str] = []
+    seen: set[str] = set()
+
+    for collection in collection_variants:
+        for profile in profile_variants:
+            for page_index in range(max_pages):
+                params = dict(base_params)
+                if collection:
+                    params[collection_key] = collection
+                if profile:
+                    params[profile_key] = profile
+                params["start_rank"] = str(1 + (page_index * num_ranks))
+                params["num_ranks"] = str(num_ranks)
+
+                query = urlencode(list(params.items()), doseq=True).replace("~", "%7E")
+                replay_url = urlunparse((
+                    parsed.scheme or "https",
+                    parsed.netloc,
+                    parsed.path,
+                    "",
+                    query,
+                    "",
+                ))
+                key = normalise_crawl_url(replay_url)
+                if key in seen:
+                    continue
+                seen.add(key)
+                replay_urls.append(replay_url)
+                if len(replay_urls) >= max_urls:
+                    return replay_urls
+
+    return replay_urls
+
+
+async def replay_search_api_url(replay_url: str, source_page_url: str):
+    """
+    Fetch a derived search API URL and return parsed JSON, status, and reason.
+    """
+    timeout = httpx.Timeout(8.0, connect=4.0)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json,text/json,*/*",
+        "Referer": source_page_url or "",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
+            response = await client.get(replay_url)
+    except Exception as e:
+        return None, 0, f"request failed: {str(e)[:120]}"
+
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if status_code < 200 or status_code >= 300:
+        return None, status_code, f"http {status_code}"
+
+    content_type = response.headers.get("content-type", "")
+    body = response.text[:1_000_000]
+    stripped = body.strip()
+    if "json" not in content_type.lower() and not stripped.startswith(("{", "[")):
+        return None, status_code, "non-json response"
+
+    json_obj = safe_parse_json_text(stripped)
+    if json_obj is None:
+        return None, status_code, "json parse failed"
+
+    return json_obj, status_code, ""
+
+
+async def inspect_listing_scripts_for_search_api_templates(
+    page,
+    source_page_url: str,
+    request: CrawlRequest,
+    debug_search_api_replay: Optional[list[CrawlSearchApiReplayDiagnostic]] = None,
+) -> list[dict]:
+    """
+    Fetch a bounded set of loaded listing/search script bundles and scan for API templates.
+    """
+    max_scripts = int(getattr(request, "max_listing_scripts_to_inspect", 0) or 0)
+    if max_scripts <= 0:
+        return []
+
+    try:
+        script_urls = await page.evaluate(
+            """
+            () => Array.from(document.querySelectorAll('script[src]'))
+                .map(s => s.src || '')
+                .filter(Boolean)
+            """
+        )
+    except Exception:
+        script_urls = []
+
+    selected: list[str] = []
+    seen: set[str] = set()
+    for script_url in script_urls:
+        value = str(script_url or "").strip()
+        if not value:
+            continue
+        if not re.search(r"(listing|search|course|programme|program|app)", value, re.IGNORECASE):
+            continue
+        key = normalise_crawl_url(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(value)
+        if len(selected) >= max_scripts:
+            break
+
+    if not selected:
+        return []
+
+    templates: list[dict] = []
+    timeout = httpx.Timeout(8.0, connect=4.0)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/javascript,text/javascript,text/plain,*/*",
+        "Referer": source_page_url or "",
+    }
+
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
+        for script_url in selected:
+            try:
+                response = await client.get(script_url)
+            except Exception as e:
+                append_search_api_replay_debug(
+                    debug_search_api_replay,
+                    source_page_url=source_page_url,
+                    discovered_from="script_bundle",
+                    template_url=script_url,
+                    status="failed",
+                    reason=f"script fetch failed: {str(e)[:100]}",
+                )
+                continue
+
+            if response.status_code < 200 or response.status_code >= 300:
+                append_search_api_replay_debug(
+                    debug_search_api_replay,
+                    source_page_url=source_page_url,
+                    discovered_from="script_bundle",
+                    template_url=script_url,
+                    status="failed",
+                    http_status=int(response.status_code),
+                    reason=f"script http {response.status_code}",
+                )
+                continue
+
+            script_templates = extract_search_api_templates_from_script_text(
+                response.text[:500_000],
+                source_page_url=source_page_url,
+            )
+            if not script_templates:
+                append_search_api_replay_debug(
+                    debug_search_api_replay,
+                    source_page_url=source_page_url,
+                    discovered_from="script_bundle",
+                    template_url=script_url,
+                    status="skipped",
+                    http_status=int(response.status_code),
+                    reason="no search API templates in inspected script",
+                )
+                continue
+
+            templates.extend(script_templates)
+
+    return templates
 
 
 async def collect_search_ui_diagnostics(page) -> tuple[list[CrawlSearchFormDiagnostic], list[CrawlInputDiagnostic], list[CrawlButtonDiagnostic]]:
@@ -6988,6 +7643,10 @@ async def analyse_source_page_for_candidates(
     warnings: list[str],
     debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
     api_listing_metrics: Optional[dict] = None,
+    request: Optional[CrawlRequest] = None,
+    runtime: Optional[CrawlRuntimeBudget] = None,
+    debug_search_api_replay: Optional[list[CrawlSearchApiReplayDiagnostic]] = None,
+    search_api_replay_metrics: Optional[dict] = None,
 ) -> tuple[
     CrawlSourcePageCandidate,
     list[CrawlProgrammeCandidate],
@@ -7001,8 +7660,6 @@ async def analyse_source_page_for_candidates(
     It does not visit programme detail pages.
     It does not call OpenRouter.
     """
-    del warnings
-
     page = None
     source_warnings: list[str] = []
     programme_candidates: list[CrawlProgrammeCandidate] = []
@@ -7010,6 +7667,8 @@ async def analyse_source_page_for_candidates(
     support_source_candidates: list[CrawlSupportSourceCandidate] = []
     debug_api_listing_candidates = debug_api_listing_candidates if debug_api_listing_candidates is not None else []
     api_listing_metrics = api_listing_metrics if api_listing_metrics is not None else {}
+    debug_search_api_replay = debug_search_api_replay if debug_search_api_replay is not None else []
+    search_api_replay_metrics = search_api_replay_metrics if search_api_replay_metrics is not None else {}
 
     try:
         page = await browser_context.new_page()
@@ -7202,6 +7861,207 @@ async def analyse_source_page_for_candidates(
         api_listing_metrics["listingStateCandidateCount"] = int(api_listing_metrics.get("listingStateCandidateCount", 0)) + len(embedded_state_candidates)
         api_listing_metrics["elapsedMs"] = int(api_listing_metrics.get("elapsedMs", 0)) + api_listing_elapsed_ms
 
+        search_replay_candidates: list[CrawlProgrammeCandidate] = []
+        search_replay_start_ms = time.time() * 1000
+        search_replay_context = bool(
+            request
+            and getattr(request, "replay_search_apis", True)
+            and source_page_is_programme_search_context(
+                source_candidate.url,
+                source_candidate.sourceKind,
+                source_candidate.text,
+            )
+        )
+
+        if request and getattr(request, "replay_search_apis", True):
+            search_api_replay_metrics["enabled"] = True
+
+        if search_replay_context:
+            templates: list[dict] = []
+            seen_templates: set[str] = set()
+
+            def add_templates(new_templates: list[dict]):
+                for template in new_templates or []:
+                    template_url = template.get("templateUrl") or ""
+                    discovered_from = template.get("discoveredFrom") or ""
+                    key = normalise_crawl_url(template_url)
+                    if not template_url or key in seen_templates:
+                        continue
+                    seen_templates.add(key)
+                    templates.append({
+                        "templateUrl": template_url,
+                        "discoveredFrom": discovered_from,
+                    })
+
+            add_templates(
+                extract_search_api_templates_from_urls(
+                    [cap.get("url") or "" for cap in captured_responses],
+                    source_page_url=source_candidate.url,
+                    discovered_from="captured_api",
+                )
+            )
+            add_templates(
+                extract_search_api_templates_from_urls(
+                    [source_candidate.url],
+                    source_page_url=source_candidate.url,
+                    discovered_from="page_url",
+                )
+            )
+
+            embedded_search_urls: list[str] = []
+            for obj in embedded_objects:
+                embedded_search_urls.extend(
+                    collect_search_api_url_strings_from_json(
+                        obj,
+                        source_page_url=source_candidate.url,
+                    )
+                )
+            add_templates(
+                extract_search_api_templates_from_urls(
+                    embedded_search_urls,
+                    source_page_url=source_candidate.url,
+                    discovered_from="embedded_state",
+                )
+            )
+
+            if (
+                getattr(request, "inspect_listing_scripts_for_search_apis", True)
+                and not (runtime and runtime.discovery_budget_exhausted())
+            ):
+                try:
+                    script_templates = await inspect_listing_scripts_for_search_api_templates(
+                        page=page,
+                        source_page_url=source_candidate.url,
+                        request=request,
+                        debug_search_api_replay=debug_search_api_replay,
+                    )
+                    add_templates(script_templates)
+                except Exception as e:
+                    source_warnings.append(f"Search API script inspection skipped/failed: {str(e)[:100]}")
+            elif runtime and runtime.discovery_budget_exhausted():
+                source_warnings.append("Search API script inspection skipped because discovery runtime budget was exhausted.")
+
+            search_api_replay_metrics["templatesDiscovered"] = int(search_api_replay_metrics.get("templatesDiscovered", 0)) + len(templates)
+
+            for template in templates:
+                append_search_api_replay_debug(
+                    debug_search_api_replay,
+                    source_page_url=source_candidate.url,
+                    discovered_from=template.get("discoveredFrom") or "",
+                    template_url=template.get("templateUrl") or "",
+                    status="discovered",
+                )
+
+            replay_urls: list[tuple[str, dict]] = []
+            seen_replay_urls: set[str] = set()
+            for template in templates:
+                derived_urls = derive_programme_search_api_replay_urls(
+                    template_url=template.get("templateUrl") or "",
+                    source_page_url=source_candidate.url,
+                    request=request,
+                    source_kind=source_candidate.sourceKind,
+                    source_text=source_candidate.text,
+                )
+                for replay_url in derived_urls:
+                    key = normalise_crawl_url(replay_url)
+                    if key in seen_replay_urls:
+                        continue
+                    seen_replay_urls.add(key)
+                    replay_urls.append((replay_url, template))
+                    if len(replay_urls) >= int(getattr(request, "max_replayed_search_api_urls", 0) or 0):
+                        break
+                if len(replay_urls) >= int(getattr(request, "max_replayed_search_api_urls", 0) or 0):
+                    break
+
+            source_candidate.searchApiReplayAttempted = bool(templates or replay_urls)
+            source_replayed_url_count = 0
+            if templates and not replay_urls:
+                source_candidate.searchApiReplayWarnings.append("Search API templates were discovered but no replay URLs were derived under the configured cap.")
+                for template in templates:
+                    append_search_api_replay_debug(
+                        debug_search_api_replay,
+                        source_page_url=source_candidate.url,
+                        discovered_from=template.get("discoveredFrom") or "",
+                        template_url=template.get("templateUrl") or "",
+                        status="skipped",
+                        reason="no replay URLs derived under configured cap",
+                    )
+
+            if replay_urls:
+                search_api_replay_metrics["attempted"] = True
+
+            for replay_url, template in replay_urls:
+                if runtime and runtime.discovery_budget_exhausted():
+                    source_warnings.append("Stopped search API replay early because discovery runtime budget was exhausted.")
+                    append_search_api_replay_debug(
+                        debug_search_api_replay,
+                        source_page_url=source_candidate.url,
+                        discovered_from=template.get("discoveredFrom") or "",
+                        template_url=template.get("templateUrl") or "",
+                        replay_url=replay_url,
+                        status="skipped",
+                        reason="discovery runtime budget exhausted",
+                    )
+                    break
+
+                search_api_replay_metrics["urlsReplayed"] = int(search_api_replay_metrics.get("urlsReplayed", 0)) + 1
+                source_replayed_url_count += 1
+                json_obj, http_status, reason = await replay_search_api_url(
+                    replay_url=replay_url,
+                    source_page_url=source_candidate.url,
+                )
+
+                if json_obj is None:
+                    search_api_replay_metrics["failed"] = int(search_api_replay_metrics.get("failed", 0)) + 1
+                    append_search_api_replay_debug(
+                        debug_search_api_replay,
+                        source_page_url=source_candidate.url,
+                        discovered_from=template.get("discoveredFrom") or "",
+                        template_url=template.get("templateUrl") or "",
+                        replay_url=replay_url,
+                        status="failed",
+                        http_status=http_status,
+                        reason=reason,
+                    )
+                    continue
+
+                extracted, scanned, rejected = extract_programme_candidates_from_api_json(
+                    json_obj=json_obj,
+                    source_url=replay_url,
+                    seed_url=seed_url,
+                    debug_api_listing_candidates=debug_api_listing_candidates,
+                )
+                search_replay_candidates.extend(extracted)
+                search_api_replay_metrics["succeeded"] = int(search_api_replay_metrics.get("succeeded", 0)) + 1
+                search_api_replay_metrics["candidateCount"] = int(search_api_replay_metrics.get("candidateCount", 0)) + len(extracted)
+                search_api_replay_metrics["recordsScanned"] = int(search_api_replay_metrics.get("recordsScanned", 0)) + scanned
+                search_api_replay_metrics["recordsRejected"] = int(search_api_replay_metrics.get("recordsRejected", 0)) + rejected
+                append_search_api_replay_debug(
+                    debug_search_api_replay,
+                    source_page_url=source_candidate.url,
+                    discovered_from=template.get("discoveredFrom") or "",
+                    template_url=template.get("templateUrl") or "",
+                    replay_url=replay_url,
+                    status="replayed",
+                    http_status=http_status,
+                    candidate_count=len(extracted),
+                    records_scanned=scanned,
+                    records_rejected=rejected,
+                    reason="parsed JSON response",
+                )
+
+            if search_replay_candidates:
+                programme_candidates.extend(search_replay_candidates)
+                programme_candidates, _search_replay_removed = deduplicate_programme_candidates(programme_candidates)
+                source_candidate.searchApiReplayCandidateCount = len(search_replay_candidates)
+                if "search API replay yielded programme candidates" not in source_candidate.reasons:
+                    source_candidate.reasons.append("search API replay yielded programme candidates")
+            elif source_candidate.searchApiReplayAttempted and replay_urls:
+                source_candidate.searchApiReplayWarnings.append("Search API replay completed but found no programme candidates.")
+
+            source_candidate.searchApiReplayUrlCount = source_replayed_url_count
+            search_api_replay_metrics["elapsedMs"] = int(search_api_replay_metrics.get("elapsedMs", 0)) + int(time.time() * 1000 - search_replay_start_ms)
+
         broad_links = await collect_all_internal_links_for_classification(
             page=page,
             seed_url=source_candidate.url,
@@ -7252,9 +8112,19 @@ async def analyse_source_page_for_candidates(
         source_candidate.analysed = True
         source_candidate.discoveredProgrammeCandidateCount = len(programme_candidates)
         source_candidate.discoveredAnchorCandidateCount = candidate_stats.get("fromAnchors", 0)
-        source_candidate.discoveredApiCandidateCount = candidate_stats.get("fromApis", 0) + len(api_listing_candidates)
+        source_candidate.discoveredApiCandidateCount = (
+            candidate_stats.get("fromApis", 0)
+            + len(api_listing_candidates)
+            + len(search_replay_candidates)
+        )
         source_candidate.discoveryMode = source_discovery_mode
-        if source_discovery_mode == "api_driven_listing_candidates_not_extracted" and programme_candidates:
+        if search_replay_candidates:
+            source_candidate.discoveryMode = "search_api_replay_programme_candidates_extracted"
+        if (
+            not search_replay_candidates
+            and source_discovery_mode == "api_driven_listing_candidates_not_extracted"
+            and programme_candidates
+        ):
             source_candidate.discoveryMode = "api_listing_programme_candidates_extracted"
         source_candidate.warnings = source_warnings[:20]
 
@@ -7291,6 +8161,8 @@ async def expand_next_source_candidates_once(
     runtime: Optional[CrawlRuntimeBudget] = None,
     debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
     api_listing_metrics: Optional[dict] = None,
+    debug_search_api_replay: Optional[list[CrawlSearchApiReplayDiagnostic]] = None,
+    search_api_replay_metrics: Optional[dict] = None,
 ) -> tuple[
     list[CrawlSourcePageCandidate],
     list[CrawlProgrammeCandidate],
@@ -7356,6 +8228,10 @@ async def expand_next_source_candidates_once(
             warnings=warnings,
             debug_api_listing_candidates=debug_api_listing_candidates,
             api_listing_metrics=api_listing_metrics,
+            request=request,
+            runtime=runtime,
+            debug_search_api_replay=debug_search_api_replay,
+            search_api_replay_metrics=search_api_replay_metrics,
         )
 
         already_analysed_urls.add(norm)
@@ -7386,6 +8262,8 @@ async def run_source_discovery(
     runtime: Optional[CrawlRuntimeBudget] = None,
     debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
     api_listing_metrics: Optional[dict] = None,
+    debug_search_api_replay: Optional[list[CrawlSearchApiReplayDiagnostic]] = None,
+    search_api_replay_metrics: Optional[dict] = None,
 ) -> tuple[
     CrawlSourceDiscoverySummary,
     list[CrawlSourcePageCandidate],
@@ -7455,6 +8333,10 @@ async def run_source_discovery(
             warnings=warnings,
             debug_api_listing_candidates=debug_api_listing_candidates,
             api_listing_metrics=api_listing_metrics,
+            request=request,
+            runtime=runtime,
+            debug_search_api_replay=debug_search_api_replay,
+            search_api_replay_metrics=search_api_replay_metrics,
         )
         all_discovered_programme_candidates.extend(programme_candidates)
         all_next_source_candidates.extend(next_sources)
@@ -7510,6 +8392,8 @@ async def run_source_discovery(
             runtime=runtime,
             debug_api_listing_candidates=debug_api_listing_candidates,
             api_listing_metrics=api_listing_metrics,
+            debug_search_api_replay=debug_search_api_replay,
+            search_api_replay_metrics=search_api_replay_metrics,
         )
 
         summary.sourceExpansionDepthUsed = 2 if second_wave_sources else 1
@@ -8516,6 +9400,7 @@ async def crawl(request: CrawlRequest):
     )
     warnings: list[str] = []
     diagnostics = CrawlDiagnostics()
+    diagnostics.searchApiReplayEnabled = bool(getattr(request, "replay_search_apis", True))
 
     if _browser is None:
         raise HTTPException(
@@ -8527,6 +9412,8 @@ async def crawl(request: CrawlRequest):
     captured_seed_responses: list[dict] = []
     debug_api_listing_candidates: list[CrawlApiListingCandidateDiagnostic] = []
     api_listing_metrics: dict = {}
+    debug_search_api_replay: list[CrawlSearchApiReplayDiagnostic] = []
+    search_api_replay_metrics: dict = {}
 
     context = None
     page = None
@@ -8793,6 +9680,8 @@ async def crawl(request: CrawlRequest):
                         runtime=runtime,
                         debug_api_listing_candidates=debug_api_listing_candidates,
                         api_listing_metrics=api_listing_metrics,
+                        debug_search_api_replay=debug_search_api_replay,
+                        search_api_replay_metrics=search_api_replay_metrics,
                     )
 
                     diagnostics.sourceDiscoveryEnabled = True
@@ -8984,6 +9873,16 @@ async def crawl(request: CrawlRequest):
         diagnostics.capturedApiCandidateCount = int(api_listing_metrics.get("capturedApiCandidateCount", 0))
         diagnostics.listingStateCandidateCount = int(api_listing_metrics.get("listingStateCandidateCount", 0))
         diagnostics.apiListingCandidateExtractionMs = int(api_listing_metrics.get("elapsedMs", 0))
+        diagnostics.searchApiReplayEnabled = bool(getattr(request, "replay_search_apis", True))
+        diagnostics.searchApiReplayAttempted = bool(search_api_replay_metrics.get("attempted"))
+        diagnostics.searchApiTemplatesDiscovered = int(search_api_replay_metrics.get("templatesDiscovered", 0))
+        diagnostics.searchApiUrlsReplayed = int(search_api_replay_metrics.get("urlsReplayed", 0))
+        diagnostics.searchApiReplaySucceeded = int(search_api_replay_metrics.get("succeeded", 0))
+        diagnostics.searchApiReplayFailed = int(search_api_replay_metrics.get("failed", 0))
+        diagnostics.searchApiReplayCandidateCount = int(search_api_replay_metrics.get("candidateCount", 0))
+        diagnostics.searchApiReplayRecordsScanned = int(search_api_replay_metrics.get("recordsScanned", 0))
+        diagnostics.searchApiReplayRecordsRejected = int(search_api_replay_metrics.get("recordsRejected", 0))
+        diagnostics.searchApiReplayMs = int(search_api_replay_metrics.get("elapsedMs", 0))
 
         detail_summary = None
         detail_diagnostics: list[CrawlDetailExtractionDiagnostic] = []
@@ -9086,7 +9985,7 @@ async def crawl(request: CrawlRequest):
                     for bad in [
                         "why-study", "international-students", "fees-and-funding",
                         "student-support", "campus", "visit-us", "open-days",
-                        "living-in-london", "lcca-life"
+                        "living-in-london"
                     ]
                 )
             ]
@@ -9234,6 +10133,7 @@ async def crawl(request: CrawlRequest):
         response_programme_candidates = programme_candidates
         response_detail_diagnostics = detail_diagnostics
         response_api_listing_candidates = debug_api_listing_candidates[:100]
+        response_search_api_replay = debug_search_api_replay[:100]
 
         if request.compact_debug_on_partial:
             (
@@ -9244,6 +10144,7 @@ async def crawl(request: CrawlRequest):
                 response_programme_candidates,
                 response_detail_diagnostics,
                 response_api_listing_candidates,
+                response_search_api_replay,
             ) = compact_debug_arrays_for_partial_response(
                 diagnostics=diagnostics,
                 debug_rejected_links=response_rejected_links,
@@ -9253,6 +10154,7 @@ async def crawl(request: CrawlRequest):
                 debug_programme_candidates=response_programme_candidates,
                 debug_detail_extractions=response_detail_diagnostics,
                 debug_api_listing_candidates=response_api_listing_candidates,
+                debug_search_api_replay=response_search_api_replay,
             )
 
         return CrawlResponse(
@@ -9283,6 +10185,7 @@ async def crawl(request: CrawlRequest):
             debugDetailExtraction=detail_summary,
             debugDetailExtractions=response_detail_diagnostics,
             debugApiListingCandidates=response_api_listing_candidates,
+            debugSearchApiReplay=response_search_api_replay,
             debugSourceDiscovery=debug_source_discovery,
             debugSourcePageCandidates=response_source_page_candidates,
             debugNextSourceCandidates=response_next_source_candidates,
