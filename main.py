@@ -228,6 +228,61 @@ CRAWL_DEGREE_IN_TEXT = re.compile(
 )
 
 
+# ---- Phase 1.2 programme candidate config ----
+
+PROGRAMME_CANDIDATE_MIN_CONFIDENCE = 40
+PROGRAMME_CANDIDATE_MAX_DEBUG = 300
+
+# Candidate URLs with these patterns are usually support/admissions/marketing pages,
+# not actual programme detail pages. These should not become programme candidates
+# unless an API explicitly marks them as programme records.
+PROGRAMME_CANDIDATE_REJECT_PATTERNS = re.compile(
+    r"("
+    r"offer-holder|offer-holders|"
+    r"/fees-and-funding|/funding|/financing-your-studies|/finance|"
+    r"/course-fees|/tuition-fees|/living-costs|"
+    r"/how-to-apply|/apply|/application|/admissions|"
+    r"/mature-students|/international-students|"
+    r"/student-support|/support|/student-life|/campus-life|/lcca-life|"
+    r"/open-days|/events|/visit-us|/campus-tours|"
+    r"/clearing|"
+    r"/why-study|"
+    r"/contact|/enquire|/about|/news|/blog|/research|"
+    r"/privacy|/terms|/cookies|/accessibility"
+    r")",
+    re.IGNORECASE,
+)
+
+# Positive URL patterns for likely programme detail records.
+PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS = re.compile(
+    r"("
+    r"/courses?/[^/?#]+|"
+    r"/programmes?/[^/?#]+|"
+    r"/programs?/[^/?#]+|"
+    r"/offre-de-formation/[^?#]+|"
+    r"/study/[^?#]*/(undergraduate|postgraduate)/[^?#]+|"
+    r"/undergraduate/[^?#]+|"
+    r"/postgraduate/[^?#]+|"
+    r"/degree/[^?#]+|"
+    r"/degrees/[^?#]+"
+    r")",
+    re.IGNORECASE,
+)
+
+# Strong title/name signals.
+PROGRAMME_CANDIDATE_TITLE_DEGREE_RE = re.compile(
+    r"\b("
+    r"BA|BSc|BEng|BBA|BComm|LLB|BEd|BArch|"
+    r"MA|MSc|MBA|MEng|MRes|MPhil|LLM|"
+    r"PhD|DPhil|DBA|EdD|"
+    r"PgDip|PgCert|HND|HNC|"
+    r"Foundation Degree|Foundation|Diploma|Certificate|"
+    r"DU|DIU|FQ"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 # ---------------------------------------------------------------------------
 # Playwright browser lifecycle
 # ---------------------------------------------------------------------------
@@ -263,7 +318,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.1",
+    version="4.1.2",
     lifespan=lifespan,
 )
 
@@ -486,6 +541,23 @@ class CrawlProgrammeTextBlockDiagnostic(BaseModel):
     nearbyHref: str = ""
 
 
+class CrawlProgrammeCandidate(BaseModel):
+    """
+    A likely programme record or programme detail URL discovered before extraction.
+
+    This is not a final extracted programme.
+    It is a candidate to be visited or used in later phases.
+    """
+    name: str = ""
+    url: str = ""
+    level: str = ""
+    source: str = ""
+    sourceUrl: str = ""
+    confidence: int = 0
+    reasons: List[str] = Field(default_factory=list)
+    raw: dict = Field(default_factory=dict)
+
+
 class CrawlDiagnostics(BaseModel):
     rootPageType: str = ""
     discoveryMode: str = ""
@@ -503,6 +575,11 @@ class CrawlDiagnostics(BaseModel):
     capturedApiStrongCount: int = 0
     embeddedJsonHintCount: int = 0
     programmeTextBlockCount: int = 0
+    programmeCandidateCount: int = 0
+    programmeCandidatesFromAnchors: int = 0
+    programmeCandidatesFromApis: int = 0
+    programmeCandidatesFromTextBlocks: int = 0
+    programmeCandidatesDeduped: int = 0
     totalSeedRenderTimeMs: int = 0
 
 
@@ -525,6 +602,7 @@ class CrawlResponse(BaseModel):
     debugCapturedApis: List[CrawlApiDiagnostic] = Field(default_factory=list)
     debugEmbeddedJsonHints: List[CrawlEmbeddedJsonDiagnostic] = Field(default_factory=list)
     debugProgrammeTextBlocks: List[CrawlProgrammeTextBlockDiagnostic] = Field(default_factory=list)
+    debugProgrammeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -3241,6 +3319,661 @@ async def collect_programme_text_blocks(page) -> list[CrawlProgrammeTextBlockDia
     return results[:50]
 
 
+def normalise_candidate_name(name: str) -> str:
+    """
+    Normalize programme candidate names for deduplication.
+    """
+    if not name:
+        return ""
+    value = str(name)
+    value = re.sub(r"\s+", " ", value).strip().lower()
+    value = re.sub(r"\s+[|\-\u2013\u2014]\s+.*$", "", value)
+    return value
+
+
+def normalise_candidate_url(url: str, base_url: str = "") -> str:
+    """
+    Normalize candidate URLs for deduplication.
+
+    Keeps scheme/domain/path.
+    Strips fragments.
+    Strips trailing slash.
+    Preserves query only if path alone is empty or generic.
+    """
+    if not url:
+        return ""
+
+    from urllib.parse import urljoin, urlparse
+
+    try:
+        absolute = urljoin(base_url, url) if base_url else url
+        parsed = urlparse(absolute.strip())
+        scheme = (parsed.scheme or "https").lower()
+        netloc = parsed.netloc.lower().replace("www.", "")
+        path = parsed.path.rstrip("/").lower()
+
+        if not netloc and base_url:
+            base = urlparse(base_url)
+            netloc = base.netloc.lower().replace("www.", "")
+
+        normalised = f"{scheme}://{netloc}{path}"
+        generic_paths = {
+            "",
+            "/",
+            "/search",
+            "/search/programmes",
+            "/search/programs",
+            "/courses",
+            "/course",
+            "/programmes",
+            "/programme",
+            "/programs",
+            "/program",
+            "/find-a-course",
+            "/course-search",
+            "/programme-search",
+            "/program-search",
+        }
+        if parsed.query and (not path or path in generic_paths):
+            normalised = f"{normalised}?{parsed.query.lower()}"
+        return normalised.rstrip("/")
+    except Exception:
+        return str(url).strip().lower().rstrip("/")
+
+
+def score_programme_candidate(
+    name: str,
+    url: str,
+    source: str,
+    raw: Optional[dict] = None,
+) -> tuple[int, list[str]]:
+    """
+    Score a discovered item as a likely programme candidate.
+
+    This is stricter than raw link scoring.
+    It should reject support/admissions/fee pages from final candidates
+    unless source='api' and raw metadata explicitly identifies the item as a programme.
+    """
+    raw = raw or {}
+    reasons: list[str] = []
+    confidence = 0
+
+    name_clean = " ".join(str(name or "").split()).strip()
+    url_clean = str(url or "").strip()
+    lower_name = name_clean.lower()
+    lower_url = url_clean.lower()
+
+    content_type_id = ""
+    try:
+        sys_obj = raw.get("sys") if isinstance(raw, dict) else {}
+        if isinstance(sys_obj, dict):
+            content_type_id = str(sys_obj.get("contentTypeId") or "").lower()
+        if not content_type_id:
+            content_type_id = str(raw.get("contentTypeId") or "").lower()
+    except Exception:
+        content_type_id = ""
+
+    api_explicit_programme = content_type_id in {
+        "programme",
+        "programmeonline",
+        "programmeresearch",
+        "program",
+        "course",
+    }
+
+    if api_explicit_programme:
+        confidence += 50
+        reasons.append(f"API contentTypeId={content_type_id}")
+
+    if name_clean:
+        confidence += 10
+        reasons.append("has name/title")
+
+    if len(name_clean) >= 8:
+        confidence += 5
+        reasons.append("meaningful name length")
+
+    if PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(name_clean):
+        confidence += 25
+        reasons.append("degree/programme title signal")
+
+    if any(token in lower_name for token in [
+        "bachelor", "master", "degree", "honours", "undergraduate",
+        "postgraduate", "foundation", "diploma", "certificate",
+        "engineering", "management", "business", "science", "design",
+        "medicine", "law", "psychology", "education", "computing",
+    ]):
+        confidence += 10
+        reasons.append("programme-like title keywords")
+
+    if url_clean:
+        confidence += 10
+        reasons.append("has URL")
+
+    if PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url_clean):
+        confidence += 25
+        reasons.append("programme-like URL path")
+
+    if re.search(r"-(ba|bsc|beng|meng|ma|msc|mba|llm|phd|hnd|hnc|pgdip|pgcert)(/|$)", lower_url):
+        confidence += 20
+        reasons.append("degree code in URL slug")
+
+    if PROGRAMME_CANDIDATE_REJECT_PATTERNS.search(url_clean):
+        if source == "api" and api_explicit_programme:
+            confidence -= 15
+            reasons.append("support-like URL but explicit API programme")
+        else:
+            confidence -= 60
+            reasons.append("support/admissions/fee/non-programme URL pattern")
+
+    generic_names = {
+        "foundation",
+        "undergraduate",
+        "postgraduate",
+        "study",
+        "subjects",
+        "programmes",
+        "programs",
+        "courses",
+        "fees",
+        "funding",
+        "apply",
+        "search",
+        "clearing",
+        "degree apprenticeships",
+    }
+    if lower_name in generic_names and not api_explicit_programme:
+        confidence -= 40
+        reasons.append("generic category label")
+
+    if not name_clean:
+        confidence -= 30
+        reasons.append("missing name")
+
+    if source == "api":
+        confidence += 15
+        reasons.append("captured API source")
+    elif source == "anchor":
+        confidence += 5
+        reasons.append("anchor source")
+    elif source == "text_block":
+        confidence += 0
+        reasons.append("text block source")
+
+    confidence = max(0, min(100, confidence))
+    return confidence, reasons
+
+
+def extract_value_by_keys(obj: dict, keys: list[str]) -> str:
+    """
+    Return first string-like value from obj matching any key case-insensitively.
+    """
+    if not isinstance(obj, dict):
+        return ""
+
+    lower_map = {str(k).lower(): v for k, v in obj.items()}
+
+    for key in keys:
+        val = lower_map.get(key.lower())
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, (int, float)):
+            return str(val)
+
+    return ""
+
+
+def extract_url_from_api_record(record: dict, seed_url: str) -> str:
+    """
+    Extract a programme URL from common CMS/API record shapes.
+
+    Handles direct URL fields and nested sys.uri structures.
+    """
+    from urllib.parse import urljoin
+
+    if not isinstance(record, dict):
+        return ""
+
+    direct = extract_value_by_keys(record, [
+        "url", "href", "link", "path", "uri", "permalink",
+        "courseUrl", "programmeUrl", "programUrl",
+    ])
+    if direct:
+        return urljoin(seed_url, direct)
+
+    sys_obj = record.get("sys")
+    if isinstance(sys_obj, dict):
+        sys_uri = extract_value_by_keys(sys_obj, ["uri", "path", "url"])
+        if sys_uri:
+            return urljoin(seed_url, sys_uri)
+
+    entry = record.get("entry")
+    if isinstance(entry, dict):
+        entry_url = extract_url_from_api_record(entry, seed_url)
+        if entry_url:
+            return entry_url
+
+    for key in ["link", "page", "programme", "program", "course"]:
+        nested = record.get(key)
+        if isinstance(nested, dict):
+            nested_url = extract_url_from_api_record(nested, seed_url)
+            if nested_url:
+                return nested_url
+
+    return ""
+
+
+def extract_name_from_api_record(record: dict) -> str:
+    """
+    Extract a programme name/title from common API record shapes.
+    """
+    if not isinstance(record, dict):
+        return ""
+
+    name = extract_value_by_keys(record, [
+        "title", "entryTitle", "name", "displayName",
+        "courseTitle", "programmeTitle", "programTitle",
+        "courseName", "programmeName", "programName",
+        "label", "awardTitle",
+    ])
+    if name:
+        return name
+
+    sys_obj = record.get("sys")
+    if isinstance(sys_obj, dict):
+        sys_name = extract_value_by_keys(sys_obj, [
+            "title", "entryTitle", "name", "displayName",
+        ])
+        if sys_name:
+            return sys_name
+
+    entry = record.get("entry")
+    if isinstance(entry, dict):
+        return extract_name_from_api_record(entry)
+
+    return ""
+
+
+def extract_level_from_api_record(record: dict) -> str:
+    """
+    Extract or infer level from API record fields.
+    """
+    if not isinstance(record, dict):
+        return ""
+
+    raw = extract_value_by_keys(record, [
+        "level", "studyLevel", "qualification", "award", "degree",
+    ])
+
+    if raw:
+        return normalise_level(raw)
+
+    pieces = []
+    name = extract_name_from_api_record(record)
+    url = extract_url_from_api_record(record, "")
+    pieces.extend([name, url])
+
+    sys_obj = record.get("sys")
+    if isinstance(sys_obj, dict):
+        pieces.append(str(sys_obj.get("uri") or ""))
+        pieces.append(str(sys_obj.get("contentTypeId") or ""))
+
+    joined = " ".join(pieces).lower()
+
+    if any(x in joined for x in ["bsc", "ba ", "beng", "bba", "llb", "undergraduate", "/undergraduate/"]):
+        return "Bachelor's"
+    if any(x in joined for x in ["msc", "ma ", "mba", "meng", "llm", "pgdip", "pgcert", "postgraduate", "/postgraduate/"]):
+        return "Master's"
+    if any(x in joined for x in ["phd", "dphil", "dba", "doctorate", "doctoral", "research"]):
+        return "PhD / Doctorate"
+    if "foundation" in joined:
+        return "Foundation"
+    if any(x in joined for x in ["diploma", "certificate", "hnd", "hnc", "du ", "diu ", "fq "]):
+        return "Certificate / Diploma"
+
+    return ""
+
+
+def looks_like_api_programme_record(record: dict) -> bool:
+    """
+    Conservative check for whether an API dict is likely a programme record.
+    """
+    if not isinstance(record, dict):
+        return False
+
+    name = extract_name_from_api_record(record)
+    url = extract_url_from_api_record(record, "")
+
+    sys_obj = record.get("sys")
+    content_type_id = ""
+    if isinstance(sys_obj, dict):
+        content_type_id = str(sys_obj.get("contentTypeId") or "").lower()
+
+    if content_type_id in {
+        "programme",
+        "programmeonline",
+        "programmeresearch",
+        "program",
+        "course",
+    }:
+        return True
+
+    if name and url and (
+        PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(name)
+        or PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url)
+    ):
+        return True
+
+    if name and any(x in name.lower() for x in [
+        "bachelor", "master", "degree", "diploma", "certificate",
+        "programme", "program", "course",
+    ]):
+        return True
+
+    return False
+
+
+def extract_programme_candidates_from_json(
+    data,
+    seed_url: str,
+    source_api_url: str,
+    max_candidates: int = 500,
+) -> list[CrawlProgrammeCandidate]:
+    """
+    Recursively walk captured API JSON and extract likely programme candidates.
+
+    This should handle:
+    - Heriot-Watt Contensis API records under items[]
+    - generic JSON arrays of programme/course records
+    - nested entry/sys.uri records
+    """
+    candidates: list[CrawlProgrammeCandidate] = []
+    seen_object_ids: set[int] = set()
+
+    def walk(node, depth: int = 0):
+        if len(candidates) >= max_candidates:
+            return
+        if depth > 8:
+            return
+
+        if isinstance(node, dict):
+            obj_id = id(node)
+            if obj_id in seen_object_ids:
+                return
+            seen_object_ids.add(obj_id)
+
+            if looks_like_api_programme_record(node):
+                name = extract_name_from_api_record(node)
+                url = extract_url_from_api_record(node, seed_url)
+                level = extract_level_from_api_record(node)
+
+                confidence, reasons = score_programme_candidate(
+                    name=name,
+                    url=url,
+                    source="api",
+                    raw=node,
+                )
+
+                if confidence >= PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
+                    sys_obj = node.get("sys") if isinstance(node.get("sys"), dict) else {}
+                    candidates.append(CrawlProgrammeCandidate(
+                        name=name,
+                        url=url,
+                        level=level,
+                        source="api",
+                        sourceUrl=source_api_url,
+                        confidence=confidence,
+                        reasons=reasons,
+                        raw={
+                            "contentTypeId": sys_obj.get("contentTypeId") or "",
+                            "uri": sys_obj.get("uri") or "",
+                        },
+                    ))
+
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value, depth + 1)
+
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+
+    walk(data)
+    return candidates
+
+
+def build_anchor_programme_candidates(
+    filtered_links: list[dict],
+    seed_url: str,
+) -> list[CrawlProgrammeCandidate]:
+    """
+    Convert filtered crawl links into stricter programme candidates.
+
+    This removes support/admissions/fees pages that may pass raw link scoring.
+    """
+    candidates: list[CrawlProgrammeCandidate] = []
+
+    for link in filtered_links:
+        name = str(link.get("text") or "").strip()
+        url = str(link.get("href") or "").strip()
+
+        confidence, reasons = score_programme_candidate(
+            name=name,
+            url=url,
+            source="anchor",
+            raw={"linkScore": link.get("score")},
+        )
+
+        if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
+            continue
+
+        level = normalise_level(name + " " + url)
+
+        candidates.append(CrawlProgrammeCandidate(
+            name=name,
+            url=url,
+            level=level,
+            source="anchor",
+            sourceUrl=seed_url,
+            confidence=confidence,
+            reasons=reasons + [f"raw link score={link.get('score', 0)}"],
+            raw={"linkScore": link.get("score", 0)},
+        ))
+
+    return candidates
+
+
+def build_text_block_programme_candidates(
+    text_blocks: list[CrawlProgrammeTextBlockDiagnostic],
+    seed_url: str,
+) -> list[CrawlProgrammeCandidate]:
+    """
+    Convert programme-like text blocks into candidates only when a nearby URL exists.
+
+    Text without URL is not enough for Phase 2 crawling.
+    """
+    candidates: list[CrawlProgrammeCandidate] = []
+
+    for block in text_blocks:
+        name = str(block.text or "").strip()
+        url = str(block.nearbyHref or "").strip()
+
+        if not url:
+            continue
+
+        if len(name) > 180:
+            name = re.split(r"[\n\r]| {2,}", name)[0].strip()[:180]
+
+        confidence, reasons = score_programme_candidate(
+            name=name,
+            url=url,
+            source="text_block",
+            raw={"blockScore": block.score},
+        )
+
+        if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
+            continue
+
+        level = normalise_level(name + " " + url)
+
+        candidates.append(CrawlProgrammeCandidate(
+            name=name,
+            url=url,
+            level=level,
+            source="text_block",
+            sourceUrl=seed_url,
+            confidence=confidence,
+            reasons=reasons + [f"text block score={block.score}"],
+            raw={
+                "tag": block.tag,
+                "className": block.className,
+                "id": block.id,
+                "blockScore": block.score,
+            },
+        ))
+
+    return candidates
+
+
+def build_api_programme_candidates(
+    captured_responses: list[dict],
+    seed_url: str,
+) -> list[CrawlProgrammeCandidate]:
+    """
+    Extract programme candidates from captured API JSON responses.
+
+    This is the main Phase 1.2 addition for API-driven sites such as Heriot-Watt.
+    """
+    all_candidates: list[CrawlProgrammeCandidate] = []
+
+    for cap in captured_responses:
+        body = cap.get("body") or ""
+        source_api_url = cap.get("url") or ""
+
+        if not body:
+            continue
+
+        try:
+            data = json.loads(body)
+        except Exception:
+            continue
+
+        try:
+            extracted = extract_programme_candidates_from_json(
+                data=data,
+                seed_url=seed_url,
+                source_api_url=source_api_url,
+            )
+            all_candidates.extend(extracted)
+        except Exception:
+            continue
+
+    return all_candidates
+
+
+def deduplicate_programme_candidates(
+    candidates: list[CrawlProgrammeCandidate],
+) -> tuple[list[CrawlProgrammeCandidate], int]:
+    """
+    Deduplicate programme candidates from anchor/API/text sources.
+    """
+    result: list[CrawlProgrammeCandidate] = []
+    seen_url: dict[str, int] = {}
+    seen_name_level: dict[tuple[str, str], int] = {}
+    removed = 0
+
+    def candidate_key_name(c: CrawlProgrammeCandidate) -> tuple[str, str]:
+        return (
+            normalise_candidate_name(c.name),
+            str(c.level or "").strip().lower(),
+        )
+
+    def is_better(new: CrawlProgrammeCandidate, old: CrawlProgrammeCandidate) -> bool:
+        if new.url and not old.url:
+            return True
+        if new.confidence > old.confidence:
+            return True
+        if new.source == "api" and old.source != "api" and new.confidence >= old.confidence - 5:
+            return True
+        if len(new.reasons) > len(old.reasons) and new.confidence >= old.confidence:
+            return True
+        return False
+
+    for cand in candidates:
+        norm_url = normalise_candidate_url(cand.url, cand.sourceUrl)
+        name_key = candidate_key_name(cand)
+
+        existing_idx = None
+
+        if norm_url and norm_url in seen_url:
+            existing_idx = seen_url[norm_url]
+        elif name_key[0] and name_key in seen_name_level:
+            existing_idx = seen_name_level[name_key]
+
+        if existing_idx is not None:
+            existing = result[existing_idx]
+
+            if is_better(cand, existing):
+                merged_reasons = []
+                for reason in list(existing.reasons) + list(cand.reasons):
+                    if reason and reason not in merged_reasons:
+                        merged_reasons.append(reason)
+
+                cand.reasons = merged_reasons[:20]
+                result[existing_idx] = cand
+
+                if norm_url:
+                    seen_url[norm_url] = existing_idx
+                if name_key[0]:
+                    seen_name_level[name_key] = existing_idx
+            else:
+                for reason in cand.reasons:
+                    if reason and reason not in existing.reasons:
+                        existing.reasons.append(reason)
+                existing.reasons = existing.reasons[:20]
+
+            removed += 1
+            continue
+
+        idx = len(result)
+        result.append(cand)
+
+        if norm_url:
+            seen_url[norm_url] = idx
+
+        if name_key[0]:
+            seen_name_level[name_key] = idx
+
+    result.sort(key=lambda c: (c.confidence, bool(c.url), c.source == "api"), reverse=True)
+    return result[:PROGRAMME_CANDIDATE_MAX_DEBUG], removed
+
+
+def build_unified_programme_candidates(
+    filtered_links: list[dict],
+    captured_responses: list[dict],
+    text_blocks: list[CrawlProgrammeTextBlockDiagnostic],
+    seed_url: str,
+) -> tuple[list[CrawlProgrammeCandidate], dict]:
+    """
+    Build unified programme candidates from anchors, captured APIs, and text blocks.
+    """
+    anchor_candidates = build_anchor_programme_candidates(filtered_links, seed_url)
+    api_candidates = build_api_programme_candidates(captured_responses, seed_url)
+    text_candidates = build_text_block_programme_candidates(text_blocks, seed_url)
+
+    combined = anchor_candidates + api_candidates + text_candidates
+    deduped, removed = deduplicate_programme_candidates(combined)
+
+    stats = {
+        "fromAnchors": len(anchor_candidates),
+        "fromApis": len(api_candidates),
+        "fromTextBlocks": len(text_candidates),
+        "dedupedRemoved": removed,
+    }
+
+    return deduped, stats
+
+
 def classify_crawl_discovery_mode(
     root_page_type: str,
     filtered_links: list[dict],
@@ -3250,35 +3983,53 @@ def classify_crawl_discovery_mode(
     buttons: list[CrawlButtonDiagnostic],
     embedded_json: list[CrawlEmbeddedJsonDiagnostic],
     text_blocks: list[CrawlProgrammeTextBlockDiagnostic],
+    programme_candidates: Optional[list[CrawlProgrammeCandidate]] = None,
 ) -> str:
     """
     Classify what kind of seed page this appears to be.
 
     This is diagnostic only and should not block the response.
     """
-    real_link_count = len(filtered_links)
-    strong_api_count = sum(1 for a in api_diags if a.hasStrongSignal or a.programCount > 0 or a.score >= 45)
+    del filtered_links
+
+    programme_candidates = programme_candidates or []
+    candidate_count = len(programme_candidates)
+    api_candidate_count = sum(1 for c in programme_candidates if c.source == "api")
+    anchor_candidate_count = sum(1 for c in programme_candidates if c.source == "anchor")
+    text_candidate_count = sum(1 for c in programme_candidates if c.source == "text_block")
+
+    strong_api_count = sum(
+        1 for a in api_diags
+        if a.hasStrongSignal or a.programCount > 0 or a.score >= 45
+    )
+
     has_search_ui = bool(forms or inputs or buttons)
     has_embedded_state = bool(embedded_json)
     has_text_blocks = bool(text_blocks)
 
-    if real_link_count >= 3:
-        return "programme_listing_with_anchor_links"
+    if candidate_count >= 3 and anchor_candidate_count >= max(3, api_candidate_count):
+        return "programme_listing_with_anchor_candidates"
 
-    if strong_api_count > 0 and real_link_count == 0:
-        return "api_driven_listing_no_anchor_links"
+    if candidate_count >= 3 and api_candidate_count > anchor_candidate_count:
+        return "api_driven_programme_candidates"
 
-    if has_text_blocks and real_link_count == 0:
-        return "programme_cards_without_anchor_links"
+    if candidate_count >= 3 and text_candidate_count > 0:
+        return "programme_card_candidates"
 
-    if has_search_ui and real_link_count == 0:
-        return "search_shell_or_filter_page_no_results"
+    if strong_api_count > 0 and candidate_count == 0:
+        return "api_driven_listing_candidates_not_extracted"
 
-    if has_embedded_state and real_link_count == 0:
+    if has_search_ui and candidate_count == 0:
+        return "search_shell_or_filter_page_no_candidates"
+
+    if has_embedded_state and candidate_count == 0:
         return "embedded_state_possible_listing"
 
-    if root_page_type == "listing" and real_link_count == 0:
-        return "listing_without_programme_links"
+    if has_text_blocks and candidate_count == 0:
+        return "programme_cards_without_candidate_urls"
+
+    if root_page_type == "listing" and candidate_count == 0:
+        return "listing_without_programme_candidates"
 
     if root_page_type == "detail":
         return "detail_page_seed"
@@ -4192,7 +4943,7 @@ async def crawl(request: CrawlRequest):
             status_code=400,
             detail=(
                 "Full depth-1 extraction is not implemented yet. "
-                "Set debug=true to run discovery diagnostics only."
+                "Set debug=true to run discovery diagnostics and programme candidate discovery only."
             ),
         )
 
@@ -4332,6 +5083,12 @@ async def crawl(request: CrawlRequest):
         embedded_json_hints = await collect_embedded_json_diagnostics(page)
         programme_text_blocks = await collect_programme_text_blocks(page)
         api_diagnostics = build_crawl_api_diagnostics(captured_seed_responses, url_str)
+        programme_candidates, candidate_stats = build_unified_programme_candidates(
+            filtered_links=filtered_links,
+            captured_responses=captured_seed_responses,
+            text_blocks=programme_text_blocks,
+            seed_url=url_str,
+        )
 
         discovery_mode = classify_crawl_discovery_mode(
             root_page_type=root_page_type,
@@ -4342,6 +5099,7 @@ async def crawl(request: CrawlRequest):
             buttons=search_buttons,
             embedded_json=embedded_json_hints,
             text_blocks=programme_text_blocks,
+            programme_candidates=programme_candidates,
         )
 
         diagnostics.rootPageType = root_page_type
@@ -4357,6 +5115,11 @@ async def crawl(request: CrawlRequest):
         )
         diagnostics.embeddedJsonHintCount = len(embedded_json_hints)
         diagnostics.programmeTextBlockCount = len(programme_text_blocks)
+        diagnostics.programmeCandidateCount = len(programme_candidates)
+        diagnostics.programmeCandidatesFromAnchors = candidate_stats.get("fromAnchors", 0)
+        diagnostics.programmeCandidatesFromApis = candidate_stats.get("fromApis", 0)
+        diagnostics.programmeCandidatesFromTextBlocks = candidate_stats.get("fromTextBlocks", 0)
+        diagnostics.programmeCandidatesDeduped = candidate_stats.get("dedupedRemoved", 0)
         diagnostics.totalSeedRenderTimeMs = int(time.time() * 1000 - start_ms)
 
         if root_page_type == "detail":
@@ -4401,6 +5164,30 @@ async def crawl(request: CrawlRequest):
                     "Scoring may still be too broad for this seed URL."
                 )
 
+        if diagnostics.linksAfterFiltering > 0 and diagnostics.programmeCandidateCount == 0:
+            warnings.append(
+                "Links passed raw filtering, but none were strong enough to become programme candidates. "
+                "This usually means the page contains category/support/admissions links rather than programme detail links."
+            )
+
+        if diagnostics.programmeCandidatesFromApis > 0 and diagnostics.programmeCandidatesFromAnchors == 0:
+            warnings.append(
+                "Programme candidates were found from captured API responses rather than page anchors. "
+                "Future Phase 2 crawling should use API-derived candidate URLs for this site."
+            )
+
+        if diagnostics.programmeCandidatesFromAnchors > 0 and diagnostics.programmeCandidatesFromApis > 0:
+            warnings.append(
+                "Programme candidates were found from both anchors and APIs. "
+                "Candidates have been deduplicated by URL/name before returning."
+            )
+
+        if diagnostics.programmeCandidateCount == 0 and diagnostics.capturedApiStrongCount > 0:
+            warnings.append(
+                "Strong API responses were captured, but no programme candidates were extracted from them. "
+                "The API parser may need to support this site's JSON shape."
+            )
+
         return CrawlResponse(
             seedUrl=url_str,
             programmes=[],
@@ -4418,6 +5205,7 @@ async def crawl(request: CrawlRequest):
             debugCapturedApis=api_diagnostics[:25],
             debugEmbeddedJsonHints=embedded_json_hints[:20],
             debugProgrammeTextBlocks=programme_text_blocks[:50],
+            debugProgrammeCandidates=programme_candidates,
         )
 
     except PlaywrightTimeoutError:
