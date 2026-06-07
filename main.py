@@ -311,6 +311,106 @@ PROGRAMME_CANDIDATE_TITLE_DEGREE_RE = re.compile(
 )
 
 
+# ---- Phase 1.3 source page discovery config ----
+
+SOURCE_PAGE_MIN_SCORE = 20
+SOURCE_PAGE_ANALYSE_MIN_SCORE = 35
+
+SOURCE_PAGE_POSITIVE_URL_RE = re.compile(
+    r"("
+    r"/courses?/?$|"
+    r"/courses?/[^?#]*$|"
+    r"/programmes?/?$|"
+    r"/programs?/?$|"
+    r"/search/programmes?|"
+    r"/search/programs?|"
+    r"/course-search|"
+    r"/course-finder|"
+    r"/find-a-course|"
+    r"/study/[^?#]*$|"
+    r"/study/subjects?|"
+    r"/subjects?/?$|"
+    r"/undergraduate/?$|"
+    r"/undergraduate/courses?|"
+    r"/postgraduate/?$|"
+    r"/postgraduate/courses?|"
+    r"/schools?/[^?#]*|"
+    r"/facult(y|ies)/[^?#]*|"
+    r"/departments?/[^?#]*|"
+    r"/catalogue|"
+    r"/catalog|"
+    r"/offre-de-formation|"
+    r"/formations?|"
+    r"/diplomes?|"
+    r"/degrees?|"
+    r"/academics?|"
+    r")",
+    re.IGNORECASE,
+)
+
+SOURCE_PAGE_POSITIVE_TEXT_RE = re.compile(
+    r"("
+    r"courses?|"
+    r"programmes?|"
+    r"programs?|"
+    r"degrees?|"
+    r"undergraduate|"
+    r"postgraduate|"
+    r"subjects?|"
+    r"areas of study|"
+    r"study areas|"
+    r"find a course|"
+    r"course search|"
+    r"programme search|"
+    r"program search|"
+    r"course finder|"
+    r"catalogue|"
+    r"catalog|"
+    r"facult(y|ies)|"
+    r"schools?|"
+    r"departments?|"
+    r"formations?|"
+    r"diplomes?|"
+    r"offre de formation"
+    r")",
+    re.IGNORECASE,
+)
+
+SOURCE_PAGE_REJECT_URL_RE = re.compile(
+    r"("
+    r"/apply|/application|/admissions/apply|"
+    r"/contact|/enquire|/enquiry|"
+    r"/about|/news|/blog|/events|"
+    r"/privacy|/terms|/cookies|/accessibility|"
+    r"/login|/account|/portal|"
+    r"/staff|/alumni|/careers|/jobs|"
+    r"/research(?!/degrees)|"
+    r"/library|"
+    r"/accommodation|"
+    r"/visit-us|/open-days|/campus-tours|"
+    r"/student-support|/student-life|/campus-life|"
+    r"/fees-and-funding|/funding|/tuition|/scholarships?|"
+    r"\.pdf($|\?)|\.docx?($|\?)|\.xlsx?($|\?)|\.pptx?($|\?)|"
+    r"\.jpg($|\?)|\.jpeg($|\?)|\.png($|\?)|\.webp($|\?)|\.gif($|\?)|\.svg($|\?)"
+    r")",
+    re.IGNORECASE,
+)
+
+SOURCE_PAGE_WEAK_SUPPORT_RE = re.compile(
+    r"("
+    r"fees?|funding|scholarships?|"
+    r"entry requirements?|"
+    r"english language|"
+    r"how to apply|"
+    r"international students?|"
+    r"student support|"
+    r"accommodation|"
+    r"open days?"
+    r")",
+    re.IGNORECASE,
+)
+
+
 # ---------------------------------------------------------------------------
 # Playwright browser lifecycle
 # ---------------------------------------------------------------------------
@@ -346,7 +446,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.3",
+    version="4.1.4",
     lifespan=lifespan,
 )
 
@@ -511,6 +611,28 @@ class CrawlRequest(BaseModel):
         le=CRAWL_MAX_DELAY_MS,
     )
     debug: bool = True
+    discover_sources: bool = Field(
+        default=False,
+        description="If true, perform shallow source-page discovery from the seed URL before/alongside candidate discovery.",
+    )
+    source_discovery_depth: int = Field(
+        default=1,
+        ge=0,
+        le=1,
+        description="Phase 1.3 supports only shallow depth 0-1 discovery.",
+    )
+    max_source_pages: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Maximum number of discovered source pages to render/analyse.",
+    )
+    max_source_links: int = Field(
+        default=80,
+        ge=10,
+        le=200,
+        description="Maximum number of seed-page internal links to score as possible source pages.",
+    )
 
 
 class CrawlSearchFormDiagnostic(BaseModel):
@@ -586,6 +708,36 @@ class CrawlProgrammeCandidate(BaseModel):
     raw: dict = Field(default_factory=dict)
 
 
+class CrawlSourcePageCandidate(BaseModel):
+    """
+    A page likely to contain or lead to programme candidates.
+    This is not a programme detail page.
+    """
+    url: str = ""
+    text: str = ""
+    pageTypeHint: str = ""
+    sourceKind: str = ""
+    score: int = 0
+    reasons: List[str] = Field(default_factory=list)
+    analysed: bool = False
+    discoveredProgrammeCandidateCount: int = 0
+    discoveredAnchorCandidateCount: int = 0
+    discoveredApiCandidateCount: int = 0
+    discoveryMode: str = ""
+    warnings: List[str] = Field(default_factory=list)
+
+
+class CrawlSourceDiscoverySummary(BaseModel):
+    enabled: bool = False
+    seedLooksProgrammeBearing: bool = False
+    seedProgrammeCandidateCount: int = 0
+    sourceLinksScored: int = 0
+    sourcePagesAnalysed: int = 0
+    bestSourceUrl: str = ""
+    bestSourceScore: int = 0
+    bestSourceProgrammeCandidateCount: int = 0
+
+
 class CrawlDiagnostics(BaseModel):
     rootPageType: str = ""
     discoveryMode: str = ""
@@ -608,6 +760,11 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromApis: int = 0
     programmeCandidatesFromTextBlocks: int = 0
     programmeCandidatesDeduped: int = 0
+    sourceDiscoveryEnabled: bool = False
+    sourceLinksScored: int = 0
+    sourcePagesAnalysed: int = 0
+    sourcePagesWithCandidates: int = 0
+    sourceDiscoveryBestCandidateCount: int = 0
     totalSeedRenderTimeMs: int = 0
 
 
@@ -631,6 +788,8 @@ class CrawlResponse(BaseModel):
     debugEmbeddedJsonHints: List[CrawlEmbeddedJsonDiagnostic] = Field(default_factory=list)
     debugProgrammeTextBlocks: List[CrawlProgrammeTextBlockDiagnostic] = Field(default_factory=list)
     debugProgrammeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
+    debugSourceDiscovery: Optional[CrawlSourceDiscoverySummary] = None
+    debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -4103,6 +4262,476 @@ def build_unified_programme_candidates(
     return deduped, stats
 
 
+def classify_source_kind(text: str, url: str) -> str:
+    """
+    Classify what kind of source page this may be.
+    """
+    joined = f"{text or ''} {url or ''}".lower()
+
+    if any(x in joined for x in ["search/programme", "search/program", "course-search", "course finder", "find-a-course", "find a course"]):
+        return "programme_search"
+
+    if any(x in joined for x in ["/courses", "/course/", " courses", "course listing"]):
+        return "course_listing"
+
+    if any(x in joined for x in ["/programmes", "/programs", "programmes", "programs"]):
+        return "programme_listing"
+
+    if any(x in joined for x in ["/subjects", "subjects", "areas of study", "study areas"]):
+        return "subject_listing"
+
+    if any(x in joined for x in ["/undergraduate", "undergraduate"]):
+        return "undergraduate_listing"
+
+    if any(x in joined for x in ["/postgraduate", "postgraduate"]):
+        return "postgraduate_listing"
+
+    if any(x in joined for x in ["/school", "/schools", "/faculty", "/faculties", "/department", "/departments"]):
+        return "faculty_school"
+
+    if any(x in joined for x in ["catalogue", "catalog", "offre-de-formation", "formations", "diplome"]):
+        return "catalogue"
+
+    if any(x in joined for x in ["/study", "study"]):
+        return "study_landing"
+
+    return "unknown"
+
+
+def score_source_page_link(text: str, href: str, seed_url: str) -> tuple[int, list[str], str]:
+    """
+    Score a link as a possible programme-bearing source page.
+
+    This is different from programme candidate scoring. Source pages are listing,
+    search, subject, school, faculty, or catalogue pages, not detail pages.
+    """
+    from urllib.parse import urlparse
+
+    reasons: list[str] = []
+    score = 0
+
+    text_clean = " ".join(str(text or "").split()).strip()
+    href_clean = str(href or "").strip()
+
+    if not href_clean:
+        return 0, ["empty href"], "unknown"
+
+    try:
+        seed_parsed = urlparse(seed_url)
+        href_parsed = urlparse(href_clean)
+    except Exception:
+        return 0, ["unparseable URL"], "unknown"
+
+    seed_domain = seed_parsed.netloc.replace("www.", "").lower()
+    href_domain = href_parsed.netloc.replace("www.", "").lower()
+
+    if href_domain and seed_domain and href_domain != seed_domain:
+        return 0, [f"external domain: {href_domain}"], "unknown"
+
+    if SOURCE_PAGE_REJECT_URL_RE.search(href_clean):
+        return 0, ["source reject URL pattern"], "unknown"
+
+    if normalise_crawl_url(href_clean) == normalise_crawl_url(seed_url):
+        return 0, ["same as seed URL"], "unknown"
+
+    joined = f"{text_clean} {href_clean}"
+    source_kind = classify_source_kind(text_clean, href_clean)
+
+    if SOURCE_PAGE_POSITIVE_URL_RE.search(href_clean):
+        score += 35
+        reasons.append("positive source URL pattern")
+
+    if SOURCE_PAGE_POSITIVE_TEXT_RE.search(text_clean):
+        score += 25
+        reasons.append("positive source link text")
+
+    if source_kind != "unknown":
+        score += 15
+        reasons.append(f"source kind={source_kind}")
+
+    path_segments = [s for s in href_parsed.path.split("/") if s]
+    if 1 <= len(path_segments) <= 3:
+        score += 10
+        reasons.append("shallow source-like path")
+
+    if source_kind in {"programme_search", "catalogue"}:
+        score += 20
+        reasons.append("high-value search/catalogue source")
+
+    if source_kind in {"subject_listing", "faculty_school", "study_landing"}:
+        score += 5
+        reasons.append("possible intermediate discovery page")
+
+    if SOURCE_PAGE_WEAK_SUPPORT_RE.search(joined):
+        score -= 25
+        reasons.append("support/enrichment page, not primary programme source")
+
+    detail_degree_signal = (
+        bool(CRAWL_DEGREE_IN_TEXT.search(text_clean))
+        or bool(re.search(r"-(ba|bsc|beng|meng|ma|msc|mba|llm|phd|hnd|hnc|pgdip|pgcert)(/|$)", href_clean.lower()))
+    )
+
+    if PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(href_clean) and detail_degree_signal:
+        score -= 45
+        reasons.append("likely individual programme detail, not source page")
+    elif PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(href_clean) and len(path_segments) >= 3:
+        score -= 15
+        reasons.append("may be individual programme detail, not source page")
+
+    score = max(0, min(100, score))
+    return score, reasons, source_kind
+
+
+async def collect_source_page_candidates_from_page(
+    page,
+    seed_url: str,
+    max_source_links: int,
+) -> list[CrawlSourcePageCandidate]:
+    """
+    Collect and score internal links from the rendered seed page as possible source pages.
+
+    Does not navigate.
+    Does not call OpenRouter.
+    """
+    try:
+        raw_links = await page.eval_on_selector_all(
+            "a",
+            """
+            els => els.map(a => ({
+                text:  (a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 250),
+                href:  a.href || '',
+                title: a.title || '',
+                aria:  a.getAttribute('aria-label') || ''
+            })).filter(x => x.href && x.href.startsWith('http'))
+            """
+        )
+    except Exception:
+        raw_links = []
+
+    seen = set()
+    candidates: list[CrawlSourcePageCandidate] = []
+
+    for raw in raw_links[: max_source_links * 3]:
+        text = (raw.get("text") or raw.get("title") or raw.get("aria") or "").strip()
+        href = (raw.get("href") or "").strip()
+
+        if not href:
+            continue
+
+        norm = normalise_crawl_url(href)
+        if norm in seen:
+            continue
+        seen.add(norm)
+
+        score, reasons, source_kind = score_source_page_link(text, href, seed_url)
+
+        if score < SOURCE_PAGE_MIN_SCORE:
+            continue
+
+        candidates.append(CrawlSourcePageCandidate(
+            url=href,
+            text=text,
+            pageTypeHint="source_candidate",
+            sourceKind=source_kind,
+            score=score,
+            reasons=reasons,
+            analysed=False,
+        ))
+
+    candidates.sort(key=lambda c: c.score, reverse=True)
+    return candidates[:max_source_links]
+
+
+def dedupe_source_page_candidates(
+    candidates: list[CrawlSourcePageCandidate],
+) -> list[CrawlSourcePageCandidate]:
+    """
+    Deduplicate source-page candidates by normalized URL.
+    Keep highest score.
+    """
+    by_url: dict[str, CrawlSourcePageCandidate] = {}
+
+    for cand in candidates:
+        key = normalise_crawl_url(cand.url)
+        if not key:
+            continue
+
+        existing = by_url.get(key)
+        if existing is None or cand.score > existing.score:
+            by_url[key] = cand
+        elif existing:
+            for reason in cand.reasons:
+                if reason not in existing.reasons:
+                    existing.reasons.append(reason)
+            existing.reasons = existing.reasons[:20]
+
+    result = list(by_url.values())
+    result.sort(key=lambda c: c.score, reverse=True)
+    return result
+
+
+async def analyse_source_page_for_candidates(
+    browser_context,
+    source_candidate: CrawlSourcePageCandidate,
+    seed_url: str,
+    warnings: list[str],
+) -> tuple[CrawlSourcePageCandidate, list[CrawlProgrammeCandidate]]:
+    """
+    Render a discovered source page and run lightweight Phase 1.2 candidate discovery on it.
+
+    This function analyses only the source page itself.
+    It does not visit programme detail pages.
+    It does not call OpenRouter.
+    """
+    del seed_url, warnings
+
+    page = None
+    source_warnings: list[str] = []
+    programme_candidates: list[CrawlProgrammeCandidate] = []
+
+    try:
+        page = await browser_context.new_page()
+
+        await page.route(
+            "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,otf,mp4,mp3,pdf}",
+            lambda route: route.abort(),
+        )
+
+        captured_responses: list[dict] = []
+
+        async def on_source_response(response):
+            if len(captured_responses) >= MAX_CAPTURED_RESPONSES:
+                return
+            try:
+                resp_url = response.url
+                content_type = response.headers.get("content-type", "")
+
+                if not should_capture_response(resp_url, content_type):
+                    return
+
+                if response.status < 200 or response.status >= 300:
+                    return
+
+                body = await response.text()
+
+                if not body or len(body) < 50:
+                    return
+
+                captured_responses.append({
+                    "url": resp_url,
+                    "contentType": content_type,
+                    "body": body[:MAX_RESPONSE_BODY_CHARS],
+                })
+            except Exception:
+                pass
+
+        page.on("response", on_source_response)
+
+        await page.goto(
+            source_candidate.url,
+            timeout=NAVIGATION_TIMEOUT_MS,
+            wait_until="domcontentloaded",
+        )
+
+        try:
+            await page.wait_for_load_state(
+                "networkidle",
+                timeout=NETWORK_IDLE_TIMEOUT_MS,
+            )
+        except PlaywrightTimeoutError:
+            source_warnings.append("networkidle timed out on discovered source page; continuing.")
+
+        try:
+            await dismiss_cookie_banners(page)
+        except Exception as e:
+            source_warnings.append(f"Cookie dismissal skipped/failed: {str(e)[:100]}")
+
+        try:
+            await auto_scroll(page, max_scrolls=8, delay_ms=POST_SCROLL_WAIT_MS)
+        except Exception as e:
+            source_warnings.append(f"Auto-scroll skipped/failed: {str(e)[:100]}")
+
+        try:
+            await click_load_more_buttons(page, max_clicks=3, warnings=source_warnings)
+        except NameError:
+            pass
+        except Exception as e:
+            source_warnings.append(f"Load-more skipped/failed: {str(e)[:100]}")
+
+        try:
+            try:
+                await expand_details_and_tabs(
+                    page,
+                    max_clicks=10,
+                    warnings=source_warnings,
+                    preserve_url=True,
+                )
+            except TypeError:
+                await expand_details_and_tabs(
+                    page,
+                    max_clicks=10,
+                    warnings=source_warnings,
+                )
+        except NameError:
+            pass
+        except Exception as e:
+            source_warnings.append(f"Accordion/tab expansion skipped/failed: {str(e)[:100]}")
+
+        try:
+            await asyncio.sleep(POST_LOAD_WAIT_MS / 1000)
+        except Exception:
+            pass
+
+        filtered_links, _rejected_links, _diagnostics = await collect_and_filter_programme_links(
+            page=page,
+            seed_url=source_candidate.url,
+            max_pages=CRAWL_HARD_MAX_PAGES,
+        )
+
+        programme_text_blocks = await collect_programme_text_blocks(page)
+
+        programme_candidates, candidate_stats = build_unified_programme_candidates(
+            filtered_links=filtered_links,
+            captured_responses=captured_responses,
+            text_blocks=programme_text_blocks,
+            seed_url=source_candidate.url,
+        )
+
+        api_diags = build_crawl_api_diagnostics(
+            captured_responses=captured_responses,
+            seed_url=source_candidate.url,
+        )
+
+        source_discovery_mode = classify_crawl_discovery_mode(
+            root_page_type=source_candidate.pageTypeHint or "",
+            filtered_links=filtered_links,
+            api_diags=api_diags,
+            forms=[],
+            inputs=[],
+            buttons=[],
+            embedded_json=[],
+            text_blocks=programme_text_blocks,
+            programme_candidates=programme_candidates,
+        )
+
+        source_candidate.analysed = True
+        source_candidate.discoveredProgrammeCandidateCount = len(programme_candidates)
+        source_candidate.discoveredAnchorCandidateCount = candidate_stats.get("fromAnchors", 0)
+        source_candidate.discoveredApiCandidateCount = candidate_stats.get("fromApis", 0)
+        source_candidate.discoveryMode = source_discovery_mode
+        source_candidate.warnings = source_warnings[:20]
+
+        if len(programme_candidates) > 0:
+            source_candidate.score = min(
+                100,
+                source_candidate.score + min(30, len(programme_candidates) * 2),
+            )
+            if "yielded programme candidates" not in source_candidate.reasons:
+                source_candidate.reasons.append("yielded programme candidates")
+
+        return source_candidate, programme_candidates
+
+    except Exception as e:
+        source_candidate.analysed = True
+        source_candidate.warnings = source_warnings + [f"Source page analysis failed: {str(e)[:150]}"]
+        return source_candidate, []
+
+    finally:
+        if page:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+
+async def run_source_discovery(
+    context,
+    seed_page,
+    seed_url: str,
+    existing_seed_candidates: list[CrawlProgrammeCandidate],
+    request: CrawlRequest,
+    warnings: list[str],
+) -> tuple[CrawlSourceDiscoverySummary, list[CrawlSourcePageCandidate], list[CrawlProgrammeCandidate]]:
+    """
+    Phase 1.3 source discovery coordinator.
+
+    Uses the already-rendered seed page to discover likely source pages.
+    Optionally analyses top source pages and merges discovered programme candidates.
+
+    Does not call OpenRouter.
+    Does not visit programme detail pages for extraction.
+    """
+    summary = CrawlSourceDiscoverySummary(
+        enabled=True,
+        seedProgrammeCandidateCount=len(existing_seed_candidates),
+        seedLooksProgrammeBearing=len(existing_seed_candidates) >= 3,
+    )
+
+    if request.source_discovery_depth <= 0:
+        return summary, [], []
+
+    source_candidates = await collect_source_page_candidates_from_page(
+        page=seed_page,
+        seed_url=seed_url,
+        max_source_links=request.max_source_links,
+    )
+
+    source_candidates = dedupe_source_page_candidates(source_candidates)
+    summary.sourceLinksScored = len(source_candidates)
+
+    if len(existing_seed_candidates) >= 10:
+        analyse_limit = min(2, request.max_source_pages)
+    elif len(existing_seed_candidates) >= 3:
+        analyse_limit = min(3, request.max_source_pages)
+    else:
+        analyse_limit = request.max_source_pages
+
+    to_analyse = [
+        c for c in source_candidates
+        if c.score >= SOURCE_PAGE_ANALYSE_MIN_SCORE
+    ][:analyse_limit]
+
+    all_discovered_candidates: list[CrawlProgrammeCandidate] = []
+
+    for source in to_analyse:
+        analysed_source, candidates = await analyse_source_page_for_candidates(
+            browser_context=context,
+            source_candidate=source,
+            seed_url=seed_url,
+            warnings=warnings,
+        )
+        all_discovered_candidates.extend(candidates)
+
+        for idx, existing in enumerate(source_candidates):
+            if normalise_crawl_url(existing.url) == normalise_crawl_url(analysed_source.url):
+                source_candidates[idx] = analysed_source
+                break
+
+    summary.sourcePagesAnalysed = len(to_analyse)
+
+    pages_with_candidates = [
+        s for s in source_candidates
+        if s.analysed and s.discoveredProgrammeCandidateCount > 0
+    ]
+
+    if pages_with_candidates:
+        pages_with_candidates.sort(
+            key=lambda s: (s.discoveredProgrammeCandidateCount, s.score),
+            reverse=True,
+        )
+        best = pages_with_candidates[0]
+        summary.bestSourceUrl = best.url
+        summary.bestSourceScore = best.score
+        summary.bestSourceProgrammeCandidateCount = best.discoveredProgrammeCandidateCount
+
+    source_candidates.sort(
+        key=lambda s: (s.discoveredProgrammeCandidateCount, s.score),
+        reverse=True,
+    )
+
+    return summary, source_candidates[: request.max_source_links], all_discovered_candidates
+
+
 def classify_crawl_discovery_mode(
     root_page_type: str,
     filtered_links: list[dict],
@@ -5072,7 +5701,7 @@ async def crawl(request: CrawlRequest):
             status_code=400,
             detail=(
                 "Full depth-1 extraction is not implemented yet. "
-                "Set debug=true to run discovery diagnostics and programme candidate discovery only."
+                "Set debug=true to run discovery diagnostics, source-page discovery, and programme candidate discovery only."
             ),
         )
 
@@ -5251,6 +5880,56 @@ async def crawl(request: CrawlRequest):
         diagnostics.programmeCandidatesDeduped = candidate_stats.get("dedupedRemoved", 0)
         diagnostics.totalSeedRenderTimeMs = int(time.time() * 1000 - start_ms)
 
+        debug_source_discovery = None
+        debug_source_page_candidates: list[CrawlSourcePageCandidate] = []
+        source_discovered_programme_candidates: list[CrawlProgrammeCandidate] = []
+
+        if request.discover_sources:
+            try:
+                debug_source_discovery, debug_source_page_candidates, source_discovered_programme_candidates = await run_source_discovery(
+                    context=context,
+                    seed_page=page,
+                    seed_url=url_str,
+                    existing_seed_candidates=programme_candidates,
+                    request=request,
+                    warnings=warnings,
+                )
+
+                diagnostics.sourceDiscoveryEnabled = True
+                diagnostics.sourceLinksScored = debug_source_discovery.sourceLinksScored if debug_source_discovery else 0
+                diagnostics.sourcePagesAnalysed = debug_source_discovery.sourcePagesAnalysed if debug_source_discovery else 0
+                diagnostics.sourcePagesWithCandidates = len([
+                    s for s in debug_source_page_candidates
+                    if s.analysed and s.discoveredProgrammeCandidateCount > 0
+                ])
+                diagnostics.sourceDiscoveryBestCandidateCount = (
+                    debug_source_discovery.bestSourceProgrammeCandidateCount
+                    if debug_source_discovery
+                    else 0
+                )
+
+                if source_discovered_programme_candidates:
+                    merged_candidates, removed = deduplicate_programme_candidates(
+                        programme_candidates + source_discovered_programme_candidates
+                    )
+                    programme_candidates = merged_candidates
+                    diagnostics.programmeCandidateCount = len(programme_candidates)
+                    diagnostics.programmeCandidatesDeduped += removed
+                    diagnostics.discoveryMode = classify_crawl_discovery_mode(
+                        root_page_type=root_page_type,
+                        filtered_links=filtered_links,
+                        api_diags=api_diagnostics,
+                        forms=search_forms,
+                        inputs=search_inputs,
+                        buttons=search_buttons,
+                        embedded_json=embedded_json_hints,
+                        text_blocks=programme_text_blocks,
+                        programme_candidates=programme_candidates,
+                    )
+
+            except Exception as e:
+                warnings.append(f"Source discovery failed/skipped: {str(e)[:160]}")
+
         if root_page_type == "detail":
             warnings.append(
                 "Seed URL appears to be a detail page, not a listing page. "
@@ -5317,6 +5996,27 @@ async def crawl(request: CrawlRequest):
                 "The API parser may need to support this site's JSON shape."
             )
 
+        if request.discover_sources and debug_source_discovery:
+            if debug_source_discovery.sourcePagesAnalysed == 0:
+                warnings.append(
+                    "Source discovery was enabled, but no discovered source pages met the analysis threshold."
+                )
+
+            if (
+                debug_source_discovery.seedProgrammeCandidateCount == 0
+                and debug_source_discovery.bestSourceProgrammeCandidateCount == 0
+            ):
+                warnings.append(
+                    "No programme candidates were found on the seed page or analysed source pages. "
+                    "Future phases may need sitemap discovery or search-form submission."
+                )
+
+            if debug_source_discovery.bestSourceUrl:
+                warnings.append(
+                    f"Best discovered source page: {debug_source_discovery.bestSourceUrl} "
+                    f"({debug_source_discovery.bestSourceProgrammeCandidateCount} programme candidates)."
+                )
+
         return CrawlResponse(
             seedUrl=url_str,
             programmes=[],
@@ -5335,6 +6035,8 @@ async def crawl(request: CrawlRequest):
             debugEmbeddedJsonHints=embedded_json_hints[:20],
             debugProgrammeTextBlocks=programme_text_blocks[:50],
             debugProgrammeCandidates=programme_candidates,
+            debugSourceDiscovery=debug_source_discovery,
+            debugSourcePageCandidates=debug_source_page_candidates[: request.max_source_links],
         )
 
     except PlaywrightTimeoutError:
