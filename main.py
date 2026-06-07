@@ -167,12 +167,29 @@ API_URL_KEYS = [
     "clickTrackingUrl",
     "indexUrl",
     "resultUrl",
+    "documentUrl",
     "canonicalUrl",
+    "publicUrl",
     "courseUrl",
     "programmeUrl",
     "programUrl",
     "entryUrl",
 ]
+
+GENERIC_FACET_VALUE_TITLES = {
+    "foundation",
+    "undergraduate",
+    "postgraduate",
+    "research",
+    "online",
+    "campus",
+    "uk",
+    "dubai",
+    "malaysia",
+    "edinburgh",
+    "scottish borders",
+    "orkney",
+}
 
 API_LEVEL_KEYS = [
     "level",
@@ -621,7 +638,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.2.3",
+    version="4.2.4",
     lifespan=lifespan,
 )
 
@@ -4112,6 +4129,108 @@ def absolutize_api_candidate_url(raw_url: str, source_url: str, seed_url: str = 
     return urljoin(base.rstrip("/") + "/", raw)
 
 
+def api_record_path_is_nested_non_primary(record_path: str) -> bool:
+    """
+    Return True when a JSON record path is a nested metadata/facet/content fragment
+    rather than a primary search result item.
+    """
+    p = (record_path or "").lower()
+
+    nested_markers = [
+        ".listmetadata",
+        ".metadata",
+        ".metatags",
+        ".facets",
+        ".allvalues",
+        ".filters",
+        ".facetvalues",
+        ".entrythumbnail",
+        ".thumbnail",
+        ".image",
+        ".asset",
+        ".canvas",
+        ".value",
+        ".properties",
+        ".link",
+        ".children",
+        ".sys",
+    ]
+
+    return any(marker in p for marker in nested_markers)
+
+
+def api_record_path_is_facet_or_filter(record_path: str) -> bool:
+    """
+    Return True when a JSON record path is clearly a search facet/filter option,
+    not a programme result.
+    """
+    p = (record_path or "").lower()
+
+    return (
+        ".facets" in p
+        or ".facet" in p
+        or ".filters" in p
+        or ".allvalues" in p
+        or ".facetvalues" in p
+        or ".categories" in p
+    )
+
+
+def api_record_path_is_primary_search_result(record_path: str) -> bool:
+    """
+    Return True for common primary search result paths.
+    """
+    p = (record_path or "").lower()
+
+    if re.search(r"\.results\[\d+\]$", p):
+        return True
+
+    if re.search(r"\.items\[\d+\]$", p):
+        return True
+
+    if re.search(r"\.hits\[\d+\]$", p):
+        return True
+
+    if re.search(r"\.records\[\d+\]$", p):
+        return True
+
+    return False
+
+
+def first_url_from_api_record(record: dict) -> str:
+    """
+    Extract a URL from common top-level and nested search-result fields.
+    """
+    if not isinstance(record, dict):
+        return ""
+
+    url = first_string_from_keys(record, API_URL_KEYS)
+    if url:
+        return url
+
+    for nested_key in ["metaData", "metadata", "listMetadata", "list_metadata", "fields"]:
+        nested = record.get(nested_key)
+        if isinstance(nested, dict):
+            url = first_string_from_keys(nested, API_URL_KEYS)
+            if url:
+                return url
+
+    for nested_key in ["listMetadata", "metaData", "metadata"]:
+        nested = record.get(nested_key)
+        if isinstance(nested, dict):
+            for key, value in nested.items():
+                key_l = str(key).lower()
+                if "url" in key_l or key_l in {"uri", "path", "href"}:
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+                    if isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, str) and item.strip():
+                                return item.strip()
+
+    return ""
+
+
 def score_api_listing_record_as_programme(
     record: dict,
     source_url: str,
@@ -4132,7 +4251,7 @@ def score_api_listing_record_as_programme(
     content_type_l = content_type.lower().strip()
 
     title = first_string_from_keys(record, API_TITLE_KEYS)
-    raw_url = first_string_from_keys(record, API_URL_KEYS)
+    raw_url = first_url_from_api_record(record)
     level = first_string_from_keys(record, API_LEVEL_KEYS)
 
     sys_obj = record.get("sys") if isinstance(record.get("sys"), dict) else {}
@@ -4277,8 +4396,36 @@ def build_programme_candidate_from_api_record(
                 )
             )
 
+    if api_record_path_is_facet_or_filter(record_path):
+        append_debug("rejected", "facet/filter record, not a programme result")
+        return None
+
+    title_l = (title or "").strip().lower()
+    if title_l in GENERIC_FACET_VALUE_TITLES and not url:
+        append_debug("rejected", "generic facet/filter title without URL")
+        return None
+
+    is_primary_result = api_record_path_is_primary_search_result(record_path)
+    is_nested_non_primary = api_record_path_is_nested_non_primary(record_path)
+
+    if is_nested_non_primary and not url:
+        append_debug("rejected", "nested metadata record without URL")
+        return None
+
+    if not url:
+        append_debug("rejected", "missing URL; not usable as Phase 2 programme candidate")
+        return None
+
+    if is_nested_non_primary and not is_primary_result:
+        score = max(0, score - 15)
+        reasons.append("nested metadata record with URL; lower priority than primary result")
+
     if score < 60:
-        append_debug("rejected", f"score {score} below threshold")
+        content_type_l = (content_type or "").lower().strip()
+        if content_type_l in API_NON_PROGRAMME_CONTENT_TYPE_HINTS_LOWER:
+            append_debug("rejected", f"explicit non-programme content type: {content_type_l}")
+        else:
+            append_debug("rejected", f"score {score} below threshold")
         return None
 
     if not title:
@@ -4851,6 +4998,114 @@ def derive_programme_search_api_replay_urls(
                     return replay_urls
 
     return replay_urls
+
+
+def normalise_search_api_replay_url_key(url: str) -> str:
+    """
+    Normalize meaningful replay URL parts so duplicate derived URLs collapse.
+    """
+    from urllib.parse import parse_qsl, urlencode, urlunparse
+
+    try:
+        parsed = urlparse(str(url or "").strip())
+        kept: list[tuple[str, str]] = []
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+            key_l = str(key).lower()
+            keep = (
+                key_l in {"collection", "profile", "gscope1", "start_rank", "num_ranks", "level"}
+                or key_l.startswith("gscope")
+                or key_l.startswith("f.level")
+                or key_l == "f.level|level"
+            )
+            if keep:
+                kept.append((key, value))
+
+        kept.sort(key=lambda item: item[0].lower())
+        query = urlencode(kept).replace("~", "%7E")
+        return urlunparse((
+            parsed.scheme.lower() or "https",
+            parsed.netloc.lower(),
+            parsed.path,
+            "",
+            query,
+            "",
+        ))
+    except Exception:
+        return normalise_crawl_url(url)
+
+
+def rank_search_api_replay_url(
+    replay_url: str,
+    source_page_url: str,
+    source_kind: str = "",
+    source_text: str = "",
+) -> int:
+    """
+    Rank derived search replay URLs by likelihood of programme/course results.
+    """
+    lower = (replay_url or "").lower()
+    score = 0
+
+    if "profile=programmes" in lower or "profile=courses" in lower:
+        score += 80
+
+    if "sp-programmes" in lower or "sp-courses" in lower:
+        score += 80
+
+    if "f.level" in lower or "gscope" in lower:
+        score += 25
+
+    if source_page_is_programme_search_context(source_page_url, source_kind, source_text):
+        score += 20
+
+    if "start_rank=1" in lower:
+        score += 10
+
+    if "profile=news" in lower or "sp-news" in lower:
+        score -= 100
+
+    if re.search(r"(article|blog|events?|news)", lower):
+        score -= 40
+
+    return score
+
+
+def dedupe_and_rank_search_api_replay_urls(
+    replay_items: list[tuple[str, dict]],
+    source_candidate: CrawlSourcePageCandidate,
+    limit: int,
+) -> list[tuple[str, dict]]:
+    """
+    Deduplicate by meaningful query parts and keep the highest-value replay URLs.
+    """
+    if limit <= 0:
+        return []
+
+    best_by_key: dict[str, tuple[int, str, dict]] = {}
+    for replay_url, template in replay_items:
+        key = normalise_search_api_replay_url_key(replay_url)
+        score = rank_search_api_replay_url(
+            replay_url=replay_url,
+            source_page_url=source_candidate.url,
+            source_kind=source_candidate.sourceKind,
+            source_text=source_candidate.text,
+        )
+
+        existing = best_by_key.get(key)
+        if existing is None or score > existing[0]:
+            best_by_key[key] = (score, replay_url, template)
+
+    ranked = sorted(best_by_key.values(), key=lambda item: item[0], reverse=True)
+    if any(score >= 80 for score, _url, _template in ranked):
+        ranked = [
+            item for item in ranked
+            if item[0] >= 0
+        ]
+
+    return [
+        (url, template)
+        for _score, url, template in ranked[:limit]
+    ]
 
 
 async def replay_search_api_url(replay_url: str, source_page_url: str):
@@ -5484,6 +5739,34 @@ def candidate_dedupe_url_key(candidate: CrawlProgrammeCandidate) -> str:
     return normalise_candidate_url(best_url, base)
 
 
+def programme_candidate_merge_priority(candidate: CrawlProgrammeCandidate) -> tuple:
+    """
+    Higher tuple wins during dedupe.
+    """
+    url = getattr(candidate, "resolvedUrl", "") or getattr(candidate, "url", "")
+    flags = set(getattr(candidate, "qualityFlags", []) or [])
+    raw = getattr(candidate, "raw", {}) or {}
+    record_path = ""
+    if isinstance(raw, dict):
+        record_path = str(raw.get("recordPath", ""))
+
+    url_kind = getattr(candidate, "urlKind", "") or ""
+    if not url_kind and url:
+        try:
+            _resolved_url, inferred_kind, _flags = resolve_candidate_redirect_url(url)
+            url_kind = inferred_kind
+        except Exception:
+            url_kind = ""
+
+    return (
+        1 if url else 0,
+        1 if url_kind == "direct" else 0,
+        1 if api_record_path_is_primary_search_result(record_path) else 0,
+        0 if "missing_url" in flags else 1,
+        int(getattr(candidate, "confidence", 0) or 0),
+    )
+
+
 def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[str, list[str], bool]:
     """
     Classify final candidate URL quality for Phase 2 readiness.
@@ -5498,6 +5781,8 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
     flags.extend(redirect_flags)
 
     check_url = resolved_url or url
+    if not check_url:
+        flags.append("missing_url")
     lower_url = (check_url or "").lower()
     lower_name = (candidate.name or "").lower()
 
@@ -5550,10 +5835,25 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
         ready = True
 
     if is_api_programme and not any(flag in flags for flag in ["media_url_leak", "news_url_leak", "support_url_leak"]):
-        if check_url or candidate.raw:
+        if check_url:
             ready = True
 
-    if url_kind == "suspicious":
+    blocking_flags = {
+        "missing_url",
+        "api_record_no_url",
+        "subject_url_leak",
+        "support_url_leak",
+        "media_url_leak",
+        "news_url_leak",
+        "irrelevant_url_leak",
+        "redirect_like_url_without_resolved_target",
+        "quality_check_failed",
+    }
+
+    if url_kind in {"suspicious", "api_record_no_url"}:
+        ready = False
+
+    if any(flag in blocking_flags for flag in flags):
         ready = False
 
     if any(
@@ -5644,8 +5944,10 @@ def normalize_final_programme_candidates_for_phase2(
                     if f.endswith("_leak")
                     or f.startswith("unexpected_candidateKind")
                     or f.startswith("suspicious_routeKind")
+                    or f in {"missing_url", "api_record_no_url", "quality_check_failed"}
                     or f == "redirect_like_url_without_resolved_target"
                 ])
+                or cand.urlKind == "api_record_no_url"
             )
 
             if suspicious:
@@ -5714,6 +6016,8 @@ def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate)
         return False
 
     blocking_flags = {
+        "missing_url",
+        "api_record_no_url",
         "subject_url_leak",
         "support_url_leak",
         "media_url_leak",
@@ -5730,6 +6034,9 @@ def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate)
         return False
 
     if any(str(flag).startswith("suspicious_routeKind") for flag in quality_flags):
+        return False
+
+    if getattr(candidate, "urlKind", "") == "api_record_no_url":
         return False
 
     url = getattr(candidate, "resolvedUrl", "") or getattr(candidate, "url", "")
@@ -6563,6 +6870,10 @@ def extract_url_from_api_record(record: dict, seed_url: str) -> str:
     if not isinstance(record, dict):
         return ""
 
+    nested_search_url = first_url_from_api_record(record)
+    if nested_search_url:
+        return urljoin(seed_url, nested_search_url)
+
     direct = extract_value_by_keys(record, [
         "url", "href", "link", "path", "uri", "permalink",
         "courseUrl", "programmeUrl", "programUrl",
@@ -6798,6 +7109,12 @@ def extract_programme_candidates_from_json(
                 url = extract_url_from_api_record(node, seed_url)
                 level = extract_level_from_api_record(node)
 
+                if not url:
+                    for value in node.values():
+                        if isinstance(value, (dict, list)):
+                            walk(value, depth + 1)
+                    return
+
                 confidence, reasons, candidate_kind, route_kind = score_programme_candidate(
                     name=name,
                     url=url,
@@ -7001,6 +7318,10 @@ def deduplicate_programme_candidates(
         return bool(c.url and PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(c.url))
 
     def is_better(new: CrawlProgrammeCandidate, old: CrawlProgrammeCandidate) -> bool:
+        new_priority = programme_candidate_merge_priority(new)
+        old_priority = programme_candidate_merge_priority(old)
+        if new_priority != old_priority:
+            return new_priority > old_priority
         if candidate_has_programme_url(new) and candidate_has_media_url(old):
             return True
         if candidate_has_media_url(new) and candidate_has_programme_url(old):
@@ -7064,7 +7385,7 @@ def deduplicate_programme_candidates(
         elif name_key[0]:
             seen_name_level[name_key] = idx
 
-    result.sort(key=lambda c: (c.confidence, bool(c.url), c.source == "api"), reverse=True)
+    result.sort(key=programme_candidate_merge_priority, reverse=True)
     return result[:PROGRAMME_CANDIDATE_MAX_DEBUG], removed
 
 
@@ -7704,6 +8025,7 @@ async def analyse_source_page_for_candidates(
 
                 captured_responses.append({
                     "url": resp_url,
+                    "status": response.status,
                     "contentType": content_type,
                     "body": body[:MAX_RESPONSE_BODY_CHARS],
                     "json": parsed_json,
@@ -7952,8 +8274,7 @@ async def analyse_source_page_for_candidates(
                     status="discovered",
                 )
 
-            replay_urls: list[tuple[str, dict]] = []
-            seen_replay_urls: set[str] = set()
+            replay_url_items: list[tuple[str, dict]] = []
             for template in templates:
                 derived_urls = derive_programme_search_api_replay_urls(
                     template_url=template.get("templateUrl") or "",
@@ -7963,15 +8284,13 @@ async def analyse_source_page_for_candidates(
                     source_text=source_candidate.text,
                 )
                 for replay_url in derived_urls:
-                    key = normalise_crawl_url(replay_url)
-                    if key in seen_replay_urls:
-                        continue
-                    seen_replay_urls.add(key)
-                    replay_urls.append((replay_url, template))
-                    if len(replay_urls) >= int(getattr(request, "max_replayed_search_api_urls", 0) or 0):
-                        break
-                if len(replay_urls) >= int(getattr(request, "max_replayed_search_api_urls", 0) or 0):
-                    break
+                    replay_url_items.append((replay_url, template))
+
+            replay_urls = dedupe_and_rank_search_api_replay_urls(
+                replay_items=replay_url_items,
+                source_candidate=source_candidate,
+                limit=int(getattr(request, "max_replayed_search_api_urls", 0) or 0),
+            )
 
             source_candidate.searchApiReplayAttempted = bool(templates or replay_urls)
             source_replayed_url_count = 0
@@ -7990,6 +8309,19 @@ async def analyse_source_page_for_candidates(
             if replay_urls:
                 search_api_replay_metrics["attempted"] = True
 
+            captured_replay_json_by_key: dict[str, tuple[object, int]] = {}
+            for cap in captured_responses:
+                cap_url = cap.get("url") or ""
+                cap_json = cap.get("json")
+                if cap_json is None:
+                    cap_json = safe_parse_json_text(cap.get("body") or "")
+                if cap_json is None or not looks_like_search_api_url(cap_url):
+                    continue
+                captured_replay_json_by_key[normalise_search_api_replay_url_key(cap_url)] = (
+                    cap_json,
+                    int(cap.get("status", 200) or 200),
+                )
+
             for replay_url, template in replay_urls:
                 if runtime and runtime.discovery_budget_exhausted():
                     source_warnings.append("Stopped search API replay early because discovery runtime budget was exhausted.")
@@ -8006,10 +8338,16 @@ async def analyse_source_page_for_candidates(
 
                 search_api_replay_metrics["urlsReplayed"] = int(search_api_replay_metrics.get("urlsReplayed", 0)) + 1
                 source_replayed_url_count += 1
-                json_obj, http_status, reason = await replay_search_api_url(
-                    replay_url=replay_url,
-                    source_page_url=source_candidate.url,
-                )
+                replay_key = normalise_search_api_replay_url_key(replay_url)
+                cached_replay_json = captured_replay_json_by_key.get(replay_key)
+                if cached_replay_json is not None:
+                    json_obj, http_status = cached_replay_json
+                    reason = "parsed JSON response from captured replay-equivalent API"
+                else:
+                    json_obj, http_status, reason = await replay_search_api_url(
+                        replay_url=replay_url,
+                        source_page_url=source_candidate.url,
+                    )
 
                 if json_obj is None:
                     search_api_replay_metrics["failed"] = int(search_api_replay_metrics.get("failed", 0)) + 1
@@ -8047,7 +8385,7 @@ async def analyse_source_page_for_candidates(
                     candidate_count=len(extracted),
                     records_scanned=scanned,
                     records_rejected=rejected,
-                    reason="parsed JSON response",
+                    reason=reason or "parsed JSON response",
                 )
 
             if search_replay_candidates:
@@ -9449,6 +9787,7 @@ async def crawl(request: CrawlRequest):
 
                 captured_seed_responses.append({
                     "url": resp_url,
+                    "status": response.status,
                     "contentType": content_type,
                     "body": body[:MAX_RESPONSE_BODY_CHARS],
                     "json": parsed_json,
