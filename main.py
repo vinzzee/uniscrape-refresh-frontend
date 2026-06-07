@@ -513,7 +513,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.2.0",
+    version="4.2.1",
     lifespan=lifespan,
 )
 
@@ -736,6 +736,48 @@ class CrawlRequest(BaseModel):
         default=False,
         description="If true, include truncated markdown previews for each detail page in debug output.",
     )
+    max_runtime_ms: int = Field(
+        default=90000,
+        ge=15000,
+        le=240000,
+        description="Maximum total runtime budget for /crawl before returning partial results.",
+    )
+    soft_timeout_buffer_ms: int = Field(
+        default=12000,
+        ge=3000,
+        le=30000,
+        description="Safety buffer before max_runtime_ms where expensive new stages should stop.",
+    )
+    max_discovery_runtime_ms: int = Field(
+        default=55000,
+        ge=10000,
+        le=180000,
+        description="Maximum runtime budget for discovery/source expansion before detail extraction is skipped.",
+    )
+    max_detail_runtime_ms: int = Field(
+        default=45000,
+        ge=5000,
+        le=180000,
+        description="Maximum runtime budget for capped Phase 2 detail extraction.",
+    )
+    max_model_calls_per_request: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Maximum model calls allowed during one /crawl request.",
+    )
+    return_partial_on_timeout: bool = Field(
+        default=True,
+        description="If true, return partial crawl results instead of raising when runtime budget is reached.",
+    )
+    fail_fast_on_seed_timeout: bool = Field(
+        default=False,
+        description="If false, seed render/navigation timeout should return partial diagnostics where possible instead of hard failing.",
+    )
+    compact_debug_on_partial: bool = Field(
+        default=True,
+        description="If true, truncate large debug arrays when returning a partial/runtime-limited response.",
+    )
 
 
 class CrawlSearchFormDiagnostic(BaseModel):
@@ -926,6 +968,15 @@ class CrawlDiagnostics(BaseModel):
     detailPagesFailed: int = 0
     detailTotalRenderTimeMs: int = 0
     detailTotalMarkdownChars: int = 0
+    runtimeElapsedMs: int = 0
+    runtimeRemainingMs: int = 0
+    runtimeSoftStopTriggered: bool = False
+    runtimeHardStopTriggered: bool = False
+    partialResponse: bool = False
+    partialReason: str = ""
+    stoppedStage: str = ""
+    modelCallsAttempted: int = 0
+    modelCallsSkippedBudget: int = 0
     sourceDiscoveryEnabled: bool = False
     sourceLinksScored: int = 0
     sourcePagesAnalysed: int = 0
@@ -972,7 +1023,7 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     source: str = ""
     candidateKind: str = ""
     routeKind: str = ""
-    status: str = ""
+    status: str = ""  # extracted | skipped_no_url | skipped_runtime_budget | stopped_runtime_budget | render_failed | markdown_failed | model_failed | parse_failed | no_programme_found
     httpStatus: int = 0
     renderTimeMs: int = 0
     markdownChars: int = 0
@@ -995,6 +1046,10 @@ class CrawlDetailExtractionSummary(BaseModel):
     detailPagesSelected: int = 0
     totalDetailRenderTimeMs: int = 0
     totalMarkdownChars: int = 0
+    stoppedByRuntimeBudget: bool = False
+    stoppedReason: str = ""
+    modelCallsAttempted: int = 0
+    modelCallsSkippedBudget: int = 0
 
 
 class CrawlResponse(BaseModel):
@@ -1006,6 +1061,8 @@ class CrawlResponse(BaseModel):
     modelUsed: str = ""
     source: str = "depth-1 crawl debug link analysis"
     debug: bool = True
+    partial: bool = False
+    partialReason: str = ""
 
     # Phase 1 debug outputs
     debugFilteredLinks: List[dict] = Field(default_factory=list)
@@ -1024,6 +1081,181 @@ class CrawlResponse(BaseModel):
     debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
     debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
     debugSupportSourceCandidates: List[CrawlSupportSourceCandidate] = Field(default_factory=list)
+
+
+class CrawlRuntimeBudget:
+    def __init__(
+        self,
+        max_runtime_ms: int,
+        soft_timeout_buffer_ms: int,
+        max_discovery_runtime_ms: int,
+        max_detail_runtime_ms: int,
+    ):
+        self.started_at = time.monotonic()
+        self.discovery_started_at = self.started_at
+        self.detail_started_at = None
+        self.max_runtime_ms = int(max_runtime_ms)
+        self.soft_timeout_buffer_ms = int(soft_timeout_buffer_ms)
+        self.max_discovery_runtime_ms = int(max_discovery_runtime_ms)
+        self.max_detail_runtime_ms = int(max_detail_runtime_ms)
+
+    def elapsed_ms(self) -> int:
+        return int((time.monotonic() - self.started_at) * 1000)
+
+    def remaining_ms(self) -> int:
+        return max(0, self.max_runtime_ms - self.elapsed_ms())
+
+    def should_stop(self) -> bool:
+        return self.elapsed_ms() >= self.max_runtime_ms
+
+    def should_stop_soft(self) -> bool:
+        return self.remaining_ms() <= self.soft_timeout_buffer_ms
+
+    def discovery_elapsed_ms(self) -> int:
+        return int((time.monotonic() - self.discovery_started_at) * 1000)
+
+    def discovery_budget_exhausted(self) -> bool:
+        return self.discovery_elapsed_ms() >= self.max_discovery_runtime_ms or self.should_stop_soft()
+
+    def start_detail_phase(self):
+        self.detail_started_at = time.monotonic()
+
+    def detail_elapsed_ms(self) -> int:
+        if self.detail_started_at is None:
+            return 0
+        return int((time.monotonic() - self.detail_started_at) * 1000)
+
+    def detail_budget_exhausted(self) -> bool:
+        return self.detail_elapsed_ms() >= self.max_detail_runtime_ms or self.should_stop_soft()
+
+
+def runtime_status(runtime: CrawlRuntimeBudget) -> dict:
+    return {
+        "elapsedMs": runtime.elapsed_ms(),
+        "remainingMs": runtime.remaining_ms(),
+        "softStop": runtime.should_stop_soft(),
+        "hardStop": runtime.should_stop(),
+        "discoveryElapsedMs": runtime.discovery_elapsed_ms(),
+        "detailElapsedMs": runtime.detail_elapsed_ms(),
+    }
+
+
+def runtime_stage_timeout_seconds(runtime: CrawlRuntimeBudget, stage: str = "detail") -> float:
+    total_budget_ms = max(0, runtime.remaining_ms() - runtime.soft_timeout_buffer_ms)
+    if stage == "detail":
+        stage_budget_ms = max(0, runtime.max_detail_runtime_ms - runtime.detail_elapsed_ms())
+    elif stage == "discovery":
+        stage_budget_ms = max(0, runtime.max_discovery_runtime_ms - runtime.discovery_elapsed_ms())
+    else:
+        stage_budget_ms = total_budget_ms
+
+    budget_ms = min(total_budget_ms, stage_budget_ms)
+    return max(1.0, budget_ms / 1000)
+
+
+def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRuntimeBudget):
+    diagnostics.runtimeElapsedMs = runtime.elapsed_ms()
+    diagnostics.runtimeRemainingMs = runtime.remaining_ms()
+    diagnostics.runtimeSoftStopTriggered = runtime.should_stop_soft()
+    diagnostics.runtimeHardStopTriggered = runtime.should_stop()
+
+
+def mark_partial(
+    diagnostics: CrawlDiagnostics,
+    warnings: list[str],
+    runtime: CrawlRuntimeBudget,
+    stage: str,
+    reason: str,
+):
+    diagnostics.partialResponse = True
+    diagnostics.partialReason = reason
+    diagnostics.stoppedStage = stage
+    update_runtime_diagnostics(diagnostics, runtime)
+    if reason and reason not in warnings:
+        warnings.append(reason)
+
+
+def build_empty_partial_crawl_response(
+    seed_url: str,
+    diagnostics: CrawlDiagnostics,
+    warnings: list[str],
+    runtime: CrawlRuntimeBudget,
+    stage: str,
+    reason: str,
+    model_used: str = "",
+) -> CrawlResponse:
+    mark_partial(
+        diagnostics=diagnostics,
+        warnings=warnings,
+        runtime=runtime,
+        stage=stage,
+        reason=reason,
+    )
+
+    final_warning = "Partial response returned due to runtime budget. Use lower caps or future background jobs for full extraction."
+    if final_warning not in warnings:
+        warnings.append(final_warning)
+
+    return CrawlResponse(
+        seedUrl=seed_url,
+        programmes=[],
+        programmeCount=0,
+        diagnostics=diagnostics,
+        warnings=warnings,
+        modelUsed=model_used,
+        source="phase-2 crawl partial runtime-safe response",
+        debug=True,
+        partial=True,
+        partialReason=diagnostics.partialReason,
+        debugFilteredLinks=[],
+        debugRejectedLinks=[],
+        debugSearchForms=[],
+        debugInputs=[],
+        debugButtons=[],
+        debugCapturedApis=[],
+        debugEmbeddedJsonHints=[],
+        debugProgrammeTextBlocks=[],
+        debugProgrammeCandidates=[],
+        debugNextSourceCandidates=[],
+        debugSupportSourceCandidates=[],
+        debugSourceDiscovery=None,
+        debugSourcePageCandidates=[],
+        debugProgrammeCandidateQuality=None,
+        debugDetailExtraction=None,
+        debugDetailExtractions=[],
+    )
+
+
+def compact_debug_arrays_for_partial_response(
+    diagnostics: CrawlDiagnostics,
+    debug_rejected_links: list,
+    debug_source_page_candidates: list,
+    debug_next_source_candidates: list,
+    debug_support_source_candidates: list,
+    debug_programme_candidates: list,
+    debug_detail_extractions: list,
+) -> tuple[list, list, list, list, list, list]:
+    """
+    Reduce debug payload size for partial/runtime-limited responses.
+    """
+    if not diagnostics.partialResponse:
+        return (
+            debug_rejected_links,
+            debug_source_page_candidates,
+            debug_next_source_candidates,
+            debug_support_source_candidates,
+            debug_programme_candidates,
+            debug_detail_extractions,
+        )
+
+    return (
+        debug_rejected_links[:25],
+        debug_source_page_candidates[:25],
+        debug_next_source_candidates[:50],
+        debug_support_source_candidates[:50],
+        debug_programme_candidates[:50],
+        debug_detail_extractions[:25],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4506,18 +4738,32 @@ async def run_capped_detail_extraction(
     candidates: list[CrawlProgrammeCandidate],
     request: CrawlRequest,
     warnings: list[str],
+    runtime: Optional[CrawlRuntimeBudget] = None,
 ) -> tuple[list[ExtractedProgram], CrawlDetailExtractionSummary, list[CrawlDetailExtractionDiagnostic]]:
     """
     Phase 2.0 capped detail-page extraction.
     """
+    if runtime:
+        runtime.start_detail_phase()
+
+    effective_max_detail_pages = min(
+        int(request.max_detail_pages),
+        int(request.max_model_calls_per_request),
+    )
+
     summary = CrawlDetailExtractionSummary(
         enabled=True,
         maxDetailPages=int(request.max_detail_pages),
     )
 
+    if effective_max_detail_pages < int(request.max_detail_pages):
+        warnings.append(
+            f"Detail extraction capped to {effective_max_detail_pages} model calls by max_model_calls_per_request."
+        )
+
     selected = select_detail_candidates_for_phase2(
         candidates=candidates,
-        max_detail_pages=int(request.max_detail_pages),
+        max_detail_pages=effective_max_detail_pages,
     )
 
     ready_count = len([
@@ -4536,7 +4782,7 @@ async def run_capped_detail_extraction(
         if getattr(c, "candidateKind", "") in {"programme_detail", "programme_record_api"}
         and not (getattr(c, "resolvedUrl", "") or getattr(c, "url", ""))
     ]
-    remaining_diagnostic_slots = max(0, int(request.max_detail_pages) - len(selected))
+    remaining_diagnostic_slots = max(0, effective_max_detail_pages - len(selected))
 
     for candidate in no_url_candidates[:remaining_diagnostic_slots]:
         diagnostics.append(CrawlDetailExtractionDiagnostic(
@@ -4567,6 +4813,16 @@ async def run_capped_detail_extraction(
             routeKind=candidate.routeKind or "",
         )
 
+        if runtime and runtime.detail_budget_exhausted():
+            diag.status = "skipped_runtime_budget"
+            diag.warnings.append("Skipped because detail extraction runtime budget was exhausted.")
+            diagnostics.append(diag)
+            summary.skipped += 1
+            summary.modelCallsSkippedBudget += 1
+            summary.stoppedByRuntimeBudget = True
+            summary.stoppedReason = "Detail extraction runtime budget exhausted."
+            continue
+
         if not resolved_url:
             diag.status = "skipped_no_url"
             diag.warnings.append("Candidate has no URL/resolvedUrl to render.")
@@ -4575,11 +4831,31 @@ async def run_capped_detail_extraction(
             continue
 
         try:
-            html, http_status, render_ms, page_warnings = await render_programme_detail_page_for_markdown(
+            render_coro = render_programme_detail_page_for_markdown(
                 context=context,
                 url=resolved_url,
                 warnings=warnings,
             )
+            if runtime:
+                html, http_status, render_ms, page_warnings = await asyncio.wait_for(
+                    render_coro,
+                    timeout=runtime_stage_timeout_seconds(runtime, "detail"),
+                )
+            else:
+                html, http_status, render_ms, page_warnings = await render_coro
+        except asyncio.TimeoutError:
+            diag.status = "stopped_runtime_budget"
+            diag.error = "Detail render stopped because runtime budget was exhausted."
+            diagnostics.append(diag)
+            summary.failed += 1
+            summary.stoppedByRuntimeBudget = True
+            summary.stoppedReason = "Detail extraction runtime budget exhausted during render."
+            if request.detail_delay_ms and idx < len(selected) - 1:
+                try:
+                    await asyncio.sleep(int(request.detail_delay_ms) / 1000)
+                except Exception:
+                    pass
+            continue
         except Exception as e:
             diag.status = "render_failed"
             diag.error = str(e)[:500]
@@ -4631,14 +4907,40 @@ async def run_capped_detail_extraction(
             summary.failed += 1
             continue
 
+        if runtime and runtime.detail_budget_exhausted():
+            diag.status = "skipped_runtime_budget"
+            diag.warnings.append("Skipped model call because detail runtime budget was exhausted after rendering/markdown.")
+            diagnostics.append(diag)
+            summary.skipped += 1
+            summary.modelCallsSkippedBudget += 1
+            summary.stoppedByRuntimeBudget = True
+            summary.stoppedReason = "Detail extraction runtime budget exhausted after rendering/markdown."
+            continue
+
         try:
-            programmes, model_used, extraction_warnings = await extract_single_programme_from_detail_markdown(
+            summary.modelCallsAttempted += 1
+            extraction_coro = extract_single_programme_from_detail_markdown(
                 markdown=markdown,
                 url=resolved_url,
                 candidate=candidate,
                 request=request,
                 warnings=warnings,
             )
+            if runtime:
+                programmes, model_used, extraction_warnings = await asyncio.wait_for(
+                    extraction_coro,
+                    timeout=runtime_stage_timeout_seconds(runtime, "detail"),
+                )
+            else:
+                programmes, model_used, extraction_warnings = await extraction_coro
+        except asyncio.TimeoutError:
+            diag.status = "stopped_runtime_budget"
+            diag.error = "Model extraction stopped because runtime budget was exhausted."
+            diagnostics.append(diag)
+            summary.failed += 1
+            summary.stoppedByRuntimeBudget = True
+            summary.stoppedReason = "Detail extraction runtime budget exhausted during model extraction."
+            continue
         except ValueError as e:
             error_text = str(e)
             if "OPENROUTER_API_KEY" in error_text or "OpenRouter" in error_text or "Model returned" in error_text:
@@ -6288,6 +6590,7 @@ async def expand_next_source_candidates_once(
     already_analysed_urls: set[str],
     request: CrawlRequest,
     warnings: list[str],
+    runtime: Optional[CrawlRuntimeBudget] = None,
 ) -> tuple[
     list[CrawlSourcePageCandidate],
     list[CrawlProgrammeCandidate],
@@ -6315,6 +6618,10 @@ async def expand_next_source_candidates_once(
         warnings.append("Second-hop source expansion skipped because source analysis budget was exhausted.")
         return analysed_source_pages, discovered_programme_candidates, discovered_next_sources, discovered_support_sources
 
+    if runtime and runtime.discovery_budget_exhausted():
+        warnings.append("Second-hop source expansion skipped because discovery runtime budget was exhausted.")
+        return analysed_source_pages, discovered_programme_candidates, discovered_next_sources, discovered_support_sources
+
     ranked = rank_next_sources_for_expansion(
         candidates=next_source_candidates,
         seed_url=seed_url,
@@ -6323,6 +6630,10 @@ async def expand_next_source_candidates_once(
     )
 
     for nxt in ranked:
+        if runtime and runtime.discovery_budget_exhausted():
+            warnings.append("Stopped source expansion early due to discovery runtime budget.")
+            break
+
         norm = normalise_crawl_url(nxt.url)
         if norm in already_analysed_urls:
             continue
@@ -6370,6 +6681,7 @@ async def run_source_discovery(
     existing_seed_candidates: list[CrawlProgrammeCandidate],
     request: CrawlRequest,
     warnings: list[str],
+    runtime: Optional[CrawlRuntimeBudget] = None,
 ) -> tuple[
     CrawlSourceDiscoverySummary,
     list[CrawlSourcePageCandidate],
@@ -6394,6 +6706,11 @@ async def run_source_discovery(
     )
 
     if request.source_discovery_depth <= 0:
+        return summary, [], [], [], []
+
+    if runtime and runtime.discovery_budget_exhausted():
+        warnings.append("Source discovery skipped because discovery runtime budget was exhausted before source-page collection.")
+        summary.totalAnalysedSourcePages = 0
         return summary, [], [], [], []
 
     source_candidates = await collect_source_page_candidates_from_page(
@@ -6422,6 +6739,10 @@ async def run_source_discovery(
     all_support_source_candidates: list[CrawlSupportSourceCandidate] = []
 
     for source in to_analyse:
+        if runtime and runtime.discovery_budget_exhausted():
+            warnings.append("Stopped source-page analysis early due to discovery runtime budget.")
+            break
+
         source.analysisWave = 1
         analysed_source, programme_candidates, next_sources, support_sources = await analyse_source_page_for_candidates(
             browser_context=context,
@@ -6438,7 +6759,10 @@ async def run_source_discovery(
                 source_candidates[idx] = analysed_source
                 break
 
-    summary.sourcePagesAnalysed = len(to_analyse)
+    summary.sourcePagesAnalysed = len([
+        s for s in source_candidates
+        if s.analysed and s.analysisWave == 1
+    ])
 
     source_candidates.sort(
         key=lambda s: (s.discoveredProgrammeCandidateCount, s.score),
@@ -6459,6 +6783,7 @@ async def run_source_discovery(
         and len(all_next_source_candidates) > 0
         and len(all_discovered_programme_candidates) == 0
         and len(existing_seed_candidates) == 0
+        and not (runtime and runtime.discovery_budget_exhausted())
     )
 
     if should_expand_second_wave:
@@ -6476,6 +6801,7 @@ async def run_source_discovery(
             already_analysed_urls=already_analysed_urls,
             request=request,
             warnings=warnings,
+            runtime=runtime,
         )
 
         summary.sourceExpansionDepthUsed = 2 if second_wave_sources else 1
@@ -7474,13 +7800,21 @@ async def crawl(request: CrawlRequest):
             ),
         )
 
+    runtime = CrawlRuntimeBudget(
+        max_runtime_ms=request.max_runtime_ms,
+        soft_timeout_buffer_ms=request.soft_timeout_buffer_ms,
+        max_discovery_runtime_ms=request.max_discovery_runtime_ms,
+        max_detail_runtime_ms=request.max_detail_runtime_ms,
+    )
+    warnings: list[str] = []
+    diagnostics = CrawlDiagnostics()
+
     if _browser is None:
         raise HTTPException(
             status_code=503,
             detail="Browser not ready.",
         )
 
-    warnings: list[str] = []
     start_ms = time.time() * 1000
     captured_seed_responses: list[dict] = []
 
@@ -7659,144 +7993,167 @@ async def crawl(request: CrawlRequest):
         candidate_quality_summary: Optional[CrawlProgrammeCandidateQualitySummary] = None
 
         if request.discover_sources:
-            try:
-                (
-                    debug_source_discovery,
-                    debug_source_page_candidates,
-                    source_discovered_programme_candidates,
-                    source_discovered_next_sources,
-                    source_discovered_support_sources,
-                ) = await run_source_discovery(
-                    context=context,
-                    seed_page=page,
-                    seed_url=url_str,
-                    existing_seed_candidates=programme_candidates,
-                    request=request,
+            if runtime.discovery_budget_exhausted():
+                mark_partial(
+                    diagnostics=diagnostics,
                     warnings=warnings,
+                    runtime=runtime,
+                    stage="discovery",
+                    reason="Discovery runtime budget exhausted before source discovery; returning partial seed analysis.",
                 )
-
-                diagnostics.sourceDiscoveryEnabled = True
-                diagnostics.sourceLinksScored = debug_source_discovery.sourceLinksScored if debug_source_discovery else 0
-                diagnostics.sourcePagesAnalysed = debug_source_discovery.sourcePagesAnalysed if debug_source_discovery else 0
-                diagnostics.sourcePagesWithCandidates = len([
-                    s for s in debug_source_page_candidates
-                    if s.analysed and s.discoveredProgrammeCandidateCount > 0
-                ])
-                diagnostics.sourceDiscoveryBestCandidateCount = (
-                    debug_source_discovery.bestSourceProgrammeCandidateCount
-                    if debug_source_discovery
-                    else 0
-                )
-                diagnostics.sourceExpansionEnabled = (
-                    debug_source_discovery.sourceExpansionEnabled
-                    if debug_source_discovery
-                    else False
-                )
-                diagnostics.sourceExpansionDepthUsed = (
-                    debug_source_discovery.sourceExpansionDepthUsed
-                    if debug_source_discovery
-                    else 0
-                )
-                diagnostics.secondWaveSourcePagesAnalysed = (
-                    debug_source_discovery.secondWaveSourcePagesAnalysed
-                    if debug_source_discovery
-                    else 0
-                )
-                diagnostics.sourcePagesAnalysed = (
-                    debug_source_discovery.totalAnalysedSourcePages
-                    if debug_source_discovery and debug_source_discovery.totalAnalysedSourcePages
-                    else diagnostics.sourcePagesAnalysed
-                )
-
-                seed_broad_links = await collect_all_internal_links_for_classification(
-                    page=page,
-                    seed_url=url_str,
-                    limit=min(500, request.max_source_links * 3),
-                )
-
-                for link in seed_broad_links:
-                    text = link.get("text", "")
-                    href = link.get("href", "")
-
-                    nxt = build_next_source_candidate_from_link(
-                        text=text,
-                        url=href,
-                        source_url=url_str,
-                        discovered_from="seed",
-                    )
-                    if nxt:
-                        debug_next_source_candidates.append(nxt)
-
-                    sup = build_support_source_candidate_from_link(
-                        text=text,
-                        url=href,
-                        source_url=url_str,
-                    )
-                    if sup:
-                        debug_support_source_candidates.append(sup)
-
-                for src in debug_source_page_candidates:
-                    debug_next_source_candidates.append(CrawlNextSourceCandidate(
-                        url=src.url,
-                        text=src.text,
-                        sourceKind=src.sourceKind,
-                        score=src.score,
-                        reasons=src.reasons,
-                        sourceUrl=url_str,
-                        discoveredFrom="seed",
-                    ))
-
-                debug_next_source_candidates.extend(source_discovered_next_sources)
-                debug_support_source_candidates.extend(source_discovered_support_sources)
-
-                if source_discovered_programme_candidates:
-                    merged_candidates, removed = deduplicate_programme_candidates(
-                        programme_candidates + source_discovered_programme_candidates
-                    )
-                    programme_candidates = merged_candidates
-                    diagnostics.programmeCandidateCount = len(programme_candidates)
-                    diagnostics.programmeCandidatesDeduped += removed
-                    diagnostics.programmeCandidatesFromDiscoveredSources = len(source_discovered_programme_candidates)
-                    diagnostics.discoveryMode = classify_crawl_discovery_mode(
-                        root_page_type=root_page_type,
-                        filtered_links=filtered_links,
-                        api_diags=api_diagnostics,
-                        forms=search_forms,
-                        inputs=search_inputs,
-                        buttons=search_buttons,
-                        embedded_json=embedded_json_hints,
-                        text_blocks=programme_text_blocks,
-                        programme_candidates=programme_candidates,
+            else:
+                try:
+                    (
+                        debug_source_discovery,
+                        debug_source_page_candidates,
+                        source_discovered_programme_candidates,
+                        source_discovered_next_sources,
+                        source_discovered_support_sources,
+                    ) = await run_source_discovery(
+                        context=context,
+                        seed_page=page,
+                        seed_url=url_str,
+                        existing_seed_candidates=programme_candidates,
+                        request=request,
+                        warnings=warnings,
+                        runtime=runtime,
                     )
 
-                debug_next_source_candidates = dedupe_next_source_candidates(debug_next_source_candidates)
-                debug_support_source_candidates = dedupe_support_source_candidates(debug_support_source_candidates)
-                diagnostics.nextSourceCandidateCount = len(debug_next_source_candidates)
-                diagnostics.supportSourceCandidateCount = len(debug_support_source_candidates)
-                diagnostics.nextSourceCandidatesFromDiscoveredSources = len(source_discovered_next_sources)
-                diagnostics.supportCandidatesFromDiscoveredSources = len(source_discovered_support_sources)
-                diagnostics.secondWaveSourcePagesWithCandidates = len([
-                    s for s in debug_source_page_candidates
-                    if s.analysed
-                    and s.analysisWave == 2
-                    and s.discoveredProgrammeCandidateCount > 0
-                ])
-                second_wave_source_urls = {
-                    normalise_crawl_url(s.url)
-                    for s in debug_source_page_candidates
-                    if s.analysed and s.analysisWave == 2
-                }
-                diagnostics.programmeCandidatesFromSecondWave = len([
-                    c for c in source_discovered_programme_candidates
-                    if normalise_crawl_url(getattr(c, "sourceUrl", "")) in second_wave_source_urls
-                ])
-                diagnostics.nextSourceCandidatesAfterExpansion = len(debug_next_source_candidates)
+                    diagnostics.sourceDiscoveryEnabled = True
+                    diagnostics.sourceLinksScored = debug_source_discovery.sourceLinksScored if debug_source_discovery else 0
+                    diagnostics.sourcePagesAnalysed = debug_source_discovery.sourcePagesAnalysed if debug_source_discovery else 0
+                    diagnostics.sourcePagesWithCandidates = len([
+                        s for s in debug_source_page_candidates
+                        if s.analysed and s.discoveredProgrammeCandidateCount > 0
+                    ])
+                    diagnostics.sourceDiscoveryBestCandidateCount = (
+                        debug_source_discovery.bestSourceProgrammeCandidateCount
+                        if debug_source_discovery
+                        else 0
+                    )
+                    diagnostics.sourceExpansionEnabled = (
+                        debug_source_discovery.sourceExpansionEnabled
+                        if debug_source_discovery
+                        else False
+                    )
+                    diagnostics.sourceExpansionDepthUsed = (
+                        debug_source_discovery.sourceExpansionDepthUsed
+                        if debug_source_discovery
+                        else 0
+                    )
+                    diagnostics.secondWaveSourcePagesAnalysed = (
+                        debug_source_discovery.secondWaveSourcePagesAnalysed
+                        if debug_source_discovery
+                        else 0
+                    )
+                    diagnostics.sourcePagesAnalysed = (
+                        debug_source_discovery.totalAnalysedSourcePages
+                        if debug_source_discovery and debug_source_discovery.totalAnalysedSourcePages
+                        else diagnostics.sourcePagesAnalysed
+                    )
 
-                if diagnostics.programmeCandidateCount == 0 and diagnostics.nextSourceCandidateCount > 0:
-                    diagnostics.discoveryMode = "source_pages_discovered_no_programme_candidates"
+                    if runtime.discovery_budget_exhausted() and not diagnostics.partialResponse:
+                        mark_partial(
+                            diagnostics=diagnostics,
+                            warnings=warnings,
+                            runtime=runtime,
+                            stage="source_expansion",
+                            reason="Discovery runtime budget exhausted during source discovery; returning partial crawl diagnostics.",
+                        )
 
-            except Exception as e:
-                warnings.append(f"Source discovery failed/skipped: {str(e)[:160]}")
+                    seed_broad_links = []
+                    if not runtime.discovery_budget_exhausted():
+                        seed_broad_links = await collect_all_internal_links_for_classification(
+                            page=page,
+                            seed_url=url_str,
+                            limit=min(500, request.max_source_links * 3),
+                        )
+                    elif "Skipped broad link classification because discovery runtime budget was exhausted." not in warnings:
+                        warnings.append("Skipped broad link classification because discovery runtime budget was exhausted.")
+
+                    for link in seed_broad_links:
+                        text = link.get("text", "")
+                        href = link.get("href", "")
+
+                        nxt = build_next_source_candidate_from_link(
+                            text=text,
+                            url=href,
+                            source_url=url_str,
+                            discovered_from="seed",
+                        )
+                        if nxt:
+                            debug_next_source_candidates.append(nxt)
+
+                        sup = build_support_source_candidate_from_link(
+                            text=text,
+                            url=href,
+                            source_url=url_str,
+                        )
+                        if sup:
+                            debug_support_source_candidates.append(sup)
+
+                    for src in debug_source_page_candidates:
+                        debug_next_source_candidates.append(CrawlNextSourceCandidate(
+                            url=src.url,
+                            text=src.text,
+                            sourceKind=src.sourceKind,
+                            score=src.score,
+                            reasons=src.reasons,
+                            sourceUrl=url_str,
+                            discoveredFrom="seed",
+                        ))
+
+                    debug_next_source_candidates.extend(source_discovered_next_sources)
+                    debug_support_source_candidates.extend(source_discovered_support_sources)
+
+                    if source_discovered_programme_candidates:
+                        merged_candidates, removed = deduplicate_programme_candidates(
+                            programme_candidates + source_discovered_programme_candidates
+                        )
+                        programme_candidates = merged_candidates
+                        diagnostics.programmeCandidateCount = len(programme_candidates)
+                        diagnostics.programmeCandidatesDeduped += removed
+                        diagnostics.programmeCandidatesFromDiscoveredSources = len(source_discovered_programme_candidates)
+                        diagnostics.discoveryMode = classify_crawl_discovery_mode(
+                            root_page_type=root_page_type,
+                            filtered_links=filtered_links,
+                            api_diags=api_diagnostics,
+                            forms=search_forms,
+                            inputs=search_inputs,
+                            buttons=search_buttons,
+                            embedded_json=embedded_json_hints,
+                            text_blocks=programme_text_blocks,
+                            programme_candidates=programme_candidates,
+                        )
+
+                    debug_next_source_candidates = dedupe_next_source_candidates(debug_next_source_candidates)
+                    debug_support_source_candidates = dedupe_support_source_candidates(debug_support_source_candidates)
+                    diagnostics.nextSourceCandidateCount = len(debug_next_source_candidates)
+                    diagnostics.supportSourceCandidateCount = len(debug_support_source_candidates)
+                    diagnostics.nextSourceCandidatesFromDiscoveredSources = len(source_discovered_next_sources)
+                    diagnostics.supportCandidatesFromDiscoveredSources = len(source_discovered_support_sources)
+                    diagnostics.secondWaveSourcePagesWithCandidates = len([
+                        s for s in debug_source_page_candidates
+                        if s.analysed
+                        and s.analysisWave == 2
+                        and s.discoveredProgrammeCandidateCount > 0
+                    ])
+                    second_wave_source_urls = {
+                        normalise_crawl_url(s.url)
+                        for s in debug_source_page_candidates
+                        if s.analysed and s.analysisWave == 2
+                    }
+                    diagnostics.programmeCandidatesFromSecondWave = len([
+                        c for c in source_discovered_programme_candidates
+                        if normalise_crawl_url(getattr(c, "sourceUrl", "")) in second_wave_source_urls
+                    ])
+                    diagnostics.nextSourceCandidatesAfterExpansion = len(debug_next_source_candidates)
+
+                    if diagnostics.programmeCandidateCount == 0 and diagnostics.nextSourceCandidateCount > 0:
+                        diagnostics.discoveryMode = "source_pages_discovered_no_programme_candidates"
+
+                except Exception as e:
+                    warnings.append(f"Source discovery failed/skipped: {str(e)[:160]}")
 
         programme_candidates, candidate_quality_summary = normalize_final_programme_candidates_for_phase2(
             programme_candidates
@@ -7861,12 +8218,40 @@ async def crawl(request: CrawlRequest):
                     "Detail extraction requested, but no ready programme candidates were available."
                 )
 
-            extracted_programmes, detail_summary, detail_diagnostics = await run_capped_detail_extraction(
-                context=context,
-                candidates=programme_candidates,
-                request=request,
-                warnings=warnings,
-            )
+            if runtime.discovery_budget_exhausted() or runtime.should_stop_soft():
+                reason = "Runtime budget nearly exhausted after discovery; skipping Phase 2 detail extraction and returning candidates."
+                mark_partial(
+                    diagnostics=diagnostics,
+                    warnings=warnings,
+                    runtime=runtime,
+                    stage="detail_extraction",
+                    reason=reason,
+                )
+                detail_summary = CrawlDetailExtractionSummary(
+                    enabled=True,
+                    maxDetailPages=request.max_detail_pages,
+                    readyCandidatesAvailable=len(ready_candidates),
+                    detailPagesSelected=0,
+                    stoppedByRuntimeBudget=True,
+                    stoppedReason=reason,
+                )
+            else:
+                extracted_programmes, detail_summary, detail_diagnostics = await run_capped_detail_extraction(
+                    context=context,
+                    candidates=programme_candidates,
+                    request=request,
+                    warnings=warnings,
+                    runtime=runtime,
+                )
+
+                if detail_summary.stoppedByRuntimeBudget:
+                    mark_partial(
+                        diagnostics=diagnostics,
+                        warnings=warnings,
+                        runtime=runtime,
+                        stage="detail_extraction",
+                        reason=detail_summary.stoppedReason or "Detail extraction stopped due to runtime budget.",
+                    )
 
             diagnostics.detailPagesSelected = detail_summary.detailPagesSelected
             diagnostics.detailPagesAttempted = detail_summary.attempted
@@ -7875,6 +8260,8 @@ async def crawl(request: CrawlRequest):
             diagnostics.detailPagesFailed = detail_summary.failed
             diagnostics.detailTotalRenderTimeMs = detail_summary.totalDetailRenderTimeMs
             diagnostics.detailTotalMarkdownChars = detail_summary.totalMarkdownChars
+            diagnostics.modelCallsAttempted = detail_summary.modelCallsAttempted
+            diagnostics.modelCallsSkippedBudget = detail_summary.modelCallsSkippedBudget
 
         if root_page_type == "detail":
             if is_probable_homepage_url(url_str):
@@ -8047,6 +8434,38 @@ async def crawl(request: CrawlRequest):
                     f"{detail_summary.failed} detail pages failed or produced no programme record. Check debugDetailExtractions."
                 )
 
+        update_runtime_diagnostics(diagnostics, runtime)
+
+        if diagnostics.partialResponse:
+            partial_warning = "Partial response returned due to runtime budget. Use lower caps or future background jobs for full extraction."
+            if partial_warning not in warnings:
+                warnings.append(partial_warning)
+
+        response_rejected_links = rejected_links[:300]
+        response_source_page_candidates = debug_source_page_candidates[: request.max_source_links]
+        response_next_source_candidates = debug_next_source_candidates[:200]
+        response_support_source_candidates = debug_support_source_candidates[:200]
+        response_programme_candidates = programme_candidates
+        response_detail_diagnostics = detail_diagnostics
+
+        if request.compact_debug_on_partial:
+            (
+                response_rejected_links,
+                response_source_page_candidates,
+                response_next_source_candidates,
+                response_support_source_candidates,
+                response_programme_candidates,
+                response_detail_diagnostics,
+            ) = compact_debug_arrays_for_partial_response(
+                diagnostics=diagnostics,
+                debug_rejected_links=response_rejected_links,
+                debug_source_page_candidates=response_source_page_candidates,
+                debug_next_source_candidates=response_next_source_candidates,
+                debug_support_source_candidates=response_support_source_candidates,
+                debug_programme_candidates=response_programme_candidates,
+                debug_detail_extractions=response_detail_diagnostics,
+            )
+
         return CrawlResponse(
             seedUrl=url_str,
             programmes=extracted_programmes if request.extract_details else [],
@@ -8054,27 +8473,44 @@ async def crawl(request: CrawlRequest):
             diagnostics=diagnostics,
             warnings=warnings,
             modelUsed=OPENROUTER_MODEL,
-            source="phase-1 depth-1 crawl debug link analysis",
+            source=(
+                "phase-2 crawl partial runtime-safe response"
+                if diagnostics.partialResponse
+                else "phase-1 depth-1 crawl debug link analysis"
+            ),
             debug=True,
+            partial=diagnostics.partialResponse,
+            partialReason=diagnostics.partialReason,
             debugFilteredLinks=filtered_links,
-            debugRejectedLinks=rejected_links[:300],
+            debugRejectedLinks=response_rejected_links,
             debugSearchForms=search_forms[:20],
             debugInputs=search_inputs[:100],
             debugButtons=search_buttons[:100],
             debugCapturedApis=api_diagnostics[:25],
             debugEmbeddedJsonHints=embedded_json_hints[:20],
             debugProgrammeTextBlocks=programme_text_blocks[:50],
-            debugProgrammeCandidates=programme_candidates,
+            debugProgrammeCandidates=response_programme_candidates,
             debugProgrammeCandidateQuality=candidate_quality_summary,
             debugDetailExtraction=detail_summary,
-            debugDetailExtractions=detail_diagnostics,
+            debugDetailExtractions=response_detail_diagnostics,
             debugSourceDiscovery=debug_source_discovery,
-            debugSourcePageCandidates=debug_source_page_candidates[: request.max_source_links],
-            debugNextSourceCandidates=debug_next_source_candidates[:200],
-            debugSupportSourceCandidates=debug_support_source_candidates[:200],
+            debugSourcePageCandidates=response_source_page_candidates,
+            debugNextSourceCandidates=response_next_source_candidates,
+            debugSupportSourceCandidates=response_support_source_candidates,
         )
 
     except PlaywrightTimeoutError:
+        if request.return_partial_on_timeout and not request.fail_fast_on_seed_timeout:
+            return build_empty_partial_crawl_response(
+                seed_url=url_str,
+                diagnostics=diagnostics,
+                warnings=warnings,
+                runtime=runtime,
+                stage="seed_render",
+                reason="Seed page render timed out; returning partial crawl diagnostics instead of failing.",
+                model_used=OPENROUTER_MODEL,
+            )
+
         raise HTTPException(
             status_code=504,
             detail="Seed page render timed out during crawl link analysis.",
