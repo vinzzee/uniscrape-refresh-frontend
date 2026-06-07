@@ -253,6 +253,34 @@ PROGRAMME_CANDIDATE_REJECT_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS = re.compile(
+    r"("
+    r"/image-library/|"
+    r"/programmebanners?/|"
+    r"/programbanners?/|"
+    r"/assets?/|"
+    r"/media/|"
+    r"/images?/|"
+    r"\.jpg($|\?)|"
+    r"\.jpeg($|\?)|"
+    r"\.png($|\?)|"
+    r"\.webp($|\?)|"
+    r"\.gif($|\?)|"
+    r"\.svg($|\?)|"
+    r"\.avif($|\?)"
+    r")",
+    re.IGNORECASE,
+)
+
+PROGRAMME_CANDIDATE_ASSET_CONTENT_TYPES = {
+    "image",
+    "asset",
+    "media",
+    "video",
+    "document",
+    "file",
+}
+
 # Positive URL patterns for likely programme detail records.
 PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS = re.compile(
     r"("
@@ -318,7 +346,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.2",
+    version="4.1.3",
     lifespan=lifespan,
 )
 
@@ -3421,6 +3449,14 @@ def score_programme_candidate(
         "course",
     }
 
+    if PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(url_clean):
+        confidence -= 100
+        reasons.append("media/image/banner URL pattern")
+
+    if PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(name_clean):
+        confidence -= 80
+        reasons.append("media/image/banner title pattern")
+
     if api_explicit_programme:
         confidence += 50
         reasons.append(f"API contentTypeId={content_type_id}")
@@ -3485,6 +3521,23 @@ def score_programme_candidate(
     if lower_name in generic_names and not api_explicit_programme:
         confidence -= 40
         reasons.append("generic category label")
+
+    generic_non_programme_titles = {
+        "search all programmes",
+        "search all programs",
+        "listing",
+        "programme listing",
+        "program listing",
+        "site search",
+    }
+
+    if lower_name in generic_non_programme_titles:
+        confidence -= 80
+        reasons.append("generic search/listing shell title")
+
+    if "banner" in lower_name and not PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url_clean):
+        confidence -= 80
+        reasons.append("banner/media title without programme URL")
 
     if not name_clean:
         confidence -= 30
@@ -3594,6 +3647,41 @@ def extract_name_from_api_record(record: dict) -> str:
     return ""
 
 
+def is_asset_or_media_api_record(record: dict) -> bool:
+    """
+    Return True if an API record is clearly an asset/media/document record,
+    not a programme/course record.
+    """
+    if not isinstance(record, dict):
+        return False
+
+    sys_obj = record.get("sys")
+    content_type_id = ""
+
+    if isinstance(sys_obj, dict):
+        content_type_id = str(sys_obj.get("contentTypeId") or "").strip().lower()
+
+        data_format = str(sys_obj.get("dataFormat") or "").strip().lower()
+        if data_format in {"asset", "media", "image", "file"}:
+            return True
+
+    if content_type_id in PROGRAMME_CANDIDATE_ASSET_CONTENT_TYPES:
+        return True
+
+    url = extract_url_from_api_record(record, "")
+    title = extract_name_from_api_record(record)
+
+    joined = f"{url} {title}".lower()
+
+    if PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(joined):
+        return True
+
+    if "asset" in record and any(k in record for k in ["altText", "transformations", "caption"]):
+        return True
+
+    return False
+
+
 def extract_level_from_api_record(record: dict) -> str:
     """
     Extract or infer level from API record fields.
@@ -3606,6 +3694,13 @@ def extract_level_from_api_record(record: dict) -> str:
     ])
 
     if raw:
+        raw_lower = raw.lower()
+        if any(x in raw_lower for x in ["phd", "dphil", "dba", "doctorate", "doctoral", "programmeresearch"]):
+            return "PhD / Doctorate"
+        if any(x in raw_lower for x in ["msc", "ma ", " mba", "mba", "mba ", "meng", "llm", "pgdip", "pgcert", "postgraduate", "/postgraduate/"]):
+            return "Master's"
+        if any(x in raw_lower for x in ["bsc", "ba ", "beng", "bba", "llb", "undergraduate", "/undergraduate/"]):
+            return "Bachelor's"
         return normalise_level(raw)
 
     pieces = []
@@ -3620,12 +3715,12 @@ def extract_level_from_api_record(record: dict) -> str:
 
     joined = " ".join(pieces).lower()
 
+    if any(x in joined for x in ["phd", "dphil", "dba", "doctorate", "doctoral", "programmeresearch"]):
+        return "PhD / Doctorate"
+    if any(x in joined for x in ["msc", "ma ", " mba", "mba", "mba ", "meng", "llm", "pgdip", "pgcert", "postgraduate", "/postgraduate/"]):
+        return "Master's"
     if any(x in joined for x in ["bsc", "ba ", "beng", "bba", "llb", "undergraduate", "/undergraduate/"]):
         return "Bachelor's"
-    if any(x in joined for x in ["msc", "ma ", "mba", "meng", "llm", "pgdip", "pgcert", "postgraduate", "/postgraduate/"]):
-        return "Master's"
-    if any(x in joined for x in ["phd", "dphil", "dba", "doctorate", "doctoral", "research"]):
-        return "PhD / Doctorate"
     if "foundation" in joined:
         return "Foundation"
     if any(x in joined for x in ["diploma", "certificate", "hnd", "hnc", "du ", "diu ", "fq "]):
@@ -3641,6 +3736,9 @@ def looks_like_api_programme_record(record: dict) -> bool:
     if not isinstance(record, dict):
         return False
 
+    if is_asset_or_media_api_record(record):
+        return False
+
     name = extract_name_from_api_record(record)
     url = extract_url_from_api_record(record, "")
 
@@ -3648,6 +3746,23 @@ def looks_like_api_programme_record(record: dict) -> bool:
     content_type_id = ""
     if isinstance(sys_obj, dict):
         content_type_id = str(sys_obj.get("contentTypeId") or "").lower()
+
+    if content_type_id in {
+        "image",
+        "asset",
+        "media",
+        "video",
+        "document",
+        "file",
+        "listingprogrammes",
+        "listingprogramme",
+        "listing",
+        "siteconfig",
+        "contentpage",
+        "sublandingpage",
+        "homepage",
+    }:
+        return False
 
     if content_type_id in {
         "programme",
@@ -3888,7 +4003,22 @@ def deduplicate_programme_candidates(
             str(c.level or "").strip().lower(),
         )
 
+    def candidate_has_media_url(c: CrawlProgrammeCandidate) -> bool:
+        return bool(c.url and PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(c.url))
+
+    def candidate_has_programme_url(c: CrawlProgrammeCandidate) -> bool:
+        return bool(c.url and PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(c.url))
+
     def is_better(new: CrawlProgrammeCandidate, old: CrawlProgrammeCandidate) -> bool:
+        if candidate_has_programme_url(new) and candidate_has_media_url(old):
+            return True
+        if candidate_has_media_url(new) and candidate_has_programme_url(old):
+            return False
+        if new.url and old.url:
+            if candidate_has_media_url(old) and not candidate_has_media_url(new):
+                return True
+            if candidate_has_media_url(new) and not candidate_has_media_url(old):
+                return False
         if new.url and not old.url:
             return True
         if new.confidence > old.confidence:
@@ -3907,7 +4037,7 @@ def deduplicate_programme_candidates(
 
         if norm_url and norm_url in seen_url:
             existing_idx = seen_url[norm_url]
-        elif name_key[0] and name_key in seen_name_level:
+        elif not norm_url and name_key[0] and name_key in seen_name_level:
             existing_idx = seen_name_level[name_key]
 
         if existing_idx is not None:
@@ -3924,7 +4054,7 @@ def deduplicate_programme_candidates(
 
                 if norm_url:
                     seen_url[norm_url] = existing_idx
-                if name_key[0]:
+                else:
                     seen_name_level[name_key] = existing_idx
             else:
                 for reason in cand.reasons:
@@ -3940,8 +4070,7 @@ def deduplicate_programme_candidates(
 
         if norm_url:
             seen_url[norm_url] = idx
-
-        if name_key[0]:
+        elif name_key[0]:
             seen_name_level[name_key] = idx
 
     result.sort(key=lambda c: (c.confidence, bool(c.url), c.source == "api"), reverse=True)
