@@ -513,7 +513,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.6",
+    version="4.1.7",
     lifespan=lifespan,
 )
 
@@ -791,6 +791,9 @@ class CrawlProgrammeCandidate(BaseModel):
     raw: dict = Field(default_factory=dict)
     candidateKind: str = ""
     routeKind: str = ""
+    resolvedUrl: str = ""
+    urlKind: str = ""
+    qualityFlags: List[str] = Field(default_factory=list)
 
 
 class CrawlNextSourceCandidate(BaseModel):
@@ -879,6 +882,21 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromApis: int = 0
     programmeCandidatesFromTextBlocks: int = 0
     programmeCandidatesDeduped: int = 0
+    finalProgrammeCandidatesFromAnchors: int = 0
+    finalProgrammeCandidatesFromApis: int = 0
+    finalProgrammeCandidatesFromTextBlocks: int = 0
+    finalProgrammeCandidatesFromDiscoveredSources: int = 0
+    programmeCandidatesWithDirectProgrammeUrls: int = 0
+    programmeCandidatesWithApiRecords: int = 0
+    programmeCandidatesWithRedirectUrls: int = 0
+    programmeCandidatesWithResolvedUrls: int = 0
+    programmeCandidatesWithSubjectUrls: int = 0
+    programmeCandidatesWithSupportUrls: int = 0
+    programmeCandidatesWithMediaUrls: int = 0
+    programmeCandidatesWithNewsUrls: int = 0
+    programmeCandidatesWithSuspiciousUrls: int = 0
+    programmeCandidatesReadyForPhase2: int = 0
+    programmeCandidatesNeedingReview: int = 0
     sourceDiscoveryEnabled: bool = False
     sourceLinksScored: int = 0
     sourcePagesAnalysed: int = 0
@@ -896,6 +914,26 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromSecondWave: int = 0
     nextSourceCandidatesAfterExpansion: int = 0
     totalSeedRenderTimeMs: int = 0
+
+
+class CrawlProgrammeCandidateQualitySummary(BaseModel):
+    total: int = 0
+    readyForPhase2: int = 0
+    needsReview: int = 0
+    fromAnchors: int = 0
+    fromApis: int = 0
+    fromTextBlocks: int = 0
+    fromDiscoveredSources: int = 0
+    directProgrammeUrls: int = 0
+    apiProgrammeRecords: int = 0
+    redirectUrls: int = 0
+    resolvedUrls: int = 0
+    subjectUrlLeaks: int = 0
+    supportUrlLeaks: int = 0
+    mediaUrlLeaks: int = 0
+    newsUrlLeaks: int = 0
+    suspiciousUrls: int = 0
+    examplesNeedingReview: List[dict] = Field(default_factory=list)
 
 
 class CrawlResponse(BaseModel):
@@ -918,6 +956,7 @@ class CrawlResponse(BaseModel):
     debugEmbeddedJsonHints: List[CrawlEmbeddedJsonDiagnostic] = Field(default_factory=list)
     debugProgrammeTextBlocks: List[CrawlProgrammeTextBlockDiagnostic] = Field(default_factory=list)
     debugProgrammeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
+    debugProgrammeCandidateQuality: Optional[CrawlProgrammeCandidateQualitySummary] = None
     debugSourceDiscovery: Optional[CrawlSourceDiscoverySummary] = None
     debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
     debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
@@ -3700,6 +3739,300 @@ def normalise_candidate_url(url: str, base_url: str = "") -> str:
         return str(url).strip().lower().rstrip("/")
 
 
+def resolve_candidate_redirect_url(url: str) -> tuple[str, str, list[str]]:
+    """
+    Resolve common redirect wrapper URLs into the real destination URL.
+
+    Returns:
+        resolved_url, url_kind, flags
+
+    This is intentionally universal and does not contain domain-specific logic.
+    """
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    flags: list[str] = []
+
+    if not url:
+        return "", "api_record_no_url", ["missing_url"]
+
+    raw = str(url).strip()
+    parsed = urlparse(raw)
+    query = parse_qs(parsed.query)
+
+    redirect_param_names = [
+        "url",
+        "u",
+        "target",
+        "targetUrl",
+        "destination",
+        "dest",
+        "redirect",
+        "redirectUrl",
+        "returnUrl",
+        "return",
+        "next",
+    ]
+
+    lower_query = {str(k).lower(): v for k, v in query.items()}
+
+    for key in redirect_param_names:
+        values = query.get(key) or lower_query.get(key.lower())
+        if not values:
+            continue
+
+        candidate = values[0]
+        if not candidate:
+            continue
+
+        decoded = unquote(candidate).strip()
+
+        if decoded.startswith("http://") or decoded.startswith("https://") or decoded.startswith("/"):
+            flags.append(f"resolved_redirect_param={key}")
+            return decoded, "redirect_wrapper", flags
+
+    lower = raw.lower()
+    if "redirect" in lower or "/s/redirect" in lower or "/redirect/" in lower:
+        flags.append("redirect_like_url_without_resolved_target")
+        return raw, "suspicious", flags
+
+    return raw, "direct", flags
+
+
+def candidate_dedupe_url_key(candidate: CrawlProgrammeCandidate) -> str:
+    """
+    Deduplication URL key that prefers resolvedUrl over original url.
+    """
+    best_url = candidate.resolvedUrl or ""
+    if not best_url:
+        try:
+            resolved_url, _url_kind, _flags = resolve_candidate_redirect_url(candidate.url or "")
+            best_url = resolved_url
+        except Exception:
+            best_url = ""
+
+    if not best_url:
+        best_url = candidate.url or ""
+
+    base = candidate.sourceUrl or ""
+    return normalise_candidate_url(best_url, base)
+
+
+def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[str, list[str], bool]:
+    """
+    Classify final candidate URL quality for Phase 2 readiness.
+
+    Returns:
+        url_kind, quality_flags, ready_for_phase2
+    """
+    flags: list[str] = []
+
+    url = candidate.url or ""
+    resolved_url, url_kind, redirect_flags = resolve_candidate_redirect_url(url)
+    flags.extend(redirect_flags)
+
+    check_url = resolved_url or url
+    lower_url = (check_url or "").lower()
+    lower_name = (candidate.name or "").lower()
+
+    candidate_kind = getattr(candidate, "candidateKind", "") or ""
+    route_kind = getattr(candidate, "routeKind", "") or ""
+
+    if candidate_kind not in {"programme_detail", "programme_record_api"}:
+        flags.append(f"unexpected_candidateKind={candidate_kind or 'missing'}")
+
+    if route_kind in {
+        "subject_page",
+        "listing_page",
+        "search_page",
+        "faculty_school",
+        "support_page",
+        "news_page",
+        "media_asset",
+    }:
+        flags.append(f"suspicious_routeKind={route_kind}")
+
+    if re.search(r"/(study/)?subjects?(/|$)", lower_url):
+        flags.append("subject_url_leak")
+
+    if SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_url) or SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_name):
+        flags.append("support_url_leak")
+
+    try:
+        if PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(lower_url):
+            flags.append("media_url_leak")
+    except NameError:
+        pass
+
+    if re.search(r"/news|/blog|/events|search/news|contenttypeid=news", lower_url):
+        flags.append("news_url_leak")
+
+    if re.search(r"/privacy|/terms|/cookies|/accessibility|/contact|/about|/staff|/alumni|/jobs|/careers", lower_url):
+        flags.append("irrelevant_url_leak")
+
+    has_direct_programme_url = False
+    try:
+        has_direct_programme_url = bool(PROGRAMME_DETAIL_ROUTE_RE.search(lower_url))
+    except NameError:
+        has_direct_programme_url = bool(PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(lower_url))
+
+    is_api_programme = candidate_kind == "programme_record_api"
+
+    ready = False
+
+    if has_direct_programme_url and not any(flag.endswith("_leak") for flag in flags):
+        ready = True
+
+    if is_api_programme and not any(flag in flags for flag in ["media_url_leak", "news_url_leak", "support_url_leak"]):
+        if check_url or candidate.raw:
+            ready = True
+
+    if url_kind == "suspicious":
+        ready = False
+
+    if any(
+        flag.endswith("_leak")
+        or flag.startswith("unexpected_candidateKind")
+        or flag.startswith("suspicious_routeKind")
+        for flag in flags
+    ):
+        ready = False
+
+    return url_kind, list(dict.fromkeys(flags))[:20], ready
+
+
+def normalize_final_programme_candidates_for_phase2(
+    candidates: list[CrawlProgrammeCandidate],
+) -> tuple[list[CrawlProgrammeCandidate], CrawlProgrammeCandidateQualitySummary]:
+    """
+    Populate resolvedUrl/urlKind/qualityFlags and compute quality summary
+    from the final merged programme candidates.
+
+    This annotates candidates only; it does not filter or drop them.
+    """
+    from urllib.parse import urljoin
+
+    summary = CrawlProgrammeCandidateQualitySummary(total=len(candidates))
+    normalized: list[CrawlProgrammeCandidate] = []
+
+    for cand in candidates:
+        try:
+            resolved_url, initial_kind, redirect_flags = resolve_candidate_redirect_url(cand.url or "")
+            url_kind, quality_flags, ready = classify_candidate_url_quality(cand)
+
+            if resolved_url:
+                if resolved_url.startswith("/") and (cand.sourceUrl or cand.url):
+                    cand.resolvedUrl = urljoin(cand.sourceUrl or cand.url, resolved_url)
+                else:
+                    cand.resolvedUrl = resolved_url
+            else:
+                cand.resolvedUrl = cand.url or ""
+
+            cand.urlKind = url_kind or initial_kind or "unknown"
+            merged_flags: list[str] = []
+            for flag in list(cand.qualityFlags or []) + list(redirect_flags) + list(quality_flags):
+                if flag and flag not in merged_flags:
+                    merged_flags.append(flag)
+            cand.qualityFlags = merged_flags[:20]
+
+            source = (cand.source or "").lower()
+
+            if source == "anchor":
+                summary.fromAnchors += 1
+            elif source == "api":
+                summary.fromApis += 1
+            elif source == "text_block":
+                summary.fromTextBlocks += 1
+
+            if cand.sourceUrl:
+                summary.fromDiscoveredSources += 1
+
+            if cand.candidateKind == "programme_detail":
+                summary.directProgrammeUrls += 1
+
+            if cand.candidateKind == "programme_record_api":
+                summary.apiProgrammeRecords += 1
+
+            if cand.urlKind == "redirect_wrapper":
+                summary.redirectUrls += 1
+
+            if cand.resolvedUrl and cand.resolvedUrl != cand.url:
+                summary.resolvedUrls += 1
+
+            if "subject_url_leak" in cand.qualityFlags:
+                summary.subjectUrlLeaks += 1
+
+            if "support_url_leak" in cand.qualityFlags:
+                summary.supportUrlLeaks += 1
+
+            if "media_url_leak" in cand.qualityFlags:
+                summary.mediaUrlLeaks += 1
+
+            if "news_url_leak" in cand.qualityFlags:
+                summary.newsUrlLeaks += 1
+
+            suspicious = (
+                not ready
+                or bool([
+                    f for f in cand.qualityFlags
+                    if f.endswith("_leak")
+                    or f.startswith("unexpected_candidateKind")
+                    or f.startswith("suspicious_routeKind")
+                    or f == "redirect_like_url_without_resolved_target"
+                ])
+            )
+
+            if suspicious:
+                summary.suspiciousUrls += 1
+                summary.needsReview += 1
+
+                if len(summary.examplesNeedingReview) < 10:
+                    summary.examplesNeedingReview.append({
+                        "name": cand.name,
+                        "url": cand.url,
+                        "resolvedUrl": cand.resolvedUrl,
+                        "candidateKind": cand.candidateKind,
+                        "routeKind": cand.routeKind,
+                        "source": cand.source,
+                        "qualityFlags": cand.qualityFlags,
+                    })
+            else:
+                summary.readyForPhase2 += 1
+
+            normalized.append(cand)
+
+        except Exception:
+            cand.urlKind = cand.urlKind or "unknown"
+            cand.qualityFlags = list(dict.fromkeys(list(cand.qualityFlags or []) + ["quality_check_failed"]))
+            summary.suspiciousUrls += 1
+            summary.needsReview += 1
+            if len(summary.examplesNeedingReview) < 10:
+                summary.examplesNeedingReview.append({
+                    "name": cand.name,
+                    "url": cand.url,
+                    "resolvedUrl": cand.resolvedUrl,
+                    "candidateKind": cand.candidateKind,
+                    "routeKind": cand.routeKind,
+                    "source": cand.source,
+                    "qualityFlags": cand.qualityFlags,
+                })
+            normalized.append(cand)
+
+    return normalized, summary
+
+
+def candidate_is_from_discovered_source(candidate: CrawlProgrammeCandidate, seed_url: str) -> bool:
+    """
+    True if candidate came from a source page other than the original seed URL.
+    """
+    if not candidate.sourceUrl:
+        return False
+
+    try:
+        return normalise_crawl_url(candidate.sourceUrl) != normalise_crawl_url(seed_url)
+    except Exception:
+        return False
+
+
 def is_probable_homepage_url(url: str) -> bool:
     try:
         parsed = urlparse(str(url or ""))
@@ -4461,7 +4794,7 @@ def deduplicate_programme_candidates(
         return False
 
     for cand in candidates:
-        norm_url = normalise_candidate_url(cand.url, cand.sourceUrl)
+        norm_url = candidate_dedupe_url_key(cand)
         name_key = candidate_key_name(cand)
 
         existing_idx = None
@@ -6513,7 +6846,7 @@ async def crawl(request: CrawlRequest):
             status_code=400,
             detail=(
                 "Full depth-1 extraction is not implemented yet. "
-                "Set debug=true to run discovery diagnostics, source-page discovery, controlled source expansion, and programme candidate discovery only."
+                "Set debug=true to run discovery diagnostics, source-page discovery, controlled source expansion, candidate quality checks, and programme candidate discovery only."
             ),
         )
 
@@ -6699,6 +7032,7 @@ async def crawl(request: CrawlRequest):
         source_discovered_support_sources: list[CrawlSupportSourceCandidate] = []
         debug_next_source_candidates: list[CrawlNextSourceCandidate] = []
         debug_support_source_candidates: list[CrawlSupportSourceCandidate] = []
+        candidate_quality_summary: Optional[CrawlProgrammeCandidateQualitySummary] = None
 
         if request.discover_sources:
             try:
@@ -6840,6 +7174,50 @@ async def crawl(request: CrawlRequest):
             except Exception as e:
                 warnings.append(f"Source discovery failed/skipped: {str(e)[:160]}")
 
+        programme_candidates, candidate_quality_summary = normalize_final_programme_candidates_for_phase2(
+            programme_candidates
+        )
+        diagnostics.programmeCandidateCount = len(programme_candidates)
+
+        final_from_anchors = sum(
+            1 for c in programme_candidates
+            if (c.source or "").lower() == "anchor"
+        )
+        final_from_apis = sum(
+            1 for c in programme_candidates
+            if (c.source or "").lower() == "api"
+        )
+        final_from_text_blocks = sum(
+            1 for c in programme_candidates
+            if (c.source or "").lower() == "text_block"
+        )
+        final_from_discovered_sources = sum(
+            1 for c in programme_candidates
+            if candidate_is_from_discovered_source(c, url_str)
+        )
+
+        candidate_quality_summary.fromAnchors = final_from_anchors
+        candidate_quality_summary.fromApis = final_from_apis
+        candidate_quality_summary.fromTextBlocks = final_from_text_blocks
+        candidate_quality_summary.fromDiscoveredSources = final_from_discovered_sources
+
+        diagnostics.finalProgrammeCandidatesFromAnchors = final_from_anchors
+        diagnostics.finalProgrammeCandidatesFromApis = final_from_apis
+        diagnostics.finalProgrammeCandidatesFromTextBlocks = final_from_text_blocks
+        diagnostics.finalProgrammeCandidatesFromDiscoveredSources = final_from_discovered_sources
+
+        diagnostics.programmeCandidatesWithDirectProgrammeUrls = candidate_quality_summary.directProgrammeUrls
+        diagnostics.programmeCandidatesWithApiRecords = candidate_quality_summary.apiProgrammeRecords
+        diagnostics.programmeCandidatesWithRedirectUrls = candidate_quality_summary.redirectUrls
+        diagnostics.programmeCandidatesWithResolvedUrls = candidate_quality_summary.resolvedUrls
+        diagnostics.programmeCandidatesWithSubjectUrls = candidate_quality_summary.subjectUrlLeaks
+        diagnostics.programmeCandidatesWithSupportUrls = candidate_quality_summary.supportUrlLeaks
+        diagnostics.programmeCandidatesWithMediaUrls = candidate_quality_summary.mediaUrlLeaks
+        diagnostics.programmeCandidatesWithNewsUrls = candidate_quality_summary.newsUrlLeaks
+        diagnostics.programmeCandidatesWithSuspiciousUrls = candidate_quality_summary.suspiciousUrls
+        diagnostics.programmeCandidatesReadyForPhase2 = candidate_quality_summary.readyForPhase2
+        diagnostics.programmeCandidatesNeedingReview = candidate_quality_summary.needsReview
+
         if root_page_type == "detail":
             if is_probable_homepage_url(url_str):
                 warnings.append(
@@ -6970,6 +7348,32 @@ async def crawl(request: CrawlRequest):
                 "Future phases may need sitemap discovery, search-form submission, or deeper source expansion."
             )
 
+        if candidate_quality_summary:
+            if candidate_quality_summary.readyForPhase2 > 0:
+                warnings.append(
+                    f"{candidate_quality_summary.readyForPhase2} programme candidates look ready for Phase 2 detail-page processing."
+                )
+
+            if candidate_quality_summary.needsReview > 0:
+                warnings.append(
+                    f"{candidate_quality_summary.needsReview} programme candidates need review before Phase 2 due to suspicious URL/kind flags."
+                )
+
+            if candidate_quality_summary.subjectUrlLeaks > 0:
+                warnings.append(
+                    "Some programme candidates appear to be subject/source URLs. They should not be used for Phase 2 until classification is fixed."
+                )
+
+            if candidate_quality_summary.supportUrlLeaks > 0:
+                warnings.append(
+                    "Some programme candidates appear to be support/enrichment URLs. They should not be used for Phase 2."
+                )
+
+            if candidate_quality_summary.redirectUrls > 0:
+                warnings.append(
+                    f"{candidate_quality_summary.redirectUrls} programme candidates used redirect wrapper URLs and were annotated with resolvedUrl when possible."
+                )
+
         return CrawlResponse(
             seedUrl=url_str,
             programmes=[],
@@ -6988,6 +7392,7 @@ async def crawl(request: CrawlRequest):
             debugEmbeddedJsonHints=embedded_json_hints[:20],
             debugProgrammeTextBlocks=programme_text_blocks[:50],
             debugProgrammeCandidates=programme_candidates,
+            debugProgrammeCandidateQuality=candidate_quality_summary,
             debugSourceDiscovery=debug_source_discovery,
             debugSourcePageCandidates=debug_source_page_candidates[: request.max_source_links],
             debugNextSourceCandidates=debug_next_source_candidates[:200],
