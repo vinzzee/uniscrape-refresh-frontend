@@ -96,6 +96,100 @@ JSON_PROGRAM_URL_KEYS = {
     "programurl", "uri", "permalink",
 }
 
+API_PROGRAMME_CONTENT_TYPE_HINTS = {
+    "programme",
+    "program",
+    "course",
+    "coursepage",
+    "programmePage",
+    "programPage",
+    "undergraduateProgramme",
+    "postgraduateProgramme",
+    "researchProgramme",
+    "degree",
+    "qualification",
+}
+
+API_PROGRAMME_CONTENT_TYPE_HINTS_LOWER = {
+    x.lower() for x in API_PROGRAMME_CONTENT_TYPE_HINTS
+}
+
+API_NON_PROGRAMME_CONTENT_TYPE_HINTS_LOWER = {
+    "article",
+    "news",
+    "listingnews",
+    "event",
+    "blog",
+    "contentpage",
+    "homepage",
+    "image",
+    "asset",
+    "file",
+    "document",
+    "person",
+    "staffprofile",
+    "siteconfig",
+    "navigation",
+    "menu",
+    "banner",
+    "carousel",
+    "testimonial",
+    "location",
+    "campus",
+}
+
+API_TITLE_KEYS = [
+    "title",
+    "entryTitle",
+    "name",
+    "displayName",
+    "courseTitle",
+    "programmeTitle",
+    "programTitle",
+    "qualificationTitle",
+    "heading",
+    "label",
+]
+
+API_URL_KEYS = [
+    "url",
+    "href",
+    "uri",
+    "path",
+    "slug",
+    "link",
+    "canonicalUrl",
+    "courseUrl",
+    "programmeUrl",
+    "programUrl",
+    "entryUrl",
+]
+
+API_LEVEL_KEYS = [
+    "level",
+    "studyLevel",
+    "courseLevel",
+    "programmeLevel",
+    "programLevel",
+    "qualificationLevel",
+    "awardLevel",
+]
+
+API_RESULT_ARRAY_KEYS = [
+    "items",
+    "results",
+    "entries",
+    "programmes",
+    "programs",
+    "courses",
+    "records",
+    "hits",
+    "data",
+    "children",
+    "featuredResults",
+    "featuredEntries",
+]
+
 # Keywords that suggest a link leads to a program or course page
 PROGRAM_KEYWORDS = {
     "course", "courses", "programme", "programmes", "program", "programs",
@@ -513,7 +607,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.2.1",
+    version="4.2.2",
     lifespan=lifespan,
 )
 
@@ -900,6 +994,9 @@ class CrawlSourcePageCandidate(BaseModel):
     discoveredProgrammeCandidateCount: int = 0
     discoveredAnchorCandidateCount: int = 0
     discoveredApiCandidateCount: int = 0
+    discoveredApiListingCandidateCount: int = 0
+    apiListingExtractionAttempted: bool = False
+    apiListingExtractionWarnings: List[str] = Field(default_factory=list)
     discoveryMode: str = ""
     warnings: List[str] = Field(default_factory=list)
     analysisWave: int = 0
@@ -977,6 +1074,16 @@ class CrawlDiagnostics(BaseModel):
     stoppedStage: str = ""
     modelCallsAttempted: int = 0
     modelCallsSkippedBudget: int = 0
+    apiListingCandidateExtractionAttempted: bool = False
+    apiListingCandidateCount: int = 0
+    apiListingRecordsScanned: int = 0
+    apiListingRecordsRejected: int = 0
+    apiListingSourcesScanned: int = 0
+    apiListingStrongSourcesScanned: int = 0
+    embeddedStateCandidateCount: int = 0
+    capturedApiCandidateCount: int = 0
+    listingStateCandidateCount: int = 0
+    apiListingCandidateExtractionMs: int = 0
     sourceDiscoveryEnabled: bool = False
     sourceLinksScored: int = 0
     sourcePagesAnalysed: int = 0
@@ -1052,6 +1159,20 @@ class CrawlDetailExtractionSummary(BaseModel):
     modelCallsSkippedBudget: int = 0
 
 
+class CrawlApiListingCandidateDiagnostic(BaseModel):
+    sourceUrl: str = ""
+    apiUrl: str = ""
+    recordPath: str = ""
+    recordTitle: str = ""
+    recordUrl: str = ""
+    recordContentType: str = ""
+    status: str = ""
+    reason: str = ""
+    candidateKind: str = ""
+    routeKind: str = ""
+    confidence: int = 0
+
+
 class CrawlResponse(BaseModel):
     seedUrl: str = ""
     programmes: List[ExtractedProgram] = Field(default_factory=list)
@@ -1077,6 +1198,7 @@ class CrawlResponse(BaseModel):
     debugProgrammeCandidateQuality: Optional[CrawlProgrammeCandidateQualitySummary] = None
     debugDetailExtraction: Optional[CrawlDetailExtractionSummary] = None
     debugDetailExtractions: List[CrawlDetailExtractionDiagnostic] = Field(default_factory=list)
+    debugApiListingCandidates: List[CrawlApiListingCandidateDiagnostic] = Field(default_factory=list)
     debugSourceDiscovery: Optional[CrawlSourceDiscoverySummary] = None
     debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
     debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
@@ -1223,6 +1345,7 @@ def build_empty_partial_crawl_response(
         debugProgrammeCandidateQuality=None,
         debugDetailExtraction=None,
         debugDetailExtractions=[],
+        debugApiListingCandidates=[],
     )
 
 
@@ -1234,7 +1357,8 @@ def compact_debug_arrays_for_partial_response(
     debug_support_source_candidates: list,
     debug_programme_candidates: list,
     debug_detail_extractions: list,
-) -> tuple[list, list, list, list, list, list]:
+    debug_api_listing_candidates: list,
+) -> tuple[list, list, list, list, list, list, list]:
     """
     Reduce debug payload size for partial/runtime-limited responses.
     """
@@ -1246,6 +1370,7 @@ def compact_debug_arrays_for_partial_response(
             debug_support_source_candidates,
             debug_programme_candidates,
             debug_detail_extractions,
+            debug_api_listing_candidates,
         )
 
     return (
@@ -1255,6 +1380,7 @@ def compact_debug_arrays_for_partial_response(
         debug_support_source_candidates[:50],
         debug_programme_candidates[:50],
         debug_detail_extractions[:25],
+        debug_api_listing_candidates[:25],
     )
 
 
@@ -3718,6 +3844,491 @@ def build_crawl_api_diagnostics(captured_responses: list[dict], seed_url: str) -
 
     diagnostics.sort(key=lambda x: (x.programCount, x.hasStrongSignal, x.score), reverse=True)
     return diagnostics[:25]
+
+
+def safe_parse_json_text(text: str):
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def iter_json_records(
+    obj,
+    path: str = "$",
+    max_depth: int = 8,
+    max_records: int = 5000,
+):
+    """
+    Yield bounded dict records from nested JSON-like data.
+    """
+    seen = 0
+
+    def walk(value, current_path, depth):
+        nonlocal seen
+
+        if seen >= max_records:
+            return
+
+        if depth > max_depth:
+            return
+
+        if isinstance(value, dict):
+            seen += 1
+            yield current_path, value
+
+            for key, child in value.items():
+                if isinstance(child, (dict, list)):
+                    yield from walk(child, f"{current_path}.{key}", depth + 1)
+
+        elif isinstance(value, list):
+            for idx, item in enumerate(value[:1000]):
+                if isinstance(item, (dict, list)):
+                    yield from walk(item, f"{current_path}[{idx}]", depth + 1)
+
+    yield from walk(obj, path, 0)
+
+
+def get_nested_sys_content_type(record: dict) -> str:
+    """
+    Extract sys.contentTypeId or equivalent content type from a generic record.
+    """
+    if not isinstance(record, dict):
+        return ""
+
+    candidates = []
+
+    sys_obj = record.get("sys")
+    if isinstance(sys_obj, dict):
+        candidates.extend([
+            sys_obj.get("contentTypeId"),
+            sys_obj.get("contentType"),
+            sys_obj.get("type"),
+            sys_obj.get("dataFormat"),
+        ])
+
+        content_type_obj = sys_obj.get("contentType")
+        if isinstance(content_type_obj, dict):
+            candidates.extend([
+                content_type_obj.get("id"),
+                content_type_obj.get("name"),
+            ])
+
+    candidates.extend([
+        record.get("contentTypeId"),
+        record.get("contentType"),
+        record.get("_type"),
+        record.get("type"),
+        record.get("kind"),
+        record.get("template"),
+    ])
+
+    for value in candidates:
+        if value:
+            return str(value).strip()
+
+    return ""
+
+
+def first_string_from_keys(record: dict, keys: list[str]) -> str:
+    """
+    Return first non-empty string field from record using candidate keys.
+    """
+    if not isinstance(record, dict):
+        return ""
+
+    lower_record = {
+        str(k).lower(): v
+        for k, v in record.items()
+    }
+
+    for key in keys:
+        value = record.get(key)
+        if value is None:
+            value = lower_record.get(str(key).lower())
+
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split()).strip()
+
+        if isinstance(value, (int, float)):
+            return str(value).strip()
+
+        if isinstance(value, dict):
+            for nested_key in ["value", "text", "title", "url", "uri", "path", "href", "slug"]:
+                nested_value = value.get(nested_key)
+                if isinstance(nested_value, str) and nested_value.strip():
+                    return " ".join(nested_value.split()).strip()
+
+        if isinstance(value, list):
+            for item in value[:5]:
+                if isinstance(item, str) and item.strip():
+                    return " ".join(item.split()).strip()
+                if isinstance(item, dict):
+                    nested = first_string_from_keys(item, ["value", "text", "title", "url", "uri", "path", "href", "slug"])
+                    if nested:
+                        return nested
+
+    return ""
+
+
+def collect_string_values_for_record(record: dict, max_values: int = 40) -> list[str]:
+    """
+    Collect short string values from a record for scoring.
+    """
+    values = []
+
+    def walk(value, depth=0):
+        if depth > 4 or len(values) >= max_values:
+            return
+
+        if isinstance(value, str):
+            s = " ".join(value.split()).strip()
+            if s and len(s) <= 300:
+                values.append(s)
+        elif isinstance(value, dict):
+            for child in value.values():
+                walk(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value[:20]:
+                walk(child, depth + 1)
+
+    walk(record)
+    return values
+
+
+def absolutize_api_candidate_url(raw_url: str, source_url: str, seed_url: str = "") -> str:
+    """
+    Convert API uri/path/slug/url into absolute URL.
+    """
+    from urllib.parse import urljoin
+
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return ""
+
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+
+    base = source_url or seed_url or ""
+    if not base:
+        return raw
+
+    if raw.startswith("/"):
+        return urljoin(base, raw)
+
+    return urljoin(base.rstrip("/") + "/", raw)
+
+
+def score_api_listing_record_as_programme(
+    record: dict,
+    source_url: str,
+    seed_url: str = "",
+) -> tuple[int, list[str], str, str, str, str]:
+    """
+    Score a generic API/listing record as a programme candidate.
+
+    Returns:
+        score, reasons, title, url, level, content_type
+    """
+    reasons: list[str] = []
+
+    if not isinstance(record, dict):
+        return 0, ["not a dict record"], "", "", "", ""
+
+    content_type = get_nested_sys_content_type(record)
+    content_type_l = content_type.lower().strip()
+
+    title = first_string_from_keys(record, API_TITLE_KEYS)
+    raw_url = first_string_from_keys(record, API_URL_KEYS)
+    level = first_string_from_keys(record, API_LEVEL_KEYS)
+
+    sys_obj = record.get("sys") if isinstance(record.get("sys"), dict) else {}
+    if not raw_url and isinstance(sys_obj, dict):
+        for key in ["uri", "url", "path", "slug"]:
+            value = sys_obj.get(key)
+            if isinstance(value, str) and value.strip():
+                raw_url = value.strip()
+                break
+
+    url = absolutize_api_candidate_url(raw_url, source_url, seed_url)
+
+    values = collect_string_values_for_record(record)
+    joined = " ".join(values).lower()
+    url_l = url.lower()
+
+    score = 0
+
+    if content_type_l in API_NON_PROGRAMME_CONTENT_TYPE_HINTS_LOWER:
+        return 0, [f"non-programme contentTypeId={content_type_l}"], title, url, level, content_type
+
+    if content_type_l in API_PROGRAMME_CONTENT_TYPE_HINTS_LOWER:
+        score += 60
+        reasons.append(f"programme-like contentTypeId={content_type_l}")
+
+    if re.search(r"/courses?/[^/?#]+|/programmes?/[^/?#]+|/programs?/[^/?#]+|/search/programmes", url_l):
+        score += 35
+        reasons.append("programme-like URL route")
+
+    if title:
+        if re.search(
+            r"\b(ba|bsc|beng|llb|ma|msc|meng|mba|phd|mres|pgcert|pgdip|foundation|fd[a-z]?|hons|degree|course|programme|program)\b",
+            title,
+            re.IGNORECASE,
+        ):
+            score += 30
+            reasons.append("programme-like title/award signal")
+        else:
+            score += 10
+            reasons.append("has title")
+
+    if level:
+        if re.search(r"undergraduate|postgraduate|research|foundation|bachelor|master|phd|doctor", level, re.IGNORECASE):
+            score += 25
+            reasons.append("programme-like level field")
+        else:
+            score += 5
+            reasons.append("has level field")
+
+    if re.search(r"undergraduate|postgraduate|research degree|course overview|entry requirements|ucas|ielts|tuition fee", joined):
+        score += 15
+        reasons.append("programme-context fields present")
+
+    if re.search(r"\b(news|blog|event|article|image|asset|staff|alumni|cookie|privacy|campus|accommodation)\b", content_type_l):
+        score -= 80
+        reasons.append("negative content type text")
+
+    if re.search(r"/news|/blog|/events|/image-library|/privacy|/cookies|/campuses|/visit-us", url_l):
+        score -= 70
+        reasons.append("negative URL route")
+
+    if title and re.search(r"search all news|latest news|privacy|cookie|campus|open day|event", title, re.IGNORECASE):
+        score -= 70
+        reasons.append("negative title")
+
+    generic_title = (title or "").strip().lower()
+    if generic_title in {
+        "undergraduate",
+        "postgraduate",
+        "research",
+        "courses",
+        "course",
+        "programmes",
+        "programs",
+        "search",
+        "search all courses",
+        "search all programmes",
+        "search all programs",
+        "find a course",
+        "course search",
+        "programme search",
+    }:
+        score -= 60
+        reasons.append("generic listing/search title")
+
+    if not title and not url:
+        return 0, ["missing title and URL"], title, url, level, content_type
+
+    score = max(0, min(100, score))
+    return score, list(dict.fromkeys(reasons))[:20], title, url, level, content_type
+
+
+def build_programme_candidate_from_api_record(
+    record: dict,
+    record_path: str,
+    source_url: str,
+    seed_url: str,
+    debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
+) -> Optional[CrawlProgrammeCandidate]:
+    """
+    Convert a generic API/listing JSON record into a CrawlProgrammeCandidate if it is programme-like.
+    """
+    score, reasons, title, url, level, content_type = score_api_listing_record_as_programme(
+        record=record,
+        source_url=source_url,
+        seed_url=seed_url,
+    )
+
+    def append_debug(status: str, reason: str, candidate_kind: str = "", route_kind: str = ""):
+        if debug_api_listing_candidates is not None and (title or url or content_type):
+            if len(debug_api_listing_candidates) >= 500:
+                return
+            debug_api_listing_candidates.append(
+                CrawlApiListingCandidateDiagnostic(
+                    sourceUrl=source_url,
+                    apiUrl=source_url,
+                    recordPath=record_path,
+                    recordTitle=title,
+                    recordUrl=url,
+                    recordContentType=content_type,
+                    status=status,
+                    reason=reason,
+                    candidateKind=candidate_kind,
+                    routeKind=route_kind,
+                    confidence=score,
+                )
+            )
+
+    if score < 60:
+        append_debug("rejected", f"score {score} below threshold")
+        return None
+
+    if not title:
+        append_debug("rejected", "missing programme title")
+        return None
+
+    candidate_kind, route_kind, route_reasons = classify_route_kind(
+        text=title,
+        url=url,
+        raw=record,
+        source="api",
+    )
+
+    if candidate_kind == "source_page":
+        if score >= 75 and title:
+            candidate_kind = "programme_record_api"
+            route_kind = "api_programme_record"
+            route_reasons.append("programme-like API record on listing/search page")
+        else:
+            append_debug("rejected", "classified as source page, not programme record", candidate_kind, route_kind)
+            return None
+
+    if candidate_kind == "unknown" and score >= 75 and title:
+        candidate_kind = "programme_record_api"
+        route_kind = "api_programme_record"
+        route_reasons.append("programme-like API record without a detail route")
+
+    if candidate_kind not in {"programme_detail", "programme_record_api"}:
+        append_debug("rejected", f"candidateKind={candidate_kind}", candidate_kind, route_kind)
+        return None
+
+    all_reasons = list(dict.fromkeys(reasons + route_reasons))[:20]
+    level_value = extract_level_from_api_record(record) or normalise_level(f"{title} {level} {url}")
+
+    cand = CrawlProgrammeCandidate(
+        name=title,
+        url=url,
+        level=level_value,
+        source="api",
+        sourceUrl=source_url,
+        confidence=score,
+        reasons=all_reasons,
+        raw={
+            "contentTypeId": content_type,
+            "recordPath": record_path,
+        },
+        candidateKind=candidate_kind,
+        routeKind=route_kind,
+    )
+
+    append_debug("accepted", "accepted as programme API/listing candidate", candidate_kind, route_kind)
+    return cand
+
+
+def extract_programme_candidates_from_api_json(
+    json_obj,
+    source_url: str,
+    seed_url: str,
+    debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
+    max_records: int = 5000,
+) -> tuple[list[CrawlProgrammeCandidate], int, int]:
+    """
+    Deterministically extract programme candidates from arbitrary API/listing JSON.
+    """
+    candidates: list[CrawlProgrammeCandidate] = []
+    records_scanned = 0
+    records_rejected = 0
+
+    for record_path, record in iter_json_records(
+        json_obj,
+        path="$",
+        max_depth=8,
+        max_records=max_records,
+    ):
+        if not isinstance(record, dict):
+            continue
+
+        records_scanned += 1
+
+        cand = build_programme_candidate_from_api_record(
+            record=record,
+            record_path=record_path,
+            source_url=source_url,
+            seed_url=seed_url,
+            debug_api_listing_candidates=debug_api_listing_candidates,
+        )
+
+        if cand:
+            candidates.append(cand)
+        else:
+            records_rejected += 1
+
+    candidates, _removed = deduplicate_programme_candidates(candidates)
+    return candidates, records_scanned, records_rejected
+
+
+def extract_json_objects_from_script_text(script_text: str, max_chars: int = 1_000_000) -> list[dict]:
+    """
+    Extract JSON-like objects from bounded script text.
+    """
+    if not script_text:
+        return []
+
+    text = script_text[:max_chars].strip()
+    results: list[dict] = []
+
+    parsed = safe_parse_json_text(text)
+    if isinstance(parsed, dict):
+        results.append(parsed)
+    elif isinstance(parsed, list):
+        results.append({"items": parsed})
+
+    patterns = [
+        r"window\.REDUX_DATA\s*=\s*({.*?});",
+        r"window\.__INITIAL_STATE__\s*=\s*({.*?});",
+        r"window\.__PRELOADED_STATE__\s*=\s*({.*?});",
+        r"window\.initialState\s*=\s*({.*?});",
+        r"__INITIAL_STATE__\s*=\s*({.*?});",
+    ]
+
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, flags=re.DOTALL):
+            raw = match.group(1)
+            obj = safe_parse_json_text(raw)
+            if isinstance(obj, dict):
+                results.append(obj)
+
+    return results
+
+
+async def collect_embedded_state_objects_for_api_listing(page) -> list[dict]:
+    """
+    Collect bounded embedded JSON/state objects from script tags.
+    """
+    try:
+        raw_scripts = await page.evaluate(
+            """
+            () => Array.from(document.querySelectorAll('script')).map((s, idx) => ({
+                index: idx,
+                id: s.id || '',
+                type: s.type || '',
+                text: (s.textContent || '').slice(0, 1000000)
+            })).filter(x => x.text && x.text.length > 50)
+            """
+        )
+    except Exception:
+        raw_scripts = []
+
+    objects: list[dict] = []
+    for script in raw_scripts[:100]:
+        text = script.get("text") or ""
+        for obj in extract_json_objects_from_script_text(text):
+            if isinstance(obj, dict):
+                objects.append(obj)
+        if len(objects) >= 50:
+            break
+    return objects
 
 
 async def collect_search_ui_diagnostics(page) -> tuple[list[CrawlSearchFormDiagnostic], list[CrawlInputDiagnostic], list[CrawlButtonDiagnostic]]:
@@ -6375,6 +6986,8 @@ async def analyse_source_page_for_candidates(
     source_candidate: CrawlSourcePageCandidate,
     seed_url: str,
     warnings: list[str],
+    debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
+    api_listing_metrics: Optional[dict] = None,
 ) -> tuple[
     CrawlSourcePageCandidate,
     list[CrawlProgrammeCandidate],
@@ -6388,13 +7001,15 @@ async def analyse_source_page_for_candidates(
     It does not visit programme detail pages.
     It does not call OpenRouter.
     """
-    del seed_url, warnings
+    del warnings
 
     page = None
     source_warnings: list[str] = []
     programme_candidates: list[CrawlProgrammeCandidate] = []
     next_source_candidates: list[CrawlNextSourceCandidate] = []
     support_source_candidates: list[CrawlSupportSourceCandidate] = []
+    debug_api_listing_candidates = debug_api_listing_candidates if debug_api_listing_candidates is not None else []
+    api_listing_metrics = api_listing_metrics if api_listing_metrics is not None else {}
 
     try:
         page = await browser_context.new_page()
@@ -6426,10 +7041,13 @@ async def analyse_source_page_for_candidates(
                 if not body or len(body) < 50:
                     return
 
+                parsed_json = safe_parse_json_text(body)
+
                 captured_responses.append({
                     "url": resp_url,
                     "contentType": content_type,
                     "body": body[:MAX_RESPONSE_BODY_CHARS],
+                    "json": parsed_json,
                 })
             except Exception:
                 pass
@@ -6506,6 +7124,84 @@ async def analyse_source_page_for_candidates(
             seed_url=source_candidate.url,
         )
 
+        api_listing_start_ms = time.time() * 1000
+        api_listing_candidates: list[CrawlProgrammeCandidate] = []
+        embedded_state_candidates: list[CrawlProgrammeCandidate] = []
+        api_listing_records_scanned = 0
+        api_listing_records_rejected = 0
+        api_listing_sources_scanned = 0
+        api_listing_strong_sources_scanned = 0
+
+        for cap in captured_responses:
+            body = cap.get("body") or ""
+            source_api_url = cap.get("url") or source_candidate.url
+            content_type = cap.get("contentType") or ""
+            json_obj = cap.get("json")
+            if json_obj is None:
+                json_obj = safe_parse_json_text(body)
+            if json_obj is None:
+                continue
+
+            api_listing_sources_scanned += 1
+            try:
+                _score_val, has_strong = score_captured_body(source_api_url, body, content_type)
+            except Exception:
+                has_strong = False
+            if has_strong:
+                api_listing_strong_sources_scanned += 1
+
+            extracted, scanned, rejected = extract_programme_candidates_from_api_json(
+                json_obj=json_obj,
+                source_url=source_api_url,
+                seed_url=seed_url,
+                debug_api_listing_candidates=debug_api_listing_candidates,
+            )
+            api_listing_candidates.extend(extracted)
+            api_listing_records_scanned += scanned
+            api_listing_records_rejected += rejected
+
+        try:
+            embedded_objects = await collect_embedded_state_objects_for_api_listing(page)
+        except Exception as e:
+            embedded_objects = []
+            source_warnings.append(f"Embedded state extraction skipped/failed: {str(e)[:100]}")
+
+        for obj in embedded_objects:
+            extracted, scanned, rejected = extract_programme_candidates_from_api_json(
+                json_obj=obj,
+                source_url=source_candidate.url,
+                seed_url=seed_url,
+                debug_api_listing_candidates=debug_api_listing_candidates,
+            )
+            embedded_state_candidates.extend(extracted)
+            api_listing_records_scanned += scanned
+            api_listing_records_rejected += rejected
+
+        if api_listing_candidates or embedded_state_candidates:
+            programme_candidates.extend(api_listing_candidates)
+            programme_candidates.extend(embedded_state_candidates)
+            programme_candidates, _api_listing_removed = deduplicate_programme_candidates(programme_candidates)
+
+        api_listing_elapsed_ms = int(time.time() * 1000 - api_listing_start_ms)
+
+        source_candidate.apiListingExtractionAttempted = bool(captured_responses or embedded_objects)
+        source_candidate.discoveredApiListingCandidateCount = len(api_listing_candidates) + len(embedded_state_candidates)
+        if source_candidate.apiListingExtractionAttempted and not (api_listing_candidates or embedded_state_candidates):
+            source_candidate.apiListingExtractionWarnings.append(
+                "API/listing extraction scanned captured JSON or embedded state but found no programme candidates."
+            )
+
+        api_listing_metrics["attempted"] = bool(api_listing_metrics.get("attempted")) or source_candidate.apiListingExtractionAttempted
+        api_listing_metrics["candidateCount"] = int(api_listing_metrics.get("candidateCount", 0)) + len(api_listing_candidates) + len(embedded_state_candidates)
+        api_listing_metrics["recordsScanned"] = int(api_listing_metrics.get("recordsScanned", 0)) + api_listing_records_scanned
+        api_listing_metrics["recordsRejected"] = int(api_listing_metrics.get("recordsRejected", 0)) + api_listing_records_rejected
+        api_listing_metrics["sourcesScanned"] = int(api_listing_metrics.get("sourcesScanned", 0)) + api_listing_sources_scanned
+        api_listing_metrics["strongSourcesScanned"] = int(api_listing_metrics.get("strongSourcesScanned", 0)) + api_listing_strong_sources_scanned
+        api_listing_metrics["embeddedStateCandidateCount"] = int(api_listing_metrics.get("embeddedStateCandidateCount", 0)) + len(embedded_state_candidates)
+        api_listing_metrics["capturedApiCandidateCount"] = int(api_listing_metrics.get("capturedApiCandidateCount", 0)) + len(api_listing_candidates)
+        api_listing_metrics["listingStateCandidateCount"] = int(api_listing_metrics.get("listingStateCandidateCount", 0)) + len(embedded_state_candidates)
+        api_listing_metrics["elapsedMs"] = int(api_listing_metrics.get("elapsedMs", 0)) + api_listing_elapsed_ms
+
         broad_links = await collect_all_internal_links_for_classification(
             page=page,
             seed_url=source_candidate.url,
@@ -6556,8 +7252,10 @@ async def analyse_source_page_for_candidates(
         source_candidate.analysed = True
         source_candidate.discoveredProgrammeCandidateCount = len(programme_candidates)
         source_candidate.discoveredAnchorCandidateCount = candidate_stats.get("fromAnchors", 0)
-        source_candidate.discoveredApiCandidateCount = candidate_stats.get("fromApis", 0)
+        source_candidate.discoveredApiCandidateCount = candidate_stats.get("fromApis", 0) + len(api_listing_candidates)
         source_candidate.discoveryMode = source_discovery_mode
+        if source_discovery_mode == "api_driven_listing_candidates_not_extracted" and programme_candidates:
+            source_candidate.discoveryMode = "api_listing_programme_candidates_extracted"
         source_candidate.warnings = source_warnings[:20]
 
         if len(programme_candidates) > 0:
@@ -6591,6 +7289,8 @@ async def expand_next_source_candidates_once(
     request: CrawlRequest,
     warnings: list[str],
     runtime: Optional[CrawlRuntimeBudget] = None,
+    debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
+    api_listing_metrics: Optional[dict] = None,
 ) -> tuple[
     list[CrawlSourcePageCandidate],
     list[CrawlProgrammeCandidate],
@@ -6654,6 +7354,8 @@ async def expand_next_source_candidates_once(
             source_candidate=source_candidate,
             seed_url=seed_url,
             warnings=warnings,
+            debug_api_listing_candidates=debug_api_listing_candidates,
+            api_listing_metrics=api_listing_metrics,
         )
 
         already_analysed_urls.add(norm)
@@ -6682,6 +7384,8 @@ async def run_source_discovery(
     request: CrawlRequest,
     warnings: list[str],
     runtime: Optional[CrawlRuntimeBudget] = None,
+    debug_api_listing_candidates: Optional[list[CrawlApiListingCandidateDiagnostic]] = None,
+    api_listing_metrics: Optional[dict] = None,
 ) -> tuple[
     CrawlSourceDiscoverySummary,
     list[CrawlSourcePageCandidate],
@@ -6749,6 +7453,8 @@ async def run_source_discovery(
             source_candidate=source,
             seed_url=seed_url,
             warnings=warnings,
+            debug_api_listing_candidates=debug_api_listing_candidates,
+            api_listing_metrics=api_listing_metrics,
         )
         all_discovered_programme_candidates.extend(programme_candidates)
         all_next_source_candidates.extend(next_sources)
@@ -6802,6 +7508,8 @@ async def run_source_discovery(
             request=request,
             warnings=warnings,
             runtime=runtime,
+            debug_api_listing_candidates=debug_api_listing_candidates,
+            api_listing_metrics=api_listing_metrics,
         )
 
         summary.sourceExpansionDepthUsed = 2 if second_wave_sources else 1
@@ -7817,6 +8525,8 @@ async def crawl(request: CrawlRequest):
 
     start_ms = time.time() * 1000
     captured_seed_responses: list[dict] = []
+    debug_api_listing_candidates: list[CrawlApiListingCandidateDiagnostic] = []
+    api_listing_metrics: dict = {}
 
     context = None
     page = None
@@ -7848,10 +8558,13 @@ async def crawl(request: CrawlRequest):
                 if not body or len(body) < 50:
                     return
 
+                parsed_json = safe_parse_json_text(body)
+
                 captured_seed_responses.append({
                     "url": resp_url,
                     "contentType": content_type,
                     "body": body[:MAX_RESPONSE_BODY_CHARS],
+                    "json": parsed_json,
                 })
             except Exception:
                 pass
@@ -7951,6 +8664,67 @@ async def crawl(request: CrawlRequest):
             seed_url=url_str,
         )
 
+        seed_api_listing_candidates: list[CrawlProgrammeCandidate] = []
+        seed_embedded_state_candidates: list[CrawlProgrammeCandidate] = []
+        seed_api_listing_start_ms = time.time() * 1000
+
+        for cap in captured_seed_responses:
+            body = cap.get("body") or ""
+            resp_url = cap.get("url") or url_str
+            content_type = cap.get("contentType") or ""
+            json_obj = cap.get("json")
+            if json_obj is None:
+                json_obj = safe_parse_json_text(body)
+            if json_obj is None:
+                continue
+
+            api_listing_metrics["sourcesScanned"] = int(api_listing_metrics.get("sourcesScanned", 0)) + 1
+            try:
+                _score_val, has_strong = score_captured_body(resp_url, body, content_type)
+            except Exception:
+                has_strong = False
+            if has_strong:
+                api_listing_metrics["strongSourcesScanned"] = int(api_listing_metrics.get("strongSourcesScanned", 0)) + 1
+
+            extracted, scanned, rejected = extract_programme_candidates_from_api_json(
+                json_obj=json_obj,
+                source_url=resp_url,
+                seed_url=url_str,
+                debug_api_listing_candidates=debug_api_listing_candidates,
+            )
+            seed_api_listing_candidates.extend(extracted)
+            api_listing_metrics["recordsScanned"] = int(api_listing_metrics.get("recordsScanned", 0)) + scanned
+            api_listing_metrics["recordsRejected"] = int(api_listing_metrics.get("recordsRejected", 0)) + rejected
+
+        try:
+            seed_embedded_objects = await collect_embedded_state_objects_for_api_listing(page)
+        except Exception:
+            seed_embedded_objects = []
+
+        for obj in seed_embedded_objects:
+            extracted, scanned, rejected = extract_programme_candidates_from_api_json(
+                json_obj=obj,
+                source_url=url_str,
+                seed_url=url_str,
+                debug_api_listing_candidates=debug_api_listing_candidates,
+            )
+            seed_embedded_state_candidates.extend(extracted)
+            api_listing_metrics["recordsScanned"] = int(api_listing_metrics.get("recordsScanned", 0)) + scanned
+            api_listing_metrics["recordsRejected"] = int(api_listing_metrics.get("recordsRejected", 0)) + rejected
+
+        if seed_api_listing_candidates or seed_embedded_state_candidates:
+            programme_candidates.extend(seed_api_listing_candidates)
+            programme_candidates.extend(seed_embedded_state_candidates)
+            programme_candidates, seed_api_listing_removed = deduplicate_programme_candidates(programme_candidates)
+            candidate_stats["dedupedRemoved"] = candidate_stats.get("dedupedRemoved", 0) + seed_api_listing_removed
+
+        api_listing_metrics["attempted"] = bool(api_listing_metrics.get("attempted")) or bool(captured_seed_responses or seed_embedded_objects)
+        api_listing_metrics["candidateCount"] = int(api_listing_metrics.get("candidateCount", 0)) + len(seed_api_listing_candidates) + len(seed_embedded_state_candidates)
+        api_listing_metrics["embeddedStateCandidateCount"] = int(api_listing_metrics.get("embeddedStateCandidateCount", 0)) + len(seed_embedded_state_candidates)
+        api_listing_metrics["capturedApiCandidateCount"] = int(api_listing_metrics.get("capturedApiCandidateCount", 0)) + len(seed_api_listing_candidates)
+        api_listing_metrics["listingStateCandidateCount"] = int(api_listing_metrics.get("listingStateCandidateCount", 0)) + len(seed_embedded_state_candidates)
+        api_listing_metrics["elapsedMs"] = int(api_listing_metrics.get("elapsedMs", 0)) + int(time.time() * 1000 - seed_api_listing_start_ms)
+
         discovery_mode = classify_crawl_discovery_mode(
             root_page_type=root_page_type,
             filtered_links=filtered_links,
@@ -8017,6 +8791,8 @@ async def crawl(request: CrawlRequest):
                         request=request,
                         warnings=warnings,
                         runtime=runtime,
+                        debug_api_listing_candidates=debug_api_listing_candidates,
+                        api_listing_metrics=api_listing_metrics,
                     )
 
                     diagnostics.sourceDiscoveryEnabled = True
@@ -8198,6 +8974,16 @@ async def crawl(request: CrawlRequest):
         diagnostics.programmeCandidatesWithSuspiciousUrls = candidate_quality_summary.suspiciousUrls
         diagnostics.programmeCandidatesReadyForPhase2 = candidate_quality_summary.readyForPhase2
         diagnostics.programmeCandidatesNeedingReview = candidate_quality_summary.needsReview
+        diagnostics.apiListingCandidateExtractionAttempted = bool(api_listing_metrics.get("attempted")) or bool(debug_api_listing_candidates)
+        diagnostics.apiListingCandidateCount = int(api_listing_metrics.get("candidateCount", 0))
+        diagnostics.apiListingRecordsScanned = int(api_listing_metrics.get("recordsScanned", 0))
+        diagnostics.apiListingRecordsRejected = int(api_listing_metrics.get("recordsRejected", 0))
+        diagnostics.apiListingSourcesScanned = int(api_listing_metrics.get("sourcesScanned", 0))
+        diagnostics.apiListingStrongSourcesScanned = int(api_listing_metrics.get("strongSourcesScanned", 0))
+        diagnostics.embeddedStateCandidateCount = int(api_listing_metrics.get("embeddedStateCandidateCount", 0))
+        diagnostics.capturedApiCandidateCount = int(api_listing_metrics.get("capturedApiCandidateCount", 0))
+        diagnostics.listingStateCandidateCount = int(api_listing_metrics.get("listingStateCandidateCount", 0))
+        diagnostics.apiListingCandidateExtractionMs = int(api_listing_metrics.get("elapsedMs", 0))
 
         detail_summary = None
         detail_diagnostics: list[CrawlDetailExtractionDiagnostic] = []
@@ -8447,6 +9233,7 @@ async def crawl(request: CrawlRequest):
         response_support_source_candidates = debug_support_source_candidates[:200]
         response_programme_candidates = programme_candidates
         response_detail_diagnostics = detail_diagnostics
+        response_api_listing_candidates = debug_api_listing_candidates[:100]
 
         if request.compact_debug_on_partial:
             (
@@ -8456,6 +9243,7 @@ async def crawl(request: CrawlRequest):
                 response_support_source_candidates,
                 response_programme_candidates,
                 response_detail_diagnostics,
+                response_api_listing_candidates,
             ) = compact_debug_arrays_for_partial_response(
                 diagnostics=diagnostics,
                 debug_rejected_links=response_rejected_links,
@@ -8464,6 +9252,7 @@ async def crawl(request: CrawlRequest):
                 debug_support_source_candidates=response_support_source_candidates,
                 debug_programme_candidates=response_programme_candidates,
                 debug_detail_extractions=response_detail_diagnostics,
+                debug_api_listing_candidates=response_api_listing_candidates,
             )
 
         return CrawlResponse(
@@ -8493,6 +9282,7 @@ async def crawl(request: CrawlRequest):
             debugProgrammeCandidateQuality=candidate_quality_summary,
             debugDetailExtraction=detail_summary,
             debugDetailExtractions=response_detail_diagnostics,
+            debugApiListingCandidates=response_api_listing_candidates,
             debugSourceDiscovery=debug_source_discovery,
             debugSourcePageCandidates=response_source_page_candidates,
             debugNextSourceCandidates=response_next_source_candidates,
