@@ -513,7 +513,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.5",
+    version="4.1.6",
     lifespan=lifespan,
 )
 
@@ -700,6 +700,22 @@ class CrawlRequest(BaseModel):
         le=200,
         description="Maximum number of seed-page internal links to score as possible source pages.",
     )
+    expand_next_sources: bool = Field(
+        default=True,
+        description="If true and source discovery finds no programme candidates, analyse a bounded second wave of next-source pages.",
+    )
+    max_source_expansion_pages: int = Field(
+        default=6,
+        ge=0,
+        le=12,
+        description="Maximum number of second-hop next-source pages to analyse.",
+    )
+    max_total_source_pages: int = Field(
+        default=12,
+        ge=1,
+        le=20,
+        description="Maximum total source/next-source pages analysed across all source discovery waves.",
+    )
 
 
 class CrawlSearchFormDiagnostic(BaseModel):
@@ -821,6 +837,7 @@ class CrawlSourcePageCandidate(BaseModel):
     discoveredApiCandidateCount: int = 0
     discoveryMode: str = ""
     warnings: List[str] = Field(default_factory=list)
+    analysisWave: int = 0
 
 
 class CrawlSourceDiscoverySummary(BaseModel):
@@ -832,6 +849,12 @@ class CrawlSourceDiscoverySummary(BaseModel):
     bestSourceUrl: str = ""
     bestSourceScore: int = 0
     bestSourceProgrammeCandidateCount: int = 0
+    sourceExpansionEnabled: bool = False
+    sourceExpansionDepthUsed: int = 0
+    secondWaveSourcePagesAnalysed: int = 0
+    secondWaveBestSourceUrl: str = ""
+    secondWaveBestCandidateCount: int = 0
+    totalAnalysedSourcePages: int = 0
 
 
 class CrawlDiagnostics(BaseModel):
@@ -866,6 +889,12 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromDiscoveredSources: int = 0
     nextSourceCandidatesFromDiscoveredSources: int = 0
     supportCandidatesFromDiscoveredSources: int = 0
+    sourceExpansionEnabled: bool = False
+    sourceExpansionDepthUsed: int = 0
+    secondWaveSourcePagesAnalysed: int = 0
+    secondWaveSourcePagesWithCandidates: int = 0
+    programmeCandidatesFromSecondWave: int = 0
+    nextSourceCandidatesAfterExpansion: int = 0
     totalSeedRenderTimeMs: int = 0
 
 
@@ -4897,6 +4926,156 @@ def dedupe_support_source_candidates(
     return result
 
 
+def source_kind_priority(kind: str, url: str = "") -> int:
+    joined = f"{kind or ''} {url or ''}".lower()
+
+    if "search" in joined or "finder" in joined or "catalog" in joined or "catalogue" in joined:
+        return 100
+    if "course" in joined or "programme" in joined or "program" in joined:
+        return 90
+    if re.search(r"/subjects?/?$", url, re.IGNORECASE) or re.search(r"/study/subjects?/?$", url, re.IGNORECASE):
+        return 85
+    if re.search(r"/subjects?/[^?#]+/?$", url, re.IGNORECASE) or re.search(r"/study/subjects?/[^?#]+/?$", url, re.IGNORECASE):
+        return 80
+    if "undergraduate" in joined or "postgraduate" in joined:
+        return 70
+    if "faculty" in joined or "school" in joined or "department" in joined:
+        return 60
+    if "study" in joined:
+        return 50
+    return 10
+
+
+def score_next_source_for_expansion(
+    candidate: CrawlNextSourceCandidate,
+    seed_url: str,
+    already_analysed_urls: set[str],
+) -> tuple[int, list[str]]:
+    """
+    Score a next-source candidate for second-hop expansion.
+
+    This is source expansion scoring, not programme candidate scoring.
+    """
+    del seed_url
+
+    score = int(candidate.score or 0)
+    reasons = list(candidate.reasons or [])
+
+    url = candidate.url or ""
+    text = candidate.text or ""
+    source_kind = (candidate.sourceKind or "").lower()
+    joined = f"{text} {url}".lower()
+    norm_url = normalise_crawl_url(url)
+
+    if not url:
+        return 0, ["missing URL"]
+
+    if norm_url in already_analysed_urls:
+        return 0, ["already analysed"]
+
+    try:
+        candidate_kind, _classified_route_kind, classified_reasons = classify_route_kind(
+            text=text,
+            url=url,
+            raw={},
+            source="next_source",
+        )
+    except Exception:
+        candidate_kind = "unknown"
+        classified_reasons = []
+
+    if candidate_kind in {"reject", "support_enrichment", "programme_detail", "programme_record_api"}:
+        return 0, [f"not expandable candidateKind={candidate_kind}"] + classified_reasons
+
+    reasons.extend(classified_reasons)
+
+    if "search" in source_kind or "search" in joined or "finder" in joined or "catalog" in joined or "catalogue" in joined:
+        score += 35
+        reasons.append("high priority search/catalogue source")
+
+    if "subject" in source_kind or "/subjects" in joined or "/study/subjects" in joined:
+        score += 25
+        reasons.append("subject source likely leads to programme-bearing pages")
+
+    if "undergraduate" in joined or "postgraduate" in joined:
+        score += 20
+        reasons.append("level source may expose programme listings")
+
+    if re.search(r"/courses?/?$|/programmes?/?$|/programs?/?$|find-a-course|course-finder|course-search", url, re.IGNORECASE):
+        score += 35
+        reasons.append("course/programme listing route")
+
+    if "faculty" in source_kind or "school" in source_kind or "department" in source_kind:
+        score += 10
+        reasons.append("faculty/school source")
+
+    try:
+        parsed = urlparse(url)
+        segments = [s for s in parsed.path.split("/") if s]
+        if 1 <= len(segments) <= 3:
+            score += 10
+            reasons.append("shallow expandable path")
+        elif len(segments) > 5:
+            score -= 20
+            reasons.append("deep path less likely as broad source")
+    except Exception:
+        pass
+
+    if re.search(
+        r"/(about|news|blog|events|contact|privacy|terms|cookies|student-life|student-support|accommodation|visit-us|open-days|fees|funding|scholarships?|international-students|countries|alumni|jobs|careers)",
+        url,
+        re.IGNORECASE,
+    ):
+        score -= 50
+        reasons.append("support/institutional route not suitable for expansion")
+
+    score = max(0, min(100, score))
+    return score, list(dict.fromkeys(reasons))[:20]
+
+
+def rank_next_sources_for_expansion(
+    candidates: list[CrawlNextSourceCandidate],
+    seed_url: str,
+    already_analysed_urls: set[str],
+    limit: int,
+) -> list[CrawlNextSourceCandidate]:
+    """
+    Rank next-source candidates for controlled second-hop expansion.
+    """
+    ranked: list[CrawlNextSourceCandidate] = []
+
+    for cand in candidates:
+        score, reasons = score_next_source_for_expansion(
+            candidate=cand,
+            seed_url=seed_url,
+            already_analysed_urls=already_analysed_urls,
+        )
+
+        if score <= 0:
+            continue
+
+        updated = CrawlNextSourceCandidate(
+            url=cand.url,
+            text=cand.text,
+            sourceKind=cand.sourceKind,
+            score=score,
+            reasons=reasons,
+            sourceUrl=cand.sourceUrl,
+            discoveredFrom=cand.discoveredFrom,
+        )
+        ranked.append(updated)
+
+    ranked = dedupe_next_source_candidates(ranked)
+    ranked.sort(
+        key=lambda c: (
+            source_kind_priority(c.sourceKind, c.url),
+            c.score,
+        ),
+        reverse=True,
+    )
+    return ranked[:limit]
+
+
 async def analyse_source_page_for_candidates(
     browser_context,
     source_candidate: CrawlSourcePageCandidate,
@@ -4925,6 +5104,8 @@ async def analyse_source_page_for_candidates(
 
     try:
         page = await browser_context.new_page()
+        if not source_candidate.analysisWave:
+            source_candidate.analysisWave = 1
 
         await page.route(
             "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,otf,mp4,mp3,pdf}",
@@ -5108,6 +5289,88 @@ async def analyse_source_page_for_candidates(
                 pass
 
 
+async def expand_next_source_candidates_once(
+    context,
+    seed_url: str,
+    next_source_candidates: list[CrawlNextSourceCandidate],
+    already_analysed_urls: set[str],
+    request: CrawlRequest,
+    warnings: list[str],
+) -> tuple[
+    list[CrawlSourcePageCandidate],
+    list[CrawlProgrammeCandidate],
+    list[CrawlNextSourceCandidate],
+    list[CrawlSupportSourceCandidate],
+]:
+    """
+    Controlled one-time second-hop expansion.
+
+    This is still not Phase 2. It does not extract final programme fields and
+    does not call OpenRouter.
+    """
+    analysed_source_pages: list[CrawlSourcePageCandidate] = []
+    discovered_programme_candidates: list[CrawlProgrammeCandidate] = []
+    discovered_next_sources: list[CrawlNextSourceCandidate] = []
+    discovered_support_sources: list[CrawlSupportSourceCandidate] = []
+
+    remaining_budget = max(0, int(request.max_total_source_pages) - len(already_analysed_urls))
+    expansion_limit = min(
+        int(request.max_source_expansion_pages),
+        remaining_budget,
+    )
+
+    if expansion_limit <= 0:
+        warnings.append("Second-hop source expansion skipped because source analysis budget was exhausted.")
+        return analysed_source_pages, discovered_programme_candidates, discovered_next_sources, discovered_support_sources
+
+    ranked = rank_next_sources_for_expansion(
+        candidates=next_source_candidates,
+        seed_url=seed_url,
+        already_analysed_urls=already_analysed_urls,
+        limit=expansion_limit,
+    )
+
+    for nxt in ranked:
+        norm = normalise_crawl_url(nxt.url)
+        if norm in already_analysed_urls:
+            continue
+
+        source_candidate = CrawlSourcePageCandidate(
+            url=nxt.url,
+            text=nxt.text,
+            pageTypeHint="next_source_expansion",
+            sourceKind=nxt.sourceKind,
+            score=nxt.score,
+            reasons=nxt.reasons + ["selected for second-hop expansion"],
+            analysed=False,
+            analysisWave=2,
+        )
+
+        analysed_source, programmes, next_sources, support_sources = await analyse_source_page_for_candidates(
+            browser_context=context,
+            source_candidate=source_candidate,
+            seed_url=seed_url,
+            warnings=warnings,
+        )
+
+        already_analysed_urls.add(norm)
+
+        analysed_source_pages.append(analysed_source)
+        discovered_programme_candidates.extend(programmes)
+        discovered_next_sources.extend(next_sources)
+        discovered_support_sources.extend(support_sources)
+
+    discovered_next_sources = dedupe_next_source_candidates(discovered_next_sources)
+    discovered_support_sources = dedupe_support_source_candidates(discovered_support_sources)
+
+    return (
+        analysed_source_pages,
+        discovered_programme_candidates,
+        discovered_next_sources,
+        discovered_support_sources,
+    )
+
+
 async def run_source_discovery(
     context,
     seed_page,
@@ -5135,6 +5398,7 @@ async def run_source_discovery(
         enabled=True,
         seedProgrammeCandidateCount=len(existing_seed_candidates),
         seedLooksProgrammeBearing=len(existing_seed_candidates) >= 3,
+        sourceExpansionEnabled=bool(getattr(request, "expand_next_sources", True)),
     )
 
     if request.source_discovery_depth <= 0:
@@ -5166,6 +5430,7 @@ async def run_source_discovery(
     all_support_source_candidates: list[CrawlSupportSourceCandidate] = []
 
     for source in to_analyse:
+        source.analysisWave = 1
         analysed_source, programme_candidates, next_sources, support_sources = await analyse_source_page_for_candidates(
             browser_context=context,
             source_candidate=source,
@@ -5182,6 +5447,69 @@ async def run_source_discovery(
                 break
 
     summary.sourcePagesAnalysed = len(to_analyse)
+
+    source_candidates.sort(
+        key=lambda s: (s.discoveredProgrammeCandidateCount, s.score),
+        reverse=True,
+    )
+
+    all_next_source_candidates = dedupe_next_source_candidates(all_next_source_candidates)
+    all_support_source_candidates = dedupe_support_source_candidates(all_support_source_candidates)
+
+    already_analysed_urls = {normalise_crawl_url(seed_url)}
+    for s in source_candidates:
+        if s.analysed:
+            already_analysed_urls.add(normalise_crawl_url(s.url))
+
+    should_expand_second_wave = (
+        bool(getattr(request, "expand_next_sources", True))
+        and getattr(request, "source_discovery_depth", 1) >= 1
+        and len(all_next_source_candidates) > 0
+        and len(all_discovered_programme_candidates) == 0
+        and len(existing_seed_candidates) == 0
+    )
+
+    if should_expand_second_wave:
+        summary.sourceExpansionEnabled = True
+
+        (
+            second_wave_sources,
+            second_wave_programmes,
+            second_wave_next_sources,
+            second_wave_support_sources,
+        ) = await expand_next_source_candidates_once(
+            context=context,
+            seed_url=seed_url,
+            next_source_candidates=all_next_source_candidates,
+            already_analysed_urls=already_analysed_urls,
+            request=request,
+            warnings=warnings,
+        )
+
+        summary.sourceExpansionDepthUsed = 2 if second_wave_sources else 1
+        summary.secondWaveSourcePagesAnalysed = len(second_wave_sources)
+        summary.totalAnalysedSourcePages = summary.sourcePagesAnalysed + len(second_wave_sources)
+
+        all_discovered_programme_candidates.extend(second_wave_programmes)
+        all_next_source_candidates.extend(second_wave_next_sources)
+        all_support_source_candidates.extend(second_wave_support_sources)
+        source_candidates.extend(second_wave_sources)
+
+        if second_wave_sources:
+            best_second = max(
+                second_wave_sources,
+                key=lambda s: (s.discoveredProgrammeCandidateCount, s.score),
+            )
+            summary.secondWaveBestSourceUrl = best_second.url
+            summary.secondWaveBestCandidateCount = best_second.discoveredProgrammeCandidateCount
+    else:
+        summary.sourceExpansionEnabled = bool(getattr(request, "expand_next_sources", True))
+        summary.sourceExpansionDepthUsed = 1 if summary.sourcePagesAnalysed else 0
+        summary.totalAnalysedSourcePages = summary.sourcePagesAnalysed
+
+    all_discovered_programme_candidates, _removed = deduplicate_programme_candidates(all_discovered_programme_candidates)
+    all_next_source_candidates = dedupe_next_source_candidates(all_next_source_candidates)
+    all_support_source_candidates = dedupe_support_source_candidates(all_support_source_candidates)
 
     pages_with_candidates = [
         s for s in source_candidates
@@ -5202,9 +5530,6 @@ async def run_source_discovery(
         key=lambda s: (s.discoveredProgrammeCandidateCount, s.score),
         reverse=True,
     )
-
-    all_next_source_candidates = dedupe_next_source_candidates(all_next_source_candidates)
-    all_support_source_candidates = dedupe_support_source_candidates(all_support_source_candidates)
 
     return (
         summary,
@@ -6188,7 +6513,7 @@ async def crawl(request: CrawlRequest):
             status_code=400,
             detail=(
                 "Full depth-1 extraction is not implemented yet. "
-                "Set debug=true to run discovery diagnostics, source-page discovery, and programme candidate discovery only."
+                "Set debug=true to run discovery diagnostics, source-page discovery, controlled source expansion, and programme candidate discovery only."
             ),
         )
 
@@ -6404,6 +6729,26 @@ async def crawl(request: CrawlRequest):
                     if debug_source_discovery
                     else 0
                 )
+                diagnostics.sourceExpansionEnabled = (
+                    debug_source_discovery.sourceExpansionEnabled
+                    if debug_source_discovery
+                    else False
+                )
+                diagnostics.sourceExpansionDepthUsed = (
+                    debug_source_discovery.sourceExpansionDepthUsed
+                    if debug_source_discovery
+                    else 0
+                )
+                diagnostics.secondWaveSourcePagesAnalysed = (
+                    debug_source_discovery.secondWaveSourcePagesAnalysed
+                    if debug_source_discovery
+                    else 0
+                )
+                diagnostics.sourcePagesAnalysed = (
+                    debug_source_discovery.totalAnalysedSourcePages
+                    if debug_source_discovery and debug_source_discovery.totalAnalysedSourcePages
+                    else diagnostics.sourcePagesAnalysed
+                )
 
                 seed_broad_links = await collect_all_internal_links_for_classification(
                     page=page,
@@ -6472,6 +6817,22 @@ async def crawl(request: CrawlRequest):
                 diagnostics.supportSourceCandidateCount = len(debug_support_source_candidates)
                 diagnostics.nextSourceCandidatesFromDiscoveredSources = len(source_discovered_next_sources)
                 diagnostics.supportCandidatesFromDiscoveredSources = len(source_discovered_support_sources)
+                diagnostics.secondWaveSourcePagesWithCandidates = len([
+                    s for s in debug_source_page_candidates
+                    if s.analysed
+                    and s.analysisWave == 2
+                    and s.discoveredProgrammeCandidateCount > 0
+                ])
+                second_wave_source_urls = {
+                    normalise_crawl_url(s.url)
+                    for s in debug_source_page_candidates
+                    if s.analysed and s.analysisWave == 2
+                }
+                diagnostics.programmeCandidatesFromSecondWave = len([
+                    c for c in source_discovered_programme_candidates
+                    if normalise_crawl_url(getattr(c, "sourceUrl", "")) in second_wave_source_urls
+                ])
+                diagnostics.nextSourceCandidatesAfterExpansion = len(debug_next_source_candidates)
 
                 if diagnostics.programmeCandidateCount == 0 and diagnostics.nextSourceCandidateCount > 0:
                     diagnostics.discoveryMode = "source_pages_discovered_no_programme_candidates"
@@ -6586,6 +6947,27 @@ async def crawl(request: CrawlRequest):
         if request.discover_sources and diagnostics.programmeCandidatesFromDiscoveredSources > 0:
             warnings.append(
                 f"Merged {diagnostics.programmeCandidatesFromDiscoveredSources} true programme candidates from analysed source pages."
+            )
+
+        if request.discover_sources and request.expand_next_sources and diagnostics.sourceExpansionDepthUsed >= 2:
+            warnings.append(
+                f"Controlled second-hop source expansion analysed {diagnostics.secondWaveSourcePagesAnalysed} next-source pages."
+            )
+
+        if diagnostics.programmeCandidatesFromSecondWave > 0:
+            warnings.append(
+                f"Second-hop source expansion found {diagnostics.programmeCandidatesFromSecondWave} true programme candidates."
+            )
+
+        if (
+            request.discover_sources
+            and request.expand_next_sources
+            and diagnostics.programmeCandidateCount == 0
+            and diagnostics.nextSourceCandidateCount > 0
+        ):
+            warnings.append(
+                "No true programme candidates found after controlled source expansion. "
+                "Future phases may need sitemap discovery, search-form submission, or deeper source expansion."
             )
 
         return CrawlResponse(
