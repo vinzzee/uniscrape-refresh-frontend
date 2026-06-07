@@ -513,7 +513,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.7",
+    version="4.2.0",
     lifespan=lifespan,
 )
 
@@ -716,6 +716,26 @@ class CrawlRequest(BaseModel):
         le=20,
         description="Maximum total source/next-source pages analysed across all source discovery waves.",
     )
+    extract_details: bool = Field(
+        default=False,
+        description="If true, run capped Phase 2 detail-page rendering and model extraction for ready programme candidates.",
+    )
+    max_detail_pages: int = Field(
+        default=5,
+        ge=1,
+        le=25,
+        description="Maximum number of ready programme detail candidates to render/extract in Phase 2.",
+    )
+    detail_delay_ms: int = Field(
+        default=750,
+        ge=0,
+        le=5000,
+        description="Delay between detail-page extraction requests.",
+    )
+    include_detail_markdown_debug: bool = Field(
+        default=False,
+        description="If true, include truncated markdown previews for each detail page in debug output.",
+    )
 
 
 class CrawlSearchFormDiagnostic(BaseModel):
@@ -897,6 +917,15 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesWithSuspiciousUrls: int = 0
     programmeCandidatesReadyForPhase2: int = 0
     programmeCandidatesNeedingReview: int = 0
+    detailExtractionEnabled: bool = False
+    detailReadyCandidatesAvailable: int = 0
+    detailPagesSelected: int = 0
+    detailPagesAttempted: int = 0
+    detailPagesExtracted: int = 0
+    detailPagesSkipped: int = 0
+    detailPagesFailed: int = 0
+    detailTotalRenderTimeMs: int = 0
+    detailTotalMarkdownChars: int = 0
     sourceDiscoveryEnabled: bool = False
     sourceLinksScored: int = 0
     sourcePagesAnalysed: int = 0
@@ -936,6 +965,38 @@ class CrawlProgrammeCandidateQualitySummary(BaseModel):
     examplesNeedingReview: List[dict] = Field(default_factory=list)
 
 
+class CrawlDetailExtractionDiagnostic(BaseModel):
+    candidateName: str = ""
+    candidateUrl: str = ""
+    resolvedUrl: str = ""
+    source: str = ""
+    candidateKind: str = ""
+    routeKind: str = ""
+    status: str = ""
+    httpStatus: int = 0
+    renderTimeMs: int = 0
+    markdownChars: int = 0
+    markdownPreview: str = ""
+    modelUsed: str = ""
+    extractedProgrammeCount: int = 0
+    extractedProgrammeName: str = ""
+    warnings: List[str] = Field(default_factory=list)
+    error: str = ""
+
+
+class CrawlDetailExtractionSummary(BaseModel):
+    enabled: bool = False
+    attempted: int = 0
+    extracted: int = 0
+    skipped: int = 0
+    failed: int = 0
+    maxDetailPages: int = 0
+    readyCandidatesAvailable: int = 0
+    detailPagesSelected: int = 0
+    totalDetailRenderTimeMs: int = 0
+    totalMarkdownChars: int = 0
+
+
 class CrawlResponse(BaseModel):
     seedUrl: str = ""
     programmes: List[ExtractedProgram] = Field(default_factory=list)
@@ -957,6 +1018,8 @@ class CrawlResponse(BaseModel):
     debugProgrammeTextBlocks: List[CrawlProgrammeTextBlockDiagnostic] = Field(default_factory=list)
     debugProgrammeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
     debugProgrammeCandidateQuality: Optional[CrawlProgrammeCandidateQualitySummary] = None
+    debugDetailExtraction: Optional[CrawlDetailExtractionSummary] = None
+    debugDetailExtractions: List[CrawlDetailExtractionDiagnostic] = Field(default_factory=list)
     debugSourceDiscovery: Optional[CrawlSourceDiscoverySummary] = None
     debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
     debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
@@ -2336,7 +2399,13 @@ Every object must contain exactly the required schema keys.
 Every object must use the exact required key order.
 The response must be parseable by Python json.loads()."""
 
-async def call_openrouter(markdown: str, source_url: str, page_type: str = "unknown") -> list[dict]:
+async def call_openrouter(
+    markdown: str,
+    source_url: str,
+    page_type: str = "unknown",
+    instruction_prefix: str = "",
+    max_programmes: Optional[int] = None,
+) -> list[dict]:
     """
     Send extraction markdown to OpenRouter and return a parsed program list.
     Handles raw JSON arrays, fenced ```json blocks, and extra text around JSON.
@@ -2345,6 +2414,17 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
         raise ValueError("OPENROUTER_API_KEY environment variable is not set.")
 
     system_prompt = build_extraction_system_prompt(source_url)
+
+    user_prefix = str(instruction_prefix or "").strip()
+    if max_programmes is not None:
+        user_prefix = (
+            user_prefix
+            + f"\n\nReturn at most {int(max_programmes)} programme object(s) from this content."
+        ).strip()
+
+    user_content = f"Detected page type: {page_type}\n\nContent:\n\n{markdown}"
+    if user_prefix:
+        user_content = f"{user_prefix}\n\n{user_content}"
 
     async with httpx.AsyncClient(timeout=180.0) as client:
         response = await client.post(
@@ -2361,10 +2441,7 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
                 "temperature": 0.1,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {
-                        "role": "user",
-                        "content": f"Detected page type: {page_type}\n\nContent:\n\n{markdown}",
-                    },
+                    {"role": "user", "content": user_content},
                 ],
             },
         )
@@ -2433,6 +2510,98 @@ async def call_openrouter(markdown: str, source_url: str, page_type: str = "unkn
         f"Could not parse model response as JSON array. "
         f"Raw response (first 500 chars): {str(raw_text)[:500]}"
     )
+
+
+def extracted_program_field_names() -> set[str]:
+    fields = getattr(ExtractedProgram, "model_fields", None)
+    if isinstance(fields, dict):
+        return set(fields.keys())
+
+    fields = getattr(ExtractedProgram, "__fields__", None)
+    if isinstance(fields, dict):
+        return set(fields.keys())
+
+    return set(getattr(ExtractedProgram, "__annotations__", {}).keys())
+
+
+def validate_extracted_programs(
+    raw_programs: list,
+    max_programmes: Optional[int] = None,
+) -> list[ExtractedProgram]:
+    validated: list[ExtractedProgram] = []
+    seen: set[tuple[str, str]] = set()
+    allowed_fields = extracted_program_field_names()
+
+    for item in raw_programs or []:
+        if not isinstance(item, dict):
+            continue
+
+        name = str(item.get("name", "") or "").strip()
+        if not name:
+            continue
+
+        cleaned = {
+            key: str(value) if value is not None else ""
+            for key, value in item.items()
+            if key in allowed_fields
+        }
+        cleaned.setdefault("name", name)
+
+        try:
+            program = ExtractedProgram(**cleaned)
+        except Exception:
+            continue
+
+        dedupe_key = (program.name.lower().strip(), program.level.lower().strip())
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        validated.append(program)
+
+        if max_programmes is not None and len(validated) >= int(max_programmes):
+            break
+
+    return validated
+
+
+async def run_programme_model_extraction(
+    markdown: str,
+    source_url: str,
+    instruction_prefix: str = "",
+    max_programmes: Optional[int] = None,
+    page_type: str = "unknown",
+) -> tuple[list[ExtractedProgram], str, list[str]]:
+    """
+    Shared model extraction helper used by /extract and capped /crawl Phase 2.
+    """
+    extraction_warnings: list[str] = []
+
+    raw_programs = await call_openrouter(
+        markdown=markdown,
+        source_url=source_url,
+        page_type=page_type,
+        instruction_prefix=instruction_prefix,
+        max_programmes=max_programmes,
+    )
+
+    raw_programs, detail_filter_applied = enforce_single_program_for_detail_page(
+        raw_programs,
+        source_url,
+        markdown,
+        page_type,
+    )
+
+    if detail_filter_applied:
+        extraction_warnings.append(
+            "Detail page returned multiple programmes from the model; kept the best matching programme for the source URL."
+        )
+
+    programmes = validate_extracted_programs(
+        raw_programs,
+        max_programmes=max_programmes,
+    )
+
+    return programmes, OPENROUTER_MODEL, extraction_warnings
 
 # ---------------------------------------------------------------------------
 # Pagination helper
@@ -4031,6 +4200,496 @@ def candidate_is_from_discovered_source(candidate: CrawlProgrammeCandidate, seed
         return normalise_crawl_url(candidate.sourceUrl) != normalise_crawl_url(seed_url)
     except Exception:
         return False
+
+
+def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate) -> bool:
+    """
+    Return True if candidate is safe enough for Phase 2 detail-page rendering.
+    """
+    if not candidate:
+        return False
+
+    candidate_kind = getattr(candidate, "candidateKind", "") or ""
+    quality_flags = list(getattr(candidate, "qualityFlags", []) or [])
+
+    if candidate_kind not in {"programme_detail", "programme_record_api"}:
+        return False
+
+    blocking_flags = {
+        "subject_url_leak",
+        "support_url_leak",
+        "media_url_leak",
+        "news_url_leak",
+        "irrelevant_url_leak",
+        "redirect_like_url_without_resolved_target",
+        "quality_check_failed",
+    }
+
+    if any(flag in blocking_flags for flag in quality_flags):
+        return False
+
+    if any(str(flag).startswith("unexpected_candidateKind") for flag in quality_flags):
+        return False
+
+    if any(str(flag).startswith("suspicious_routeKind") for flag in quality_flags):
+        return False
+
+    url = getattr(candidate, "resolvedUrl", "") or getattr(candidate, "url", "")
+
+    if not url:
+        return False
+
+    return True
+
+
+def select_detail_candidates_for_phase2(
+    candidates: list[CrawlProgrammeCandidate],
+    max_detail_pages: int,
+) -> list[CrawlProgrammeCandidate]:
+    """
+    Select a capped list of ready programme candidates for detail-page extraction.
+    """
+    ready = [
+        c for c in candidates
+        if candidate_is_ready_for_detail_extraction(c)
+    ]
+
+    def priority(c: CrawlProgrammeCandidate) -> tuple[int, int]:
+        candidate_kind = getattr(c, "candidateKind", "") or ""
+        url_kind = getattr(c, "urlKind", "") or ""
+        url = (getattr(c, "resolvedUrl", "") or getattr(c, "url", "") or "").lower()
+
+        score = 0
+
+        if candidate_kind == "programme_detail":
+            score += 50
+
+        if candidate_kind == "programme_record_api":
+            score += 35
+
+        if url_kind == "direct":
+            score += 20
+
+        if url_kind == "redirect_wrapper":
+            score += 10
+
+        if "/courses/" in url or "/course/" in url:
+            score += 20
+
+        if "/programmes/" in url or "/programs/" in url:
+            score += 15
+
+        return (score, int(getattr(c, "confidence", 0) or 0))
+
+    ready.sort(key=priority, reverse=True)
+    return ready[:max_detail_pages]
+
+
+async def render_programme_detail_page_for_markdown(
+    context,
+    url: str,
+    warnings: list[str],
+) -> tuple[str, int, int, list[str]]:
+    """
+    Render one programme detail page and return HTML.
+
+    Returns:
+        html, http_status, render_time_ms, page_warnings
+    """
+    del warnings
+
+    page_warnings: list[str] = []
+    page = None
+    status_code = 0
+    start = time.time()
+
+    try:
+        page = await context.new_page()
+
+        await page.route(
+            "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,otf,mp4,mp3}",
+            lambda route: route.abort(),
+        )
+
+        response = await page.goto(
+            url,
+            timeout=NAVIGATION_TIMEOUT_MS,
+            wait_until="domcontentloaded",
+        )
+
+        if response:
+            try:
+                status_code = response.status
+            except Exception:
+                status_code = 0
+
+        try:
+            await page.wait_for_load_state(
+                "networkidle",
+                timeout=NETWORK_IDLE_TIMEOUT_MS,
+            )
+        except PlaywrightTimeoutError:
+            page_warnings.append("networkidle timed out on detail page; continuing.")
+
+        try:
+            await dismiss_cookie_banners(page)
+        except Exception as e:
+            page_warnings.append(f"Cookie dismissal skipped/failed: {str(e)[:100]}")
+
+        try:
+            await auto_scroll(page, max_scrolls=10, delay_ms=POST_SCROLL_WAIT_MS)
+        except Exception as e:
+            page_warnings.append(f"Auto-scroll skipped/failed: {str(e)[:100]}")
+
+        try:
+            await click_load_more_buttons(page, max_clicks=3, warnings=page_warnings)
+        except NameError:
+            pass
+        except Exception as e:
+            page_warnings.append(f"Load-more skipped/failed: {str(e)[:100]}")
+
+        try:
+            try:
+                await expand_details_and_tabs(
+                    page,
+                    max_clicks=20,
+                    warnings=page_warnings,
+                    preserve_url=True,
+                )
+            except TypeError:
+                await expand_details_and_tabs(
+                    page,
+                    max_clicks=20,
+                    warnings=page_warnings,
+                )
+        except NameError:
+            pass
+        except Exception as e:
+            page_warnings.append(f"Accordion/tab expansion skipped/failed: {str(e)[:100]}")
+
+        try:
+            await asyncio.sleep(POST_LOAD_WAIT_MS / 1000)
+        except Exception:
+            pass
+
+        html = await page.content()
+        render_ms = int((time.time() - start) * 1000)
+
+        return html, status_code, render_ms, page_warnings
+
+    finally:
+        if page:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+
+def build_detail_markdown_from_html(html: str, url: str) -> str:
+    """
+    Convert rendered programme detail page HTML into markdown for model extraction.
+    """
+    markdown = ""
+    text = text_from_html(html, limit=80_000)
+
+    try:
+        render_response = RenderResponse(
+            url=url,
+            html=html or "",
+            text=text,
+            links=[],
+            programLinks=[],
+            programCards=[],
+            capturedApis=[],
+            stats=RenderStats(
+                htmlLength=len(html or ""),
+                textLength=len(text or ""),
+                linkCount=0,
+                programLinkCount=0,
+                programCardCount=0,
+                capturedApiCount=0,
+                capturedProgramCount=0,
+                paginationPagesFound=0,
+                renderTimeMs=0,
+                finalPageUrl=url,
+            ),
+            warnings=[],
+            source="phase-2 detail render",
+        )
+        markdown = build_extraction_markdown(render_response, url)
+    except Exception:
+        markdown = text or html or ""
+
+    markdown = markdown or ""
+    markdown_before_preparser = markdown
+
+    try:
+        page_type = detect_page_type(markdown_before_preparser, url)
+    except Exception:
+        page_type = infer_url_page_kind(url)
+
+    try:
+        if page_type == "detail" or infer_url_page_kind(url) == "detail":
+            markdown = strip_detail_page_listing_context(markdown_before_preparser)
+        elif page_type == "listing":
+            markdown = preparse_program_blocks(markdown_before_preparser)
+    except Exception:
+        markdown = markdown_before_preparser
+
+    markdown = (markdown or "").strip()
+
+    max_chars = 90_000
+    if len(markdown) > max_chars:
+        markdown = markdown[:max_chars]
+
+    return markdown
+
+
+async def extract_single_programme_from_detail_markdown(
+    markdown: str,
+    url: str,
+    candidate: CrawlProgrammeCandidate,
+    request: CrawlRequest,
+    warnings: list[str],
+) -> tuple[list[ExtractedProgram], str, list[str]]:
+    """
+    Extract one programme record from a programme detail page markdown.
+    """
+    del request, warnings
+
+    extraction_warnings: list[str] = []
+
+    if not markdown or len(markdown) < 100:
+        extraction_warnings.append("Detail markdown too short for reliable extraction.")
+        return [], "", extraction_warnings
+
+    candidate_name = candidate.name or ""
+    candidate_url = candidate.resolvedUrl or candidate.url or url
+
+    detail_instruction = f"""
+You are extracting structured programme data from ONE programme detail page.
+
+Important:
+- This markdown should represent a single programme page.
+- Extract only the main programme represented by this page.
+- Do not invent data.
+- If a field is not present, use an empty string, empty list, or null according to the existing schema.
+- Prefer international applicant information where available.
+- Prefer Year 1 / standard entry requirements over foundation/pathway requirements when both appear.
+- Use the official page URL as sourceUrl if the schema supports it.
+- Candidate name hint: {candidate_name}
+- Candidate URL: {candidate_url}
+"""
+
+    try:
+        page_type = detect_page_type(markdown, candidate_url)
+    except Exception:
+        page_type = "unknown"
+
+    if getattr(candidate, "candidateKind", "") in {"programme_detail", "programme_record_api"}:
+        page_type = "detail"
+
+    programmes, model_used, model_warnings = await run_programme_model_extraction(
+        markdown=markdown,
+        source_url=candidate_url,
+        instruction_prefix=detail_instruction,
+        max_programmes=1,
+        page_type=page_type,
+    )
+    extraction_warnings.extend(model_warnings or [])
+
+    return programmes[:1], model_used, extraction_warnings
+
+
+async def run_capped_detail_extraction(
+    context,
+    candidates: list[CrawlProgrammeCandidate],
+    request: CrawlRequest,
+    warnings: list[str],
+) -> tuple[list[ExtractedProgram], CrawlDetailExtractionSummary, list[CrawlDetailExtractionDiagnostic]]:
+    """
+    Phase 2.0 capped detail-page extraction.
+    """
+    summary = CrawlDetailExtractionSummary(
+        enabled=True,
+        maxDetailPages=int(request.max_detail_pages),
+    )
+
+    selected = select_detail_candidates_for_phase2(
+        candidates=candidates,
+        max_detail_pages=int(request.max_detail_pages),
+    )
+
+    ready_count = len([
+        c for c in candidates
+        if candidate_is_ready_for_detail_extraction(c)
+    ])
+
+    summary.readyCandidatesAvailable = ready_count
+    summary.detailPagesSelected = len(selected)
+
+    diagnostics: list[CrawlDetailExtractionDiagnostic] = []
+    extracted_programmes: list[ExtractedProgram] = []
+
+    no_url_candidates = [
+        c for c in candidates
+        if getattr(c, "candidateKind", "") in {"programme_detail", "programme_record_api"}
+        and not (getattr(c, "resolvedUrl", "") or getattr(c, "url", ""))
+    ]
+    remaining_diagnostic_slots = max(0, int(request.max_detail_pages) - len(selected))
+
+    for candidate in no_url_candidates[:remaining_diagnostic_slots]:
+        diagnostics.append(CrawlDetailExtractionDiagnostic(
+            candidateName=candidate.name or "",
+            candidateUrl=candidate.url or "",
+            resolvedUrl=candidate.resolvedUrl or "",
+            source=candidate.source or "",
+            candidateKind=candidate.candidateKind or "",
+            routeKind=candidate.routeKind or "",
+            status="skipped_no_url",
+            warnings=["Candidate has no URL/resolvedUrl to render."],
+        ))
+        summary.skipped += 1
+
+    if selected and not OPENROUTER_API_KEY:
+        warnings.append("OPENROUTER_API_KEY is not configured; Phase 2 detail model calls will fail.")
+
+    for idx, candidate in enumerate(selected):
+        candidate_url = candidate.url or ""
+        resolved_url = candidate.resolvedUrl or candidate.url or ""
+
+        diag = CrawlDetailExtractionDiagnostic(
+            candidateName=candidate.name or "",
+            candidateUrl=candidate_url,
+            resolvedUrl=resolved_url,
+            source=candidate.source or "",
+            candidateKind=candidate.candidateKind or "",
+            routeKind=candidate.routeKind or "",
+        )
+
+        if not resolved_url:
+            diag.status = "skipped_no_url"
+            diag.warnings.append("Candidate has no URL/resolvedUrl to render.")
+            diagnostics.append(diag)
+            summary.skipped += 1
+            continue
+
+        try:
+            html, http_status, render_ms, page_warnings = await render_programme_detail_page_for_markdown(
+                context=context,
+                url=resolved_url,
+                warnings=warnings,
+            )
+        except Exception as e:
+            diag.status = "render_failed"
+            diag.error = str(e)[:500]
+            diagnostics.append(diag)
+            summary.failed += 1
+            if request.detail_delay_ms and idx < len(selected) - 1:
+                try:
+                    await asyncio.sleep(int(request.detail_delay_ms) / 1000)
+                except Exception:
+                    pass
+            continue
+
+        diag.httpStatus = http_status
+        diag.renderTimeMs = render_ms
+        diag.warnings.extend(page_warnings)
+
+        summary.attempted += 1
+        summary.totalDetailRenderTimeMs += render_ms
+
+        if not html or len(html) < 100:
+            diag.status = "render_failed"
+            diag.error = "Rendered HTML was empty or too short."
+            diagnostics.append(diag)
+            summary.failed += 1
+            continue
+
+        try:
+            markdown = build_detail_markdown_from_html(
+                html=html,
+                url=resolved_url,
+            )
+        except Exception as e:
+            diag.status = "markdown_failed"
+            diag.error = str(e)[:500]
+            diagnostics.append(diag)
+            summary.failed += 1
+            continue
+
+        diag.markdownChars = len(markdown or "")
+        summary.totalMarkdownChars += diag.markdownChars
+
+        if getattr(request, "include_detail_markdown_debug", False):
+            diag.markdownPreview = (markdown or "")[:2500]
+
+        if not markdown or len(markdown) < 100:
+            diag.status = "markdown_failed"
+            diag.error = "Detail markdown was empty or too short."
+            diagnostics.append(diag)
+            summary.failed += 1
+            continue
+
+        try:
+            programmes, model_used, extraction_warnings = await extract_single_programme_from_detail_markdown(
+                markdown=markdown,
+                url=resolved_url,
+                candidate=candidate,
+                request=request,
+                warnings=warnings,
+            )
+        except ValueError as e:
+            error_text = str(e)
+            if "OPENROUTER_API_KEY" in error_text or "OpenRouter" in error_text or "Model returned" in error_text:
+                diag.status = "model_failed"
+            else:
+                diag.status = "parse_failed"
+            diag.error = str(e)[:500]
+            diagnostics.append(diag)
+            summary.failed += 1
+            continue
+        except Exception as e:
+            diag.status = "model_failed"
+            diag.error = str(e)[:500]
+            diagnostics.append(diag)
+            summary.failed += 1
+            continue
+
+        diag.modelUsed = model_used
+        diag.warnings.extend(extraction_warnings or [])
+        diag.extractedProgrammeCount = len(programmes or [])
+
+        if programmes:
+            for program in programmes[:1]:
+                try:
+                    if hasattr(program, "url") and not getattr(program, "url", ""):
+                        setattr(program, "url", resolved_url)
+                except Exception:
+                    pass
+
+                extracted_programmes.append(program)
+
+                try:
+                    diag.extractedProgrammeName = getattr(program, "name", "") or ""
+                except Exception:
+                    diag.extractedProgrammeName = ""
+
+            diag.status = "extracted"
+            summary.extracted += 1
+        else:
+            diag.status = "no_programme_found"
+            summary.failed += 1
+
+        diagnostics.append(diag)
+
+        if request.detail_delay_ms and idx < len(selected) - 1:
+            try:
+                await asyncio.sleep(int(request.detail_delay_ms) / 1000)
+            except Exception:
+                pass
+
+    return extracted_programmes, summary, diagnostics
 
 
 def is_probable_homepage_url(url: str) -> bool:
@@ -6735,56 +7394,21 @@ async def extract(request: ExtractRequest):
             markdownCharsAfterPreparser=markdown_chars_after,
         )
 
+    model_used = OPENROUTER_MODEL
+
     try:
-        raw_programs = await call_openrouter(markdown, url_str, page_type=page_type)
-
-        raw_programs, detail_filter_applied = enforce_single_program_for_detail_page(
-            raw_programs,
-            url_str,
-            markdown,
-            page_type,
+        validated, model_used, model_warnings = await run_programme_model_extraction(
+            markdown=markdown,
+            source_url=url_str,
+            page_type=page_type,
         )
-
-        if detail_filter_applied:
-            warnings.append(
-                "Detail page returned multiple programmes from the model; kept the best matching programme for the source URL."
-            )
-
+        warnings.extend(model_warnings or [])
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"OpenRouter request failed: {str(exc)}")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Model extraction failed: {str(exc)}")
-
-    validated: list[ExtractedProgram] = []
-    seen: set[tuple[str, str]] = set()
-
-    for item in raw_programs:
-        if not isinstance(item, dict):
-            continue
-
-        name = str(item.get("name", "") or "").strip()
-        if not name:
-            continue
-
-        cleaned = {
-            key: str(value) if value is not None else ""
-            for key, value in item.items()
-            if key in ExtractedProgram.model_fields
-        }
-        cleaned.setdefault("name", name)
-
-        try:
-            program = ExtractedProgram(**cleaned)
-        except Exception:
-            continue
-
-        dedupe_key = (program.name.lower().strip(), program.level.lower().strip())
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
-        validated.append(program)
 
     if not validated:
         raise HTTPException(
@@ -6802,7 +7426,7 @@ async def extract(request: ExtractRequest):
         markdown=markdown,
         renderStats=render_data.stats,
         warnings=warnings,
-        modelUsed=OPENROUTER_MODEL,
+        modelUsed=model_used or OPENROUTER_MODEL,
         source="playwright + openrouter",
         debug=False,
         pageType=page_type,
@@ -6820,9 +7444,9 @@ async def crawl(request: CrawlRequest):
     This phase only performs seed-page link discovery and scoring.
 
     It does not:
-    - visit detail pages
-    - call OpenRouter
-    - extract programmes
+    - visit detail pages unless extract_details=true
+    - call OpenRouter unless extract_details=true
+    - extract programmes unless extract_details=true
     - deduplicate programme records
 
     In this phase, request.debug must be true.
@@ -6845,8 +7469,8 @@ async def crawl(request: CrawlRequest):
         raise HTTPException(
             status_code=400,
             detail=(
-                "Full depth-1 extraction is not implemented yet. "
-                "Set debug=true to run discovery diagnostics, source-page discovery, controlled source expansion, candidate quality checks, and programme candidate discovery only."
+                "Full production depth-1 extraction is not implemented yet. "
+                "Set debug=true and extract_details=true to run capped Phase 2 detail-page extraction diagnostics."
             ),
         )
 
@@ -7218,6 +7842,40 @@ async def crawl(request: CrawlRequest):
         diagnostics.programmeCandidatesReadyForPhase2 = candidate_quality_summary.readyForPhase2
         diagnostics.programmeCandidatesNeedingReview = candidate_quality_summary.needsReview
 
+        detail_summary = None
+        detail_diagnostics: list[CrawlDetailExtractionDiagnostic] = []
+        extracted_programmes: list[ExtractedProgram] = []
+
+        if request.extract_details:
+            diagnostics.detailExtractionEnabled = True
+
+            ready_candidates = [
+                c for c in programme_candidates
+                if candidate_is_ready_for_detail_extraction(c)
+            ]
+
+            diagnostics.detailReadyCandidatesAvailable = len(ready_candidates)
+
+            if not ready_candidates:
+                warnings.append(
+                    "Detail extraction requested, but no ready programme candidates were available."
+                )
+
+            extracted_programmes, detail_summary, detail_diagnostics = await run_capped_detail_extraction(
+                context=context,
+                candidates=programme_candidates,
+                request=request,
+                warnings=warnings,
+            )
+
+            diagnostics.detailPagesSelected = detail_summary.detailPagesSelected
+            diagnostics.detailPagesAttempted = detail_summary.attempted
+            diagnostics.detailPagesExtracted = detail_summary.extracted
+            diagnostics.detailPagesSkipped = detail_summary.skipped
+            diagnostics.detailPagesFailed = detail_summary.failed
+            diagnostics.detailTotalRenderTimeMs = detail_summary.totalDetailRenderTimeMs
+            diagnostics.detailTotalMarkdownChars = detail_summary.totalMarkdownChars
+
         if root_page_type == "detail":
             if is_probable_homepage_url(url_str):
                 warnings.append(
@@ -7374,10 +8032,25 @@ async def crawl(request: CrawlRequest):
                     f"{candidate_quality_summary.redirectUrls} programme candidates used redirect wrapper URLs and were annotated with resolvedUrl when possible."
                 )
 
+        if request.extract_details:
+            warnings.append(
+                f"Phase 2 detail extraction was capped at {request.max_detail_pages} programme detail pages."
+            )
+
+            if detail_summary:
+                warnings.append(
+                    f"Phase 2 attempted {detail_summary.attempted} detail pages and extracted {detail_summary.extracted} programme records."
+                )
+
+            if detail_summary and detail_summary.failed > 0:
+                warnings.append(
+                    f"{detail_summary.failed} detail pages failed or produced no programme record. Check debugDetailExtractions."
+                )
+
         return CrawlResponse(
             seedUrl=url_str,
-            programmes=[],
-            programmeCount=0,
+            programmes=extracted_programmes if request.extract_details else [],
+            programmeCount=len(extracted_programmes) if request.extract_details else 0,
             diagnostics=diagnostics,
             warnings=warnings,
             modelUsed=OPENROUTER_MODEL,
@@ -7393,6 +8066,8 @@ async def crawl(request: CrawlRequest):
             debugProgrammeTextBlocks=programme_text_blocks[:50],
             debugProgrammeCandidates=programme_candidates,
             debugProgrammeCandidateQuality=candidate_quality_summary,
+            debugDetailExtraction=detail_summary,
+            debugDetailExtractions=detail_diagnostics,
             debugSourceDiscovery=debug_source_discovery,
             debugSourcePageCandidates=debug_source_page_candidates[: request.max_source_links],
             debugNextSourceCandidates=debug_next_source_candidates[:200],
