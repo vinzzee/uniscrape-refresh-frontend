@@ -168,7 +168,7 @@ CRAWL_LINK_SCORE_THRESHOLD = 10
 # URL path segments that are strong positive signals for programme detail pages.
 CRAWL_POSITIVE_PATH_SEGMENTS = re.compile(
     r"/(course|courses|programme|programmes|program|programs|"
-    r"undergraduate|postgraduate|study|degrees|degree|modules|"
+    r"undergraduate|postgraduate|degrees|degree|modules|"
     r"ba-|bsc-|beng-|bba-|llb-|ma-|msc-|mba-|meng-|mres-|mphil-|llm-|"
     r"pgdip-|pgcert-|phd-|dphil-|dba-|foundation-)",
     re.IGNORECASE,
@@ -182,6 +182,23 @@ CRAWL_REJECT_PATTERNS = re.compile(
     r"\/login|\/register|\/sign-in|\/sign-up|\/account|"
     r"\/search\?|\/find\?|\/privacy|\/cookie|\/terms|\/sitemap|"
     r"\/accessibility|\/faqs|\/faq|\/help|\/support|"
+    r"\/study\/why-study|"
+    r"\/study\/international-students|"
+    r"\/study\/widening-access|"
+    r"\/study\/fees-and-funding|"
+    r"\/study\/how-to-apply|"
+    r"\/study\/subjects\/?$|"
+    r"\/visit-us|"
+    r"\/campuses|"
+    r"\/student-support|"
+    r"\/campus-life|"
+    r"\/student-life|"
+    r"\/lcca-life|"
+    r"\/life-at|"
+    r"\/accommodation|"
+    r"\/offer-holders|"
+    r"\/open-days|"
+    r"\/clearing|"
     r"\/alumni|\/research|\/library|\/careers|\/jobs|"
     r"\/social|\/facebook|\/twitter|\/instagram|\/linkedin|\/youtube|"
     r"\/press|\/media|\/news-and-events|"
@@ -246,7 +263,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
-    version="4.1.0",
+    version="4.1.1",
     lifespan=lifespan,
 )
 
@@ -413,14 +430,79 @@ class CrawlRequest(BaseModel):
     debug: bool = True
 
 
+class CrawlSearchFormDiagnostic(BaseModel):
+    action: str = ""
+    method: str = ""
+    id: str = ""
+    className: str = ""
+    text: str = ""
+    inputs: List[dict] = Field(default_factory=list)
+    selects: List[dict] = Field(default_factory=list)
+    buttons: List[dict] = Field(default_factory=list)
+
+
+class CrawlInputDiagnostic(BaseModel):
+    tag: str = ""
+    type: str = ""
+    name: str = ""
+    id: str = ""
+    placeholder: str = ""
+    value: str = ""
+    ariaLabel: str = ""
+    text: str = ""
+
+
+class CrawlButtonDiagnostic(BaseModel):
+    tag: str = ""
+    type: str = ""
+    text: str = ""
+    ariaLabel: str = ""
+    id: str = ""
+    className: str = ""
+
+
+class CrawlApiDiagnostic(BaseModel):
+    url: str = ""
+    contentType: str = ""
+    score: int = 0
+    hasStrongSignal: bool = False
+    programCount: int = 0
+    bodyPreview: str = ""
+
+
+class CrawlEmbeddedJsonDiagnostic(BaseModel):
+    source: str = ""
+    keyHint: str = ""
+    textPreview: str = ""
+    score: int = 0
+
+
+class CrawlProgrammeTextBlockDiagnostic(BaseModel):
+    text: str = ""
+    tag: str = ""
+    className: str = ""
+    id: str = ""
+    score: int = 0
+    nearbyHref: str = ""
+
+
 class CrawlDiagnostics(BaseModel):
     rootPageType: str = ""
+    discoveryMode: str = ""
     candidateLinksFound: int = 0
     linksAfterFiltering: int = 0
     linksSkippedScore: int = 0
     linksSkippedDomain: int = 0
     linksSkippedPattern: int = 0
     linksSkippedDuplicate: int = 0
+    searchFormCount: int = 0
+    searchInputCount: int = 0
+    filterSelectCount: int = 0
+    buttonCount: int = 0
+    capturedApiCount: int = 0
+    capturedApiStrongCount: int = 0
+    embeddedJsonHintCount: int = 0
+    programmeTextBlockCount: int = 0
     totalSeedRenderTimeMs: int = 0
 
 
@@ -437,6 +519,12 @@ class CrawlResponse(BaseModel):
     # Phase 1 debug outputs
     debugFilteredLinks: List[dict] = Field(default_factory=list)
     debugRejectedLinks: List[dict] = Field(default_factory=list)
+    debugSearchForms: List[CrawlSearchFormDiagnostic] = Field(default_factory=list)
+    debugInputs: List[CrawlInputDiagnostic] = Field(default_factory=list)
+    debugButtons: List[CrawlButtonDiagnostic] = Field(default_factory=list)
+    debugCapturedApis: List[CrawlApiDiagnostic] = Field(default_factory=list)
+    debugEmbeddedJsonHints: List[CrawlEmbeddedJsonDiagnostic] = Field(default_factory=list)
+    debugProgrammeTextBlocks: List[CrawlProgrammeTextBlockDiagnostic] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -2751,6 +2839,453 @@ async def collect_and_filter_programme_links(
     return filtered, rejected, diagnostics
 
 
+def build_crawl_api_diagnostics(captured_responses: list[dict], seed_url: str) -> list[CrawlApiDiagnostic]:
+    """
+    Convert captured seed responses into lightweight crawl diagnostics.
+
+    This does not extract final programmes.
+    It only tells us whether the page loaded programme-like JSON/API data.
+    """
+    diagnostics: list[CrawlApiDiagnostic] = []
+
+    for cap in captured_responses:
+        body = cap.get("body") or ""
+        resp_url = cap.get("url") or ""
+        content_type = cap.get("contentType") or ""
+
+        try:
+            score_val, has_strong = score_captured_body(resp_url, body, content_type)
+        except TypeError:
+            score_val, has_strong = score_captured_body(resp_url, body)
+        except Exception:
+            score_val, has_strong = 0, False
+
+        program_count = 0
+
+        try:
+            parsed = json.loads(body)
+            programs = extract_programs_from_json(parsed, source_url=seed_url)
+            program_count = len(programs)
+        except Exception:
+            program_count = 0
+
+        if score_val >= 10 or has_strong or program_count > 0:
+            diagnostics.append(CrawlApiDiagnostic(
+                url=resp_url,
+                contentType=content_type,
+                score=score_val,
+                hasStrongSignal=has_strong,
+                programCount=program_count,
+                bodyPreview=body[:1000],
+            ))
+
+    diagnostics.sort(key=lambda x: (x.programCount, x.hasStrongSignal, x.score), reverse=True)
+    return diagnostics[:25]
+
+
+async def collect_search_ui_diagnostics(page) -> tuple[list[CrawlSearchFormDiagnostic], list[CrawlInputDiagnostic], list[CrawlButtonDiagnostic]]:
+    """
+    Collect forms, inputs, selects, and buttons that may control programme search/filtering.
+
+    This is diagnostic only.
+    It does not submit forms or click filters.
+    """
+    try:
+        raw = await page.evaluate(
+            """
+            () => {
+                const clean = s => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 500);
+
+                const forms = Array.from(document.querySelectorAll('form')).map(form => ({
+                    action: form.action || '',
+                    method: form.method || '',
+                    id: form.id || '',
+                    className: String(form.className || ''),
+                    text: clean(form.innerText || form.textContent || ''),
+                    inputs: Array.from(form.querySelectorAll('input')).map(i => ({
+                        tag: 'input',
+                        type: i.type || '',
+                        name: i.name || '',
+                        id: i.id || '',
+                        placeholder: i.placeholder || '',
+                        value: i.value || '',
+                        ariaLabel: i.getAttribute('aria-label') || '',
+                        text: ''
+                    })).slice(0, 30),
+                    selects: Array.from(form.querySelectorAll('select')).map(s => ({
+                        tag: 'select',
+                        name: s.name || '',
+                        id: s.id || '',
+                        ariaLabel: s.getAttribute('aria-label') || '',
+                        value: s.value || '',
+                        options: Array.from(s.options || []).map(o => clean(o.textContent || o.value || '')).slice(0, 50)
+                    })).slice(0, 20),
+                    buttons: Array.from(form.querySelectorAll('button, input[type=submit], input[type=button]')).map(b => ({
+                        tag: b.tagName.toLowerCase(),
+                        type: b.type || '',
+                        text: clean(b.innerText || b.textContent || b.value || ''),
+                        ariaLabel: b.getAttribute('aria-label') || '',
+                        id: b.id || '',
+                        className: String(b.className || '')
+                    })).slice(0, 30)
+                })).slice(0, 20);
+
+                const inputs = Array.from(document.querySelectorAll('input, select, textarea'))
+                    .map(i => ({
+                        tag: i.tagName.toLowerCase(),
+                        type: i.type || '',
+                        name: i.name || '',
+                        id: i.id || '',
+                        placeholder: i.placeholder || '',
+                        value: i.value || '',
+                        ariaLabel: i.getAttribute('aria-label') || '',
+                        text: clean(i.innerText || i.textContent || '')
+                    }))
+                    .filter(x => {
+                        const joined = `${x.type} ${x.name} ${x.id} ${x.placeholder} ${x.ariaLabel} ${x.text}`.toLowerCase();
+                        return joined.includes('search') ||
+                               joined.includes('course') ||
+                               joined.includes('programme') ||
+                               joined.includes('program') ||
+                               joined.includes('subject') ||
+                               joined.includes('level') ||
+                               joined.includes('location') ||
+                               joined.includes('keyword') ||
+                               joined.includes('filter');
+                    })
+                    .slice(0, 100);
+
+                const buttons = Array.from(document.querySelectorAll('button, [role=button], input[type=submit], input[type=button], a.button, .btn'))
+                    .map(b => ({
+                        tag: b.tagName.toLowerCase(),
+                        type: b.type || '',
+                        text: clean(b.innerText || b.textContent || b.value || ''),
+                        ariaLabel: b.getAttribute('aria-label') || '',
+                        id: b.id || '',
+                        className: String(b.className || '')
+                    }))
+                    .filter(x => {
+                        const joined = `${x.type} ${x.text} ${x.ariaLabel} ${x.id} ${x.className}`.toLowerCase();
+                        return joined.includes('search') ||
+                               joined.includes('filter') ||
+                               joined.includes('apply') ||
+                               joined.includes('find') ||
+                               joined.includes('show') ||
+                               joined.includes('course') ||
+                               joined.includes('programme') ||
+                               joined.includes('program') ||
+                               joined.includes('subject') ||
+                               joined.includes('level');
+                    })
+                    .slice(0, 100);
+
+                return { forms, inputs, buttons };
+            }
+            """
+        )
+    except Exception:
+        raw = {"forms": [], "inputs": [], "buttons": []}
+
+    forms = []
+    for f in raw.get("forms", []):
+        try:
+            forms.append(CrawlSearchFormDiagnostic(**f))
+        except Exception:
+            pass
+
+    inputs = []
+    for i in raw.get("inputs", []):
+        try:
+            inputs.append(CrawlInputDiagnostic(**i))
+        except Exception:
+            pass
+
+    buttons = []
+    for b in raw.get("buttons", []):
+        try:
+            buttons.append(CrawlButtonDiagnostic(**b))
+        except Exception:
+            pass
+
+    return forms, inputs, buttons
+
+
+def score_embedded_json_text(text: str) -> int:
+    """
+    Score script/embedded JSON text for programme/search relevance.
+    """
+    lower = (text or "").lower()
+    if not lower:
+        return 0
+
+    score = 0
+
+    for kw in [
+        "programme", "programmes", "program", "programs",
+        "course", "courses", "degree", "undergraduate",
+        "postgraduate", "qualification", "studyLevel",
+        "study level", "subject", "location", "campus",
+        "tuition", "duration", "intake", "search/programmes",
+        "search/programs", "api", "results",
+    ]:
+        if kw.lower() in lower:
+            score += 5
+
+    if re.search(r"\b(ba|bsc|beng|ma|msc|mba|llm|phd|pgdip|pgcert)\b", lower):
+        score += 20
+
+    if "{" in text and "}" in text and ":" in text:
+        score += 10
+
+    return score
+
+
+async def collect_embedded_json_diagnostics(page) -> list[CrawlEmbeddedJsonDiagnostic]:
+    """
+    Inspect script tags for embedded state/JSON that may contain programme data
+    or API/search configuration.
+
+    Diagnostic only.
+    """
+    try:
+        raw_scripts = await page.evaluate(
+            """
+            () => Array.from(document.querySelectorAll('script')).map((s, idx) => ({
+                index: idx,
+                id: s.id || '',
+                type: s.type || '',
+                text: (s.textContent || '').slice(0, 20000)
+            })).filter(x => x.text && x.text.length > 100)
+            """
+        )
+    except Exception:
+        raw_scripts = []
+
+    results: list[CrawlEmbeddedJsonDiagnostic] = []
+
+    for script in raw_scripts:
+        text = script.get("text") or ""
+        score = score_embedded_json_text(text)
+
+        if score < 15:
+            continue
+
+        source = script.get("id") or script.get("type") or f"script[{script.get('index', '')}]"
+
+        lower = text.lower()
+        key_hint = ""
+        for hint in [
+            "__next_data__",
+            "programme",
+            "programmes",
+            "courses",
+            "search/programmes",
+            "api",
+            "results",
+            "studyLevel",
+            "qualification",
+        ]:
+            if hint.lower() in lower:
+                key_hint = hint
+                break
+
+        preview = re.sub(r"\s+", " ", text).strip()[:1200]
+
+        results.append(CrawlEmbeddedJsonDiagnostic(
+            source=source,
+            keyHint=key_hint,
+            textPreview=preview,
+            score=score,
+        ))
+
+    results.sort(key=lambda x: x.score, reverse=True)
+    return results[:20]
+
+
+def score_programme_text_block(text: str) -> int:
+    """
+    Score visible DOM text blocks for programme-title/card likelihood.
+    """
+    if not text:
+        return 0
+
+    clean = " ".join(text.split())
+    lower = clean.lower()
+
+    if len(clean) < 8 or len(clean) > 1200:
+        return 0
+
+    reject_bits = [
+        "privacy", "cookie", "accessibility", "linkedin", "facebook",
+        "instagram", "youtube", "contact us", "follow us", "newsletter",
+        "why study at", "international students", "fees and funding",
+        "student support", "campus tours", "open days", "offer holders",
+    ]
+
+    if any(bit in lower for bit in reject_bits):
+        return 0
+
+    score = 0
+
+    if CRAWL_DEGREE_IN_TEXT.search(clean):
+        score += 35
+
+    for kw in [
+        "bachelor", "master", "degree", "honours", "undergraduate",
+        "postgraduate", "foundation", "diploma", "certificate",
+        "mba", "msc", "bsc", "ba (hons)", "phd",
+    ]:
+        if kw in lower:
+            score += 10
+
+    for detail_kw in [
+        "duration", "location", "campus", "full-time", "part-time",
+        "online", "intake", "start date", "ucas", "fees",
+    ]:
+        if detail_kw in lower:
+            score += 4
+
+    return score
+
+
+async def collect_programme_text_blocks(page) -> list[CrawlProgrammeTextBlockDiagnostic]:
+    """
+    Collect visible programme-like DOM blocks that may not be anchors.
+
+    This is a diagnostic fallback for JS/card-based listing pages.
+    It does not extract final programmes.
+    """
+    try:
+        raw_blocks = await page.evaluate(
+            """
+            () => {
+                const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+
+                const selectors = [
+                    '[class*="course"]',
+                    '[class*="programme"]',
+                    '[class*="program"]',
+                    '[class*="card"]',
+                    '[class*="result"]',
+                    '[class*="listing"]',
+                    '[class*="search"]',
+                    'article',
+                    'li',
+                    'section',
+                    'div'
+                ];
+
+                const seen = new Set();
+                const out = [];
+
+                for (const sel of selectors) {
+                    for (const el of Array.from(document.querySelectorAll(sel))) {
+                        if (out.length >= 300) break;
+
+                        const rect = el.getBoundingClientRect();
+                        const style = window.getComputedStyle(el);
+
+                        if (style.display === 'none' || style.visibility === 'hidden') continue;
+                        if (rect.width < 50 || rect.height < 20) continue;
+
+                        const text = clean(el.innerText || el.textContent || '');
+                        if (!text || text.length < 8 || text.length > 1200) continue;
+
+                        const key = text.slice(0, 200);
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+
+                        let nearbyHref = '';
+                        const a = el.querySelector('a[href]');
+                        if (a) nearbyHref = a.href || '';
+
+                        out.push({
+                            text: text.slice(0, 1200),
+                            tag: el.tagName.toLowerCase(),
+                            className: String(el.className || '').slice(0, 300),
+                            id: el.id || '',
+                            nearbyHref
+                        });
+                    }
+                }
+
+                return out;
+            }
+            """
+        )
+    except Exception:
+        raw_blocks = []
+
+    results: list[CrawlProgrammeTextBlockDiagnostic] = []
+
+    for block in raw_blocks:
+        text = block.get("text") or ""
+        score = score_programme_text_block(text)
+
+        if score < 20:
+            continue
+
+        try:
+            results.append(CrawlProgrammeTextBlockDiagnostic(
+                text=text,
+                tag=block.get("tag") or "",
+                className=block.get("className") or "",
+                id=block.get("id") or "",
+                nearbyHref=block.get("nearbyHref") or "",
+                score=score,
+            ))
+        except Exception:
+            pass
+
+    results.sort(key=lambda x: x.score, reverse=True)
+    return results[:50]
+
+
+def classify_crawl_discovery_mode(
+    root_page_type: str,
+    filtered_links: list[dict],
+    api_diags: list[CrawlApiDiagnostic],
+    forms: list[CrawlSearchFormDiagnostic],
+    inputs: list[CrawlInputDiagnostic],
+    buttons: list[CrawlButtonDiagnostic],
+    embedded_json: list[CrawlEmbeddedJsonDiagnostic],
+    text_blocks: list[CrawlProgrammeTextBlockDiagnostic],
+) -> str:
+    """
+    Classify what kind of seed page this appears to be.
+
+    This is diagnostic only and should not block the response.
+    """
+    real_link_count = len(filtered_links)
+    strong_api_count = sum(1 for a in api_diags if a.hasStrongSignal or a.programCount > 0 or a.score >= 45)
+    has_search_ui = bool(forms or inputs or buttons)
+    has_embedded_state = bool(embedded_json)
+    has_text_blocks = bool(text_blocks)
+
+    if real_link_count >= 3:
+        return "programme_listing_with_anchor_links"
+
+    if strong_api_count > 0 and real_link_count == 0:
+        return "api_driven_listing_no_anchor_links"
+
+    if has_text_blocks and real_link_count == 0:
+        return "programme_cards_without_anchor_links"
+
+    if has_search_ui and real_link_count == 0:
+        return "search_shell_or_filter_page_no_results"
+
+    if has_embedded_state and real_link_count == 0:
+        return "embedded_state_possible_listing"
+
+    if root_page_type == "listing" and real_link_count == 0:
+        return "listing_without_programme_links"
+
+    if root_page_type == "detail":
+        return "detail_page_seed"
+
+    return "unknown"
+
+
 async def detect_seed_page_type_from_rendered_page(
     page,
     seed_url: str,
@@ -3656,8 +4191,8 @@ async def crawl(request: CrawlRequest):
         raise HTTPException(
             status_code=400,
             detail=(
-                "Full depth-1 extraction is not implemented in Phase 1. "
-                "Set debug=true to run link analysis only."
+                "Full depth-1 extraction is not implemented yet. "
+                "Set debug=true to run discovery diagnostics only."
             ),
         )
 
@@ -3669,6 +4204,7 @@ async def crawl(request: CrawlRequest):
 
     warnings: list[str] = []
     start_ms = time.time() * 1000
+    captured_seed_responses: list[dict] = []
 
     context = None
     page = None
@@ -3681,6 +4217,34 @@ async def crawl(request: CrawlRequest):
         )
 
         page = await context.new_page()
+
+        async def on_seed_response(response):
+            if len(captured_seed_responses) >= MAX_CAPTURED_RESPONSES:
+                return
+            try:
+                resp_url = response.url
+                content_type = response.headers.get("content-type", "")
+
+                if not should_capture_response(resp_url, content_type):
+                    return
+
+                if response.status < 200 or response.status >= 300:
+                    return
+
+                body = await response.text()
+
+                if not body or len(body) < 50:
+                    return
+
+                captured_seed_responses.append({
+                    "url": resp_url,
+                    "contentType": content_type,
+                    "body": body[:MAX_RESPONSE_BODY_CHARS],
+                })
+            except Exception:
+                pass
+
+        page.on("response", on_seed_response)
 
         # Block heavy static assets. Do not block JS or XHR/fetch.
         await page.route(
@@ -3764,7 +4328,35 @@ async def crawl(request: CrawlRequest):
             max_pages=request.max_pages,
         )
 
+        search_forms, search_inputs, search_buttons = await collect_search_ui_diagnostics(page)
+        embedded_json_hints = await collect_embedded_json_diagnostics(page)
+        programme_text_blocks = await collect_programme_text_blocks(page)
+        api_diagnostics = build_crawl_api_diagnostics(captured_seed_responses, url_str)
+
+        discovery_mode = classify_crawl_discovery_mode(
+            root_page_type=root_page_type,
+            filtered_links=filtered_links,
+            api_diags=api_diagnostics,
+            forms=search_forms,
+            inputs=search_inputs,
+            buttons=search_buttons,
+            embedded_json=embedded_json_hints,
+            text_blocks=programme_text_blocks,
+        )
+
         diagnostics.rootPageType = root_page_type
+        diagnostics.discoveryMode = discovery_mode
+        diagnostics.searchFormCount = len(search_forms)
+        diagnostics.searchInputCount = len(search_inputs)
+        diagnostics.filterSelectCount = sum(len(f.selects) for f in search_forms)
+        diagnostics.buttonCount = len(search_buttons)
+        diagnostics.capturedApiCount = len(api_diagnostics)
+        diagnostics.capturedApiStrongCount = sum(
+            1 for a in api_diagnostics
+            if a.hasStrongSignal or a.programCount > 0 or a.score >= 45
+        )
+        diagnostics.embeddedJsonHintCount = len(embedded_json_hints)
+        diagnostics.programmeTextBlockCount = len(programme_text_blocks)
         diagnostics.totalSeedRenderTimeMs = int(time.time() * 1000 - start_ms)
 
         if root_page_type == "detail":
@@ -3772,6 +4364,42 @@ async def crawl(request: CrawlRequest):
                 "Seed URL appears to be a detail page, not a listing page. "
                 "Phase 1 link analysis can still run, but Depth-1 crawling will work best from a listing/category/search URL."
             )
+
+        if diagnostics.linksAfterFiltering == 0 and diagnostics.searchFormCount > 0:
+            warnings.append(
+                "No programme anchor links passed filtering, but search/filter UI was detected. "
+                "This page may require query/filter interaction before programme results appear."
+            )
+
+        if diagnostics.linksAfterFiltering == 0 and diagnostics.capturedApiStrongCount > 0:
+            warnings.append(
+                "No programme anchor links passed filtering, but relevant API responses were captured. "
+                "Future phases should extract candidate URLs from captured API/JSON data."
+            )
+
+        if diagnostics.linksAfterFiltering == 0 and diagnostics.programmeTextBlockCount > 0:
+            warnings.append(
+                "No programme anchor links passed filtering, but programme-like text blocks were found. "
+                "Future phases should support non-anchor card extraction."
+            )
+
+        if diagnostics.linksAfterFiltering > 0:
+            junkish = [
+                l for l in filtered_links
+                if any(
+                    bad in (l.get("href", "").lower() + " " + l.get("text", "").lower())
+                    for bad in [
+                        "why-study", "international-students", "fees-and-funding",
+                        "student-support", "campus", "visit-us", "open-days",
+                        "living-in-london", "lcca-life"
+                    ]
+                )
+            ]
+            if len(junkish) >= max(2, len(filtered_links) // 2):
+                warnings.append(
+                    "Many filtered links look like generic study/support/campus pages. "
+                    "Scoring may still be too broad for this seed URL."
+                )
 
         return CrawlResponse(
             seedUrl=url_str,
@@ -3784,6 +4412,12 @@ async def crawl(request: CrawlRequest):
             debug=True,
             debugFilteredLinks=filtered_links,
             debugRejectedLinks=rejected_links[:300],
+            debugSearchForms=search_forms[:20],
+            debugInputs=search_inputs[:100],
+            debugButtons=search_buttons[:100],
+            debugCapturedApis=api_diagnostics[:25],
+            debugEmbeddedJsonHints=embedded_json_hints[:20],
+            debugProgrammeTextBlocks=programme_text_blocks[:50],
         )
 
     except PlaywrightTimeoutError:
