@@ -785,7 +785,9 @@ class CatalogCourseRow(BaseModel):
     creditsUnit: str = ""
     duration: str = ""
     fees: str = ""
-
+    location: str = ""
+    language: str = ""
+    modeOfStudy: str = ""
 
 class ExtractResponse(BaseModel):
     programs: List[ExtractedProgram] = Field(default_factory=list)
@@ -3553,7 +3555,10 @@ Return exactly this object shape:
       "credits": "",
       "creditsUnit": "",
       "duration": "",
-      "fees": ""
+      "fees": "",
+      "location": "",
+      "language": "",
+      "modeOfStudy": ""
     }}
   ]
 }}
@@ -3567,6 +3572,9 @@ CATALOG FIELDS:
 - creditsUnit: visible unit, e.g. "ECTS", "UK credits", "US credits", "Credit hours". Use "" if not listed.
 - duration: compact source-style text, e.g. "1 year full-time", "2 years part-time", "36 months". Use "" if not listed.
 - fees: compact visible source-style fee text. Preserve home/international distinctions, currencies, and per-year/per-semester wording. Do not calculate or convert.
+- location: extract campus, city, country, delivery location, or study location if visible. Examples: "London", "Madrid", "Dubai Campus", "Main campus", "Online", "Colombo". If multiple locations are visible, preserve compact text such as "London / Online" or "Madrid and Valencia". Do not infer location from the university name unless it is explicitly visible in the source. Use "" if not listed.
+- language: extract language of delivery/instruction if visible. Examples: "English", "Spanish", "Chinese", "English and Spanish". Do not assume English just because the page is written in English. Do not infer language based on country. Use "" if not listed.
+- modeOfStudy: extract delivery/study mode if visible. Normalize clear values where possible: "On-campus", "Online", "Blended", "Hybrid", "Distance learning", or "Unknown". If the source says "face-to-face", "in person", or similar, normalize to "On-campus" if clear. If the source says "online", normalize to "Online". If the source says "blended" or "hybrid", use the matching wording. Do not confuse delivery mode with study load. Full-time/part-time usually belongs in duration unless the source only provides it as a mode field. If only "Full-time" or "Part-time" appears and no campus/online/blended information appears, it is acceptable to put that visible text in modeOfStudy, but do not invent delivery mode. Use "" if not listed.
 
 LEVEL NORMALIZATION:
 - BA, BSc, BEng, LLB, BBA, Bachelor, Undergraduate -> Bachelors
@@ -3578,7 +3586,7 @@ LEVEL NORMALIZATION:
 RULES:
 - Extract only catalog rows, not rich audit programme profiles.
 - Do not include descriptions, intakes, entry requirements, English requirements, scholarships, or application details except scholarship text inseparable from fees.
-- Do not infer missing fees, credits, duration, or URLs. Use "" for missing fields.
+- Do not infer missing fees, credits, duration, URLs, location, language, or modeOfStudy. Use "" for missing fields.
 - If the page contains multiple courses/programmes, return one row per visible course.
 - If the page is a single course page, return one row.
 - If duplicate rows appear, dedupe by courseName + courseUrl where possible.
@@ -3728,8 +3736,51 @@ def coerce_catalog_rows_from_payload(
             creditsUnit=catalog_row_field_value(item, "creditsUnit", "credits_unit", "creditUnit", "credit_unit"),
             duration=catalog_row_field_value(item, "duration", "length"),
             fees=catalog_row_field_value(item, "fees", "fee", "tuition", "tuitionFees", "tuition_fees"),
+            location=catalog_row_field_value(
+                item,
+                "location",
+                "campus",
+                "campusLocation",
+                "campus_location",
+                "studyLocation",
+                "study_location",
+                "deliveryLocation",
+                "delivery_location",
+                "place",
+                "city",
+            ),
+            language=catalog_row_field_value(
+                item,
+                "language",
+                "languageOfInstruction",
+                "language_of_instruction",
+                "languageOfDelivery",
+                "language_of_delivery",
+                "teachingLanguage",
+                "teaching_language",
+                "instructionLanguage",
+                "instruction_language",
+                "deliveryLanguage",
+                "delivery_language",
+            ),
+            modeOfStudy=catalog_row_field_value(
+                item,
+                "modeOfStudy",
+                "mode_of_study",
+                "studyMode",
+                "study_mode",
+                "mode",
+                "deliveryMode",
+                "delivery_mode",
+                "delivery",
+                "studyMethod",
+                "study_method",
+                "attendanceMode",
+                "attendance_mode",
+                "learningMode",
+                "learning_mode",
+            ),
         )
-
         if not any([
             row.courseName,
             row.universityName,
