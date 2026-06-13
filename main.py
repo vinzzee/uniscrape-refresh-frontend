@@ -59,6 +59,7 @@ from processing.normalization import (
     canonicalise_program_award,
     normalize_program_title_award_order,
 )
+from processing.markdown import text_from_html
 from parsers.catalog_parser import (
     normalize_catalog_level_of_study,
     catalog_row_field_value,
@@ -9063,17 +9064,6 @@ def slug_tokens_from_url(url: str) -> list[str]:
     slug = path.strip("/").split("/")[-1] if path.strip("/") else ""
     stop = {"course", "courses", "programme", "programmes", "program", "programs", "study", "ba", "bsc", "ma", "msc", "hons", "degree"}
     return [t for t in re.split(r"[^a-z0-9]+", slug) if len(t) >= 3 and t not in stop]
-
-
-def text_from_html(html: str, limit: int = 80_000) -> str:
-    if not html:
-        return ""
-    plain = re.sub(r"<script[\s\S]*?</script>", " ", html, flags=re.IGNORECASE)
-    plain = re.sub(r"<style[\s\S]*?</style>", " ", plain, flags=re.IGNORECASE)
-    plain = re.sub(r"<noscript[\s\S]*?</noscript>", " ", plain, flags=re.IGNORECASE)
-    plain = re.sub(r"<[^>]+>", " ", plain)
-    plain = re.sub(r"\s{2,}", " ", plain).strip()
-    return plain[:limit]
 
 
 DETAIL_SNAPSHOT_HIGH_VALUE_TERMS = (
