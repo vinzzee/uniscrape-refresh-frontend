@@ -3929,6 +3929,7 @@ def coerce_catalog_rows_from_payload(
             continue
 
         course_name = catalog_row_field_value(item, "courseName", "course_name", "name", "course", "programme", "program")
+        course_name = normalize_program_title_award_order(course_name)
         course_url = catalog_row_field_value(item, "courseUrl", "course_url", "url", "href", "link")
         if course_url and source_url:
             try:
