@@ -10017,6 +10017,97 @@ def text_from_html(html: str, limit: int = 80_000) -> str:
     return plain[:limit]
 
 
+DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE = 180
+DETAIL_SNAPSHOT_SWITCH_MARGIN = 40
+DETAIL_SNAPSHOT_HIGH_VALUE_TERMS = (
+    "fees",
+    "tuition",
+    "duration",
+    "study mode",
+    "mode of study",
+    "entry requirements",
+    "english language",
+    "ielts",
+    "modules",
+    "course structure",
+    "credits",
+    "location",
+    "language",
+    "start date",
+    "intake",
+)
+DETAIL_SNAPSHOT_POLLUTION_TERMS = (
+    "open day",
+    "open days",
+    "event",
+    "events",
+    "request a prospectus",
+    "chat to us",
+    "related courses",
+    "similar courses",
+    "course search",
+    "navigation",
+    "menu",
+    "footer",
+    "cookie",
+    "privacy",
+)
+
+
+def snapshot_choice_with_reason(snapshot: dict, reason: str = "") -> dict:
+    chosen = dict(snapshot or {})
+    if reason:
+        chosen["choiceReason"] = reason
+    return chosen
+
+
+def snapshot_text_for_selection(snapshot: dict) -> str:
+    if not snapshot:
+        return ""
+    return f"{snapshot.get('text', '')}\n{str(snapshot.get('html', ''))[:80_000]}".lower()
+
+
+def count_snapshot_terms(snapshot: dict, terms: tuple[str, ...]) -> int:
+    blob = snapshot_text_for_selection(snapshot)
+    return sum(blob.count(term) for term in terms)
+
+
+def count_snapshot_program_linkish_items(snapshot: dict) -> int:
+    html_text = str((snapshot or {}).get("html", "") or "")
+    visible_text = str((snapshot or {}).get("text", "") or "")
+    href_count = len(re.findall(r"href=[\"'][^\"']*/courses?/[^\"']+", html_text, flags=re.IGNORECASE))
+    card_count = len(re.findall(r"\b(programme|program|course)\s+card\b", visible_text, flags=re.IGNORECASE))
+    related_count = len(re.findall(r"\b(related|similar)\s+(courses|programmes|programs)\b", visible_text, flags=re.IGNORECASE))
+    return href_count + card_count + related_count
+
+
+def detail_interacted_snapshot_passes_quality_checks(initial: dict, interacted: dict) -> tuple[bool, str]:
+    high_value_gain = max(
+        0,
+        count_snapshot_terms(interacted, DETAIL_SNAPSHOT_HIGH_VALUE_TERMS)
+        - count_snapshot_terms(initial, DETAIL_SNAPSHOT_HIGH_VALUE_TERMS),
+    )
+    pollution_gain = max(
+        0,
+        count_snapshot_terms(interacted, DETAIL_SNAPSHOT_POLLUTION_TERMS)
+        - count_snapshot_terms(initial, DETAIL_SNAPSHOT_POLLUTION_TERMS),
+    )
+    program_linkish_gain = max(
+        0,
+        count_snapshot_program_linkish_items(interacted)
+        - count_snapshot_program_linkish_items(initial),
+    )
+
+    if high_value_gain <= 0:
+        return False, "interacted snapshot did not add high-value programme detail terms"
+    if pollution_gain > max(4, high_value_gain * 2):
+        return False, "interacted snapshot added too much open-day/navigation/listing pollution"
+    if program_linkish_gain >= 12 and high_value_gain < 3:
+        return False, "interacted snapshot added many more programme links/cards without enough detail gain"
+
+    return True, "interacted snapshot exceeded detail-page switch margin and added high-value programme sections"
+
+
 def score_page_snapshot(requested_url: str, snapshot_url: str, html: str, text: str) -> int:
     """Score how well a captured snapshot matches the requested university page."""
     lower_text = (text or "").lower()
@@ -10114,25 +10205,51 @@ async def capture_page_snapshot(page, label: str, requested_url: str) -> dict:
 def choose_best_snapshot(initial: dict, interacted: dict, requested_url: str) -> dict:
     """Choose the best page snapshot, preferring the interacted version only when it clearly improves content."""
     if not initial:
-        return interacted
+        return snapshot_choice_with_reason(interacted, "")
     if not interacted:
-        return initial
+        return snapshot_choice_with_reason(initial, "")
 
     kind = infer_url_page_kind(requested_url)
     initial_score = int(initial.get("score", 0))
     interacted_score = int(interacted.get("score", 0))
 
-    # For detail pages, be conservative: interacted must be at least as relevant
-    # and should not have navigated away.
+    # For detail pages, be conservative: a strong initial snapshot should not be
+    # replaced by a tiny post-interaction score gain that may be dynamic noise.
     if kind == "detail":
+        if initial_score >= DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE:
+            if interacted_score < initial_score + DETAIL_SNAPSHOT_SWITCH_MARGIN:
+                return snapshot_choice_with_reason(
+                    initial,
+                    "Using preserved initial detail-page snapshot because initial score was strong and interacted improvement was below detail-page switch margin.",
+                )
+
+            quality_ok, quality_reason = detail_interacted_snapshot_passes_quality_checks(initial, interacted)
+            if quality_ok:
+                return snapshot_choice_with_reason(
+                    interacted,
+                    f"Using interacted detail-page snapshot because {quality_reason}.",
+                )
+
+            return snapshot_choice_with_reason(
+                initial,
+                f"Using preserved initial detail-page snapshot because {quality_reason}.",
+            )
+
         if interacted_score >= initial_score + 8:
-            return interacted
-        return initial
+            return snapshot_choice_with_reason(
+                interacted,
+                "Using interacted detail-page snapshot because initial detail-page snapshot was weak and interacted content scored higher.",
+            )
+
+        return snapshot_choice_with_reason(
+            initial,
+            "Using preserved initial detail-page snapshot because interacted content did not clearly improve a weak initial snapshot.",
+        )
 
     # For listings, scrolling/load-more can be useful, so accept smaller gains.
     if interacted_score >= initial_score:
-        return interacted
-    return initial
+        return snapshot_choice_with_reason(interacted, "")
+    return snapshot_choice_with_reason(initial, "")
 
 
 def count_program_links_in_markdown(markdown: str) -> int:
@@ -10270,7 +10387,10 @@ async def render(request: RenderRequest):
         interacted_snapshot = await capture_page_snapshot(page, "interacted", url_str)
         chosen_snapshot = choose_best_snapshot(initial_snapshot, interacted_snapshot, url_str)
 
-        if chosen_snapshot.get("label") == "initial" and interacted_snapshot.get("score", 0) < initial_snapshot.get("score", 0):
+        snapshot_choice_reason = str(chosen_snapshot.get("choiceReason", "") or "")
+        if snapshot_choice_reason:
+            warnings.append(snapshot_choice_reason)
+        elif chosen_snapshot.get("label") == "initial" and interacted_snapshot.get("score", 0) < initial_snapshot.get("score", 0):
             warnings.append(
                 f"Using initial page snapshot because post-interaction content scored lower "
                 f"({interacted_snapshot.get('score', 0)} vs {initial_snapshot.get('score', 0)})."
