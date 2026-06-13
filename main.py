@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import html
 import json
-import os
 import re
 import time
 
@@ -17,54 +16,72 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, HttpUrl
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
-
-
-# ---------------------------------------------------------------------------
-# Server-side extraction / model configuration
-# ---------------------------------------------------------------------------
-
-SHARED_PASSWORD      = os.environ.get("SHARED_PASSWORD", "")
-OPENROUTER_API_KEY   = os.environ.get("OPENROUTER_API_KEY", "")
-OPENROUTER_MODEL     = os.environ.get("OPENROUTER_MODEL") or "deepseek/deepseek-chat-v3-0324:free"
-OPENROUTER_URL       = "https://openrouter.ai/api/v1/chat/completions"
-MAX_EXTRACTION_CHARS = 80_000
-MAX_EXTRACTION_MARKDOWN_CHARS = int(os.getenv("MAX_EXTRACTION_MARKDOWN_CHARS", str(MAX_EXTRACTION_CHARS)))
-NORMALIZE_PROGRAM_TITLE_AWARD_ORDER = (
-    os.getenv("NORMALIZE_PROGRAM_TITLE_AWARD_ORDER", "1")
-    .strip()
-    .lower()
-    not in {"0", "false", "no", "off"}
+from config import (
+    SHARED_PASSWORD,
+    OPENROUTER_API_KEY,
+    OPENROUTER_MODEL,
+    OPENROUTER_URL,
+    MAX_EXTRACTION_MARKDOWN_CHARS,
+    NORMALIZE_PROGRAM_TITLE_AWARD_ORDER,
+    ALLOWED_ORIGINS,
+    ALLOWED_ORIGIN_REGEX,
+    USER_AGENT,
+    NAVIGATION_TIMEOUT_MS,
+    NETWORK_IDLE_TIMEOUT_MS,
+    POST_LOAD_WAIT_MS,
+    POST_SCROLL_WAIT_MS,
+    POST_CLICK_WAIT_MS,
+    MAX_LINKS,
+    MAX_PROGRAM_LINKS,
+    MAX_PROGRAM_CARDS,
+    MAX_CAPTURED_RESPONSES,
+    MAX_RESPONSE_BODY_CHARS,
+    MAX_PAGINATION_PAGES,
+    CRAWL_HARD_MAX_PAGES,
+    CRAWL_LINK_SCORE_THRESHOLD,
+    PROGRAMME_CANDIDATE_MIN_CONFIDENCE,
+    PROGRAMME_CANDIDATE_MAX_DEBUG,
+    SOURCE_PAGE_MIN_SCORE,
+    SOURCE_PAGE_ANALYSE_MIN_SCORE,
+    DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE,
+    DETAIL_SNAPSHOT_SWITCH_MARGIN,
+)
+from schemas import (
+    RenderRequest,
+    RenderLink,
+    ProgramCard,
+    CapturedProgram,
+    CapturedApiResponse,
+    RenderStats,
+    RenderResponse,
+    ExtractRequest,
+    VerifyAccessRequest,
+    VerifyAccessResponse,
+    ExtractedProgram,
+    CatalogCourseRow,
+    ExtractResponse,
+    CrawlRequest,
+    CrawlSearchFormDiagnostic,
+    CrawlInputDiagnostic,
+    CrawlButtonDiagnostic,
+    CrawlApiDiagnostic,
+    CrawlEmbeddedJsonDiagnostic,
+    CrawlProgrammeTextBlockDiagnostic,
+    CrawlProgrammeCandidate,
+    CrawlNextSourceCandidate,
+    CrawlSupportSourceCandidate,
+    CrawlSourcePageCandidate,
+    CrawlSourceDiscoverySummary,
+    CrawlDiagnostics,
+    CrawlProgrammeCandidateQualitySummary,
+    CrawlDetailExtractionDiagnostic,
+    CrawlDetailExtractionSummary,
+    CrawlApiListingCandidateDiagnostic,
+    CrawlSearchApiReplayDiagnostic,
+    CrawlResponse,
 )
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
-ALLOWED_ORIGINS = [
-    "https://www.uniscrape.com",
-    "https://uniscrape.com",
-]
-ALLOWED_ORIGIN_REGEX = r"http://localhost(:\d+)?"
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
-
-NAVIGATION_TIMEOUT_MS   = 30_000
-NETWORK_IDLE_TIMEOUT_MS = 15_000
-POST_LOAD_WAIT_MS       = 2_000
-POST_SCROLL_WAIT_MS     = 800
-POST_CLICK_WAIT_MS      = 1_500
-MAX_LINKS               = 1000
-MAX_PROGRAM_LINKS       = 300
-MAX_PROGRAM_CARDS       = 300
-MAX_CAPTURED_RESPONSES  = 20   # max network responses to keep
-MAX_RESPONSE_BODY_CHARS = 80_000
-MAX_PAGINATION_PAGES    = 5    # max extra pages to follow during pagination
 
 # URL patterns that suggest a network response may contain course/programme data
 CAPTURE_URL_PATTERNS = re.compile(
@@ -288,17 +305,6 @@ DETAIL_REVEAL_TEXTS = [
 
 # ---- Depth-1 crawl config: Phase 1 link analysis only ----
 
-CRAWL_DEFAULT_MAX_PAGES = 20
-CRAWL_HARD_MAX_PAGES = 50
-
-# Present now for request compatibility, but not used for detail crawling in Phase 1.
-CRAWL_DEFAULT_DELAY_MS = 1500
-CRAWL_MIN_DELAY_MS = 800
-CRAWL_MAX_DELAY_MS = 5000
-
-# Minimum score for a link to be considered a likely programme detail page.
-CRAWL_LINK_SCORE_THRESHOLD = 10
-
 # URL path segments that are strong positive signals for programme detail pages.
 CRAWL_POSITIVE_PATH_SEGMENTS = re.compile(
     r"/(course|courses|programme|programmes|program|programs|"
@@ -362,9 +368,6 @@ CRAWL_DEGREE_IN_TEXT = re.compile(
 
 
 # ---- Phase 1.2 programme candidate config ----
-
-PROGRAMME_CANDIDATE_MIN_CONFIDENCE = 40
-PROGRAMME_CANDIDATE_MAX_DEBUG = 300
 
 # Candidate URLs with these patterns are usually support/admissions/marketing pages,
 # not actual programme detail pages. These should not become programme candidates
@@ -444,9 +447,6 @@ PROGRAMME_CANDIDATE_TITLE_DEGREE_RE = re.compile(
 )
 
 # ---- Phase 1.3 source page discovery config ----
-
-SOURCE_PAGE_MIN_SCORE = 20
-SOURCE_PAGE_ANALYSE_MIN_SCORE = 35
 
 SOURCE_PAGE_POSITIVE_URL_RE = re.compile(
     r"("
@@ -652,161 +652,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------------------------
-# Models
-# ---------------------------------------------------------------------------
-class RenderRequest(BaseModel):
-    url: HttpUrl
-
-class RenderLink(BaseModel):
-    text:  str = ""
-    href:  str = ""
-    title: str = ""
-
-class ProgramCard(BaseModel):
-    title:  str = ""
-    url:    str = ""
-    text:   str = ""
-    source: str = ""
-
-class CapturedProgram(BaseModel):
-    """A single program record extracted from a captured network response."""
-    name:  str = ""
-    url:   str = ""
-    level: str = ""
-    extra: dict = Field(default_factory=dict)
-
-class CapturedApiResponse(BaseModel):
-    """A network response that looks like it may contain course/programme data."""
-    endpointUrl:    str = ""
-    contentType:    str = ""
-    score:          int = 0
-    bodyPreview:    str = ""          # first 500 chars of raw body
-    programs:       List[CapturedProgram] = Field(default_factory=list)
-    programCount:   int = 0
-    hasStrongSignal: bool = False
-
-class RenderStats(BaseModel):
-    htmlLength:           int
-    textLength:           int
-    linkCount:            int
-    programLinkCount:     int
-    programCardCount:     int
-    capturedApiCount:     int
-    capturedProgramCount: int
-    paginationPagesFound: int
-    renderTimeMs:         int
-    snapshotChosen:       str = ""
-    initialSnapshotScore: int = 0
-    interactedSnapshotScore: int = 0
-    finalPageUrl:         str = ""
-
-class RenderResponse(BaseModel):
-    url:              str
-    html:             str
-    text:             str = ""
-    links:            List[RenderLink] = Field(default_factory=list)
-    programLinks:     List[RenderLink] = Field(default_factory=list)
-    programCards:     List[ProgramCard] = Field(default_factory=list)
-    capturedApis:     List[CapturedApiResponse] = Field(default_factory=list)
-    stats:            RenderStats
-    warnings:         List[str] = Field(default_factory=list)
-    source:           str = "playwright"
-
-class ExtractRequest(BaseModel):
-    url: HttpUrl
-    password: str = ""
-    debug: bool = False
-    extractionMode: str = "audit"
-
-class VerifyAccessRequest(BaseModel):
-    accessCode: str = ""
-    password: str = ""
-
-class VerifyAccessResponse(BaseModel):
-    ok: bool = True
-    valid: bool = True
-
-class ExtractedProgram(BaseModel):
-    name: str = ""
-    url: str = ""
-    level: str = ""
-    department: str = ""
-    faculty: str = ""
-    location: str = ""
-    mode: str = ""
-    duration: str = ""
-    language_of_instruction: str = ""
-    description: str = ""
-    intake_dates: str = ""
-    application_deadline: str = ""
-    fee_international: str = ""
-    fee_domestic: str = ""
-    fee_eu: str = ""
-    fee_state: str = ""
-    fee_out_of_state: str = ""
-    fee_per: str = ""
-    currency: str = ""
-    financial_aid: str = ""
-    scholarship: str = ""
-    scholarship_details: str = ""
-    accreditation: str = ""
-    entry_requirements_general: str = ""
-    entry_requirements_international: str = ""
-    entry_alevel: str = ""
-    entry_ib: str = ""
-    entry_gpa: str = ""
-    entry_sat: str = ""
-    entry_act: str = ""
-    entry_ielts: str = ""
-    entry_toefl: str = ""
-    entry_pte: str = ""
-    entry_duolingo: str = ""
-    entry_cambridge: str = ""
-    entry_other_english: str = ""
-    entry_gre: str = ""
-    entry_gmat: str = ""
-    entry_work_experience: str = ""
-    rec_letter: str = ""
-    personal_statement: str = ""
-    portfolio: str = ""
-    interview: str = ""
-    narrow_subject: str = ""
-    broad_subject: str = ""
-class CatalogCourseRow(BaseModel):
-    courseName: str = ""
-    universityName: str = ""
-    courseUrl: str = ""
-    levelOfStudy: str = ""
-    credits: str = ""
-    creditsUnit: str = ""
-    duration: str = ""
-    fees: str = ""
-    location: str = ""
-    language: str = ""
-    modeOfStudy: str = ""
-class ExtractResponse(BaseModel):
-    programs: List[ExtractedProgram] = Field(default_factory=list)
-    programCount: int = 0
-    extractionMode: str = "audit"
-    catalogRows: List[CatalogCourseRow] = Field(default_factory=list)
-    catalogRowCount: int = 0
-    markdown: str = ""
-    renderStats: Optional[RenderStats] = None
-    warnings: List[str] = Field(default_factory=list)
-    modelUsed: str = ""
-    source: str = ""
-    debug: bool = False
-    pageType: str = "unknown"
-    preparserRan: bool = False
-    markdownCharsBeforePreparser: int = 0
-    markdownCharsAfterPreparser: int = 0
-    markdownCharsAfterCompaction: int = 0
-    debugMarkdownCompaction: dict = Field(default_factory=dict)
-    debugPipelineFingerprints: dict = Field(default_factory=dict)
-    debugExtractionMode: dict = Field(default_factory=dict)
-    debugCatalogExtraction: dict = Field(default_factory=dict)
-
 def stable_text_hash(value: str | None) -> str:
     if not value:
         return ""
@@ -829,475 +674,6 @@ def require_valid_access_code(
 
 def verify_access_code_from_request(request: VerifyAccessRequest) -> str:
     return request.accessCode or request.password or ""
-class CrawlRequest(BaseModel):
-    url: HttpUrl
-    password: str = ""
-    max_pages: int = Field(
-        default=CRAWL_DEFAULT_MAX_PAGES,
-        ge=1,
-        le=CRAWL_HARD_MAX_PAGES,
-    )
-    delay_ms: int = Field(
-        default=CRAWL_DEFAULT_DELAY_MS,
-        ge=CRAWL_MIN_DELAY_MS,
-        le=CRAWL_MAX_DELAY_MS,
-    )
-    debug: bool = True
-    discover_sources: bool = Field(
-        default=False,
-        description="If true, perform shallow source-page discovery from the seed URL before/alongside candidate discovery.",
-    )
-    source_discovery_depth: int = Field(
-        default=1,
-        ge=0,
-        le=1,
-        description="Phase 1.3 supports only shallow depth 0-1 discovery.",
-    )
-    max_source_pages: int = Field(
-        default=5,
-        ge=1,
-        le=10,
-        description="Maximum number of discovered source pages to render/analyse.",
-    )
-    max_source_links: int = Field(
-        default=80,
-        ge=10,
-        le=200,
-        description="Maximum number of seed-page internal links to score as possible source pages.",
-    )
-    expand_next_sources: bool = Field(
-        default=True,
-        description="If true and source discovery finds no programme candidates, analyse a bounded second wave of next-source pages.",
-    )
-    max_source_expansion_pages: int = Field(
-        default=6,
-        ge=0,
-        le=12,
-        description="Maximum number of second-hop next-source pages to analyse.",
-    )
-    max_total_source_pages: int = Field(
-        default=12,
-        ge=1,
-        le=20,
-        description="Maximum total source/next-source pages analysed across all source discovery waves.",
-    )
-    extract_details: bool = Field(
-        default=False,
-        description="If true, run capped Phase 2 detail-page rendering and model extraction for ready programme candidates.",
-    )
-    max_detail_pages: int = Field(
-        default=5,
-        ge=1,
-        le=25,
-        description="Maximum number of ready programme detail candidates to render/extract in Phase 2.",
-    )
-    detail_delay_ms: int = Field(
-        default=750,
-        ge=0,
-        le=5000,
-        description="Delay between detail-page extraction requests.",
-    )
-    include_detail_markdown_debug: bool = Field(
-        default=False,
-        description="If true, include truncated markdown previews for each detail page in debug output.",
-    )
-    max_runtime_ms: int = Field(
-        default=90000,
-        ge=15000,
-        le=240000,
-        description="Maximum total runtime budget for /crawl before returning partial results.",
-    )
-    soft_timeout_buffer_ms: int = Field(
-        default=12000,
-        ge=3000,
-        le=30000,
-        description="Safety buffer before max_runtime_ms where expensive new stages should stop.",
-    )
-    max_discovery_runtime_ms: int = Field(
-        default=55000,
-        ge=10000,
-        le=180000,
-        description="Maximum runtime budget for discovery/source expansion before detail extraction is skipped.",
-    )
-    max_detail_runtime_ms: int = Field(
-        default=45000,
-        ge=5000,
-        le=180000,
-        description="Maximum runtime budget for capped Phase 2 detail extraction.",
-    )
-    max_model_calls_per_request: int = Field(
-        default=3,
-        ge=0,
-        le=10,
-        description="Maximum model calls allowed during one /crawl request.",
-    )
-    return_partial_on_timeout: bool = Field(
-        default=True,
-        description="If true, return partial crawl results instead of raising when runtime budget is reached.",
-    )
-    fail_fast_on_seed_timeout: bool = Field(
-        default=False,
-        description="If false, seed render/navigation timeout should return partial diagnostics where possible instead of hard failing.",
-    )
-    compact_debug_on_partial: bool = Field(
-        default=True,
-        description="If true, truncate large debug arrays when returning a partial/runtime-limited response.",
-    )
-    replay_search_apis: bool = Field(
-        default=True,
-        description="If true, deterministically discover and replay programme/course search API URLs from analysed source pages.",
-    )
-    max_replayed_search_api_urls: int = Field(
-        default=8,
-        ge=0,
-        le=30,
-        description="Maximum derived search API URLs to replay across each analysed source page.",
-    )
-    max_replayed_search_pages: int = Field(
-        default=2,
-        ge=1,
-        le=5,
-        description="Maximum result pages/start ranks to replay for each discovered search API template.",
-    )
-    search_api_num_ranks: int = Field(
-        default=12,
-        ge=5,
-        le=50,
-        description="num_ranks/page size used when deriving deterministic search API replay URLs.",
-    )
-    inspect_listing_scripts_for_search_apis: bool = Field(
-        default=True,
-        description="If true, inspect bounded listing/search script bundles for search API URL templates without executing them.",
-    )
-    max_listing_scripts_to_inspect: int = Field(
-        default=3,
-        ge=0,
-        le=8,
-        description="Maximum loaded script bundle URLs to fetch and inspect for search API templates per source page.",
-    )
-class CrawlSearchFormDiagnostic(BaseModel):
-    action: str = ""
-    method: str = ""
-    id: str = ""
-    className: str = ""
-    text: str = ""
-    inputs: List[dict] = Field(default_factory=list)
-    selects: List[dict] = Field(default_factory=list)
-    buttons: List[dict] = Field(default_factory=list)
-class CrawlInputDiagnostic(BaseModel):
-    tag: str = ""
-    type: str = ""
-    name: str = ""
-    id: str = ""
-    placeholder: str = ""
-    value: str = ""
-    ariaLabel: str = ""
-    text: str = ""
-class CrawlButtonDiagnostic(BaseModel):
-    tag: str = ""
-    type: str = ""
-    text: str = ""
-    ariaLabel: str = ""
-    id: str = ""
-    className: str = ""
-class CrawlApiDiagnostic(BaseModel):
-    url: str = ""
-    contentType: str = ""
-    score: int = 0
-    hasStrongSignal: bool = False
-    programCount: int = 0
-    bodyPreview: str = ""
-class CrawlEmbeddedJsonDiagnostic(BaseModel):
-    source: str = ""
-    keyHint: str = ""
-    textPreview: str = ""
-    score: int = 0
-class CrawlProgrammeTextBlockDiagnostic(BaseModel):
-    text: str = ""
-    tag: str = ""
-    className: str = ""
-    id: str = ""
-    score: int = 0
-    nearbyHref: str = ""
-class CrawlProgrammeCandidate(BaseModel):
-    """
-    A likely programme record or programme detail URL discovered before extraction.
-
-    This is not a final extracted programme.
-    It is a candidate to be visited or used in later phases.
-    """
-    name: str = ""
-    url: str = ""
-    level: str = ""
-    source: str = ""
-    sourceUrl: str = ""
-    confidence: int = 0
-    reasons: List[str] = Field(default_factory=list)
-    raw: dict = Field(default_factory=dict)
-    candidateKind: str = ""
-    routeKind: str = ""
-    resolvedUrl: str = ""
-    urlKind: str = ""
-    qualityFlags: List[str] = Field(default_factory=list)
-class CrawlNextSourceCandidate(BaseModel):
-    """
-    A discovered page that may lead to programme candidates but is not itself
-    a programme detail page.
-    """
-    url: str = ""
-    text: str = ""
-    sourceKind: str = ""
-    score: int = 0
-    reasons: List[str] = Field(default_factory=list)
-    sourceUrl: str = ""
-    discoveredFrom: str = ""
-class CrawlSupportSourceCandidate(BaseModel):
-    """
-    A page likely useful later for enrichment, not for programme detail crawling.
-    Examples: fees, funding, English requirements, entry requirements.
-    """
-    url: str = ""
-    text: str = ""
-    supportKind: str = ""
-    score: int = 0
-    reasons: List[str] = Field(default_factory=list)
-    sourceUrl: str = ""
-class CrawlSourcePageCandidate(BaseModel):
-    """
-    A page likely to contain or lead to programme candidates.
-    This is not a programme detail page.
-    """
-    url: str = ""
-    text: str = ""
-    pageTypeHint: str = ""
-    sourceKind: str = ""
-    score: int = 0
-    reasons: List[str] = Field(default_factory=list)
-    analysed: bool = False
-    discoveredProgrammeCandidateCount: int = 0
-    discoveredAnchorCandidateCount: int = 0
-    discoveredApiCandidateCount: int = 0
-    discoveredApiListingCandidateCount: int = 0
-    apiListingExtractionAttempted: bool = False
-    apiListingExtractionWarnings: List[str] = Field(default_factory=list)
-    searchApiReplayAttempted: bool = False
-    searchApiReplayUrlCount: int = 0
-    searchApiReplayCandidateCount: int = 0
-    searchApiReplayWarnings: List[str] = Field(default_factory=list)
-    discoveryMode: str = ""
-    warnings: List[str] = Field(default_factory=list)
-    analysisWave: int = 0
-class CrawlSourceDiscoverySummary(BaseModel):
-    enabled: bool = False
-    seedLooksProgrammeBearing: bool = False
-    seedProgrammeCandidateCount: int = 0
-    sourceLinksScored: int = 0
-    sourcePagesAnalysed: int = 0
-    bestSourceUrl: str = ""
-    bestSourceScore: int = 0
-    bestSourceProgrammeCandidateCount: int = 0
-    sourceExpansionEnabled: bool = False
-    sourceExpansionDepthUsed: int = 0
-    secondWaveSourcePagesAnalysed: int = 0
-    secondWaveBestSourceUrl: str = ""
-    secondWaveBestCandidateCount: int = 0
-    totalAnalysedSourcePages: int = 0
-class CrawlDiagnostics(BaseModel):
-    rootPageType: str = ""
-    discoveryMode: str = ""
-    candidateLinksFound: int = 0
-    linksAfterFiltering: int = 0
-    linksSkippedScore: int = 0
-    linksSkippedDomain: int = 0
-    linksSkippedPattern: int = 0
-    linksSkippedDuplicate: int = 0
-    searchFormCount: int = 0
-    searchInputCount: int = 0
-    filterSelectCount: int = 0
-    buttonCount: int = 0
-    capturedApiCount: int = 0
-    capturedApiStrongCount: int = 0
-    embeddedJsonHintCount: int = 0
-    programmeTextBlockCount: int = 0
-    programmeCandidateCount: int = 0
-    programmeCandidatesFromAnchors: int = 0
-    programmeCandidatesFromApis: int = 0
-    programmeCandidatesFromTextBlocks: int = 0
-    programmeCandidatesDeduped: int = 0
-    finalProgrammeCandidatesFromAnchors: int = 0
-    finalProgrammeCandidatesFromApis: int = 0
-    finalProgrammeCandidatesFromTextBlocks: int = 0
-    finalProgrammeCandidatesFromDiscoveredSources: int = 0
-    programmeCandidatesWithDirectProgrammeUrls: int = 0
-    programmeCandidatesWithApiRecords: int = 0
-    programmeCandidatesWithRedirectUrls: int = 0
-    programmeCandidatesWithResolvedUrls: int = 0
-    programmeCandidatesWithSubjectUrls: int = 0
-    programmeCandidatesWithSupportUrls: int = 0
-    programmeCandidatesWithMediaUrls: int = 0
-    programmeCandidatesWithNewsUrls: int = 0
-    programmeCandidatesWithSuspiciousUrls: int = 0
-    programmeCandidatesReadyForPhase2: int = 0
-    programmeCandidatesNeedingReview: int = 0
-    detailExtractionEnabled: bool = False
-    detailReadyCandidatesAvailable: int = 0
-    detailPagesSelected: int = 0
-    detailPagesAttempted: int = 0
-    detailPagesExtracted: int = 0
-    detailPagesSkipped: int = 0
-    detailPagesFailed: int = 0
-    detailTotalRenderTimeMs: int = 0
-    detailTotalMarkdownChars: int = 0
-    runtimeElapsedMs: int = 0
-    runtimeRemainingMs: int = 0
-    runtimeSoftStopTriggered: bool = False
-    runtimeHardStopTriggered: bool = False
-    partialResponse: bool = False
-    partialReason: str = ""
-    stoppedStage: str = ""
-    modelCallsAttempted: int = 0
-    modelCallsSkippedBudget: int = 0
-    apiListingCandidateExtractionAttempted: bool = False
-    apiListingCandidateCount: int = 0
-    apiListingRecordsScanned: int = 0
-    apiListingRecordsRejected: int = 0
-    apiListingSourcesScanned: int = 0
-    apiListingStrongSourcesScanned: int = 0
-    embeddedStateCandidateCount: int = 0
-    capturedApiCandidateCount: int = 0
-    listingStateCandidateCount: int = 0
-    apiListingCandidateExtractionMs: int = 0
-    searchApiReplayEnabled: bool = False
-    searchApiReplayAttempted: bool = False
-    searchApiTemplatesDiscovered: int = 0
-    searchApiUrlsReplayed: int = 0
-    searchApiReplaySucceeded: int = 0
-    searchApiReplayFailed: int = 0
-    searchApiReplayCandidateCount: int = 0
-    searchApiReplayRecordsScanned: int = 0
-    searchApiReplayRecordsRejected: int = 0
-    searchApiReplayMs: int = 0
-    sourceDiscoveryEnabled: bool = False
-    sourceLinksScored: int = 0
-    sourcePagesAnalysed: int = 0
-    sourcePagesWithCandidates: int = 0
-    sourceDiscoveryBestCandidateCount: int = 0
-    nextSourceCandidateCount: int = 0
-    supportSourceCandidateCount: int = 0
-    programmeCandidatesFromDiscoveredSources: int = 0
-    nextSourceCandidatesFromDiscoveredSources: int = 0
-    supportCandidatesFromDiscoveredSources: int = 0
-    sourceExpansionEnabled: bool = False
-    sourceExpansionDepthUsed: int = 0
-    secondWaveSourcePagesAnalysed: int = 0
-    secondWaveSourcePagesWithCandidates: int = 0
-    programmeCandidatesFromSecondWave: int = 0
-    nextSourceCandidatesAfterExpansion: int = 0
-    totalSeedRenderTimeMs: int = 0
-class CrawlProgrammeCandidateQualitySummary(BaseModel):
-    total: int = 0
-    readyForPhase2: int = 0
-    needsReview: int = 0
-    fromAnchors: int = 0
-    fromApis: int = 0
-    fromTextBlocks: int = 0
-    fromDiscoveredSources: int = 0
-    directProgrammeUrls: int = 0
-    apiProgrammeRecords: int = 0
-    redirectUrls: int = 0
-    resolvedUrls: int = 0
-    subjectUrlLeaks: int = 0
-    supportUrlLeaks: int = 0
-    mediaUrlLeaks: int = 0
-    newsUrlLeaks: int = 0
-    suspiciousUrls: int = 0
-    examplesNeedingReview: List[dict] = Field(default_factory=list)
-class CrawlDetailExtractionDiagnostic(BaseModel):
-    candidateName: str = ""
-    candidateUrl: str = ""
-    resolvedUrl: str = ""
-    source: str = ""
-    candidateKind: str = ""
-    routeKind: str = ""
-    status: str = ""  # extracted | skipped_no_url | skipped_runtime_budget | stopped_runtime_budget | render_failed | markdown_failed | model_failed | parse_failed | no_programme_found
-    httpStatus: int = 0
-    renderTimeMs: int = 0
-    markdownChars: int = 0
-    markdownPreview: str = ""
-    modelUsed: str = ""
-    extractedProgrammeCount: int = 0
-    extractedProgrammeName: str = ""
-    warnings: List[str] = Field(default_factory=list)
-    error: str = ""
-class CrawlDetailExtractionSummary(BaseModel):
-    enabled: bool = False
-    attempted: int = 0
-    extracted: int = 0
-    skipped: int = 0
-    failed: int = 0
-    maxDetailPages: int = 0
-    readyCandidatesAvailable: int = 0
-    detailPagesSelected: int = 0
-    totalDetailRenderTimeMs: int = 0
-    totalMarkdownChars: int = 0
-    stoppedByRuntimeBudget: bool = False
-    stoppedReason: str = ""
-    modelCallsAttempted: int = 0
-    modelCallsSkippedBudget: int = 0
-class CrawlApiListingCandidateDiagnostic(BaseModel):
-    sourceUrl: str = ""
-    apiUrl: str = ""
-    recordPath: str = ""
-    recordTitle: str = ""
-    recordUrl: str = ""
-    recordContentType: str = ""
-    status: str = ""
-    reason: str = ""
-    candidateKind: str = ""
-    routeKind: str = ""
-    confidence: int = 0
-class CrawlSearchApiReplayDiagnostic(BaseModel):
-    sourcePageUrl: str = ""
-    discoveredFrom: str = ""
-    templateUrl: str = ""
-    replayUrl: str = ""
-    status: str = ""
-    httpStatus: int = 0
-    candidateCount: int = 0
-    recordsScanned: int = 0
-    recordsRejected: int = 0
-    reason: str = ""
-class CrawlResponse(BaseModel):
-    seedUrl: str = ""
-    programmes: List[ExtractedProgram] = Field(default_factory=list)
-    programmeCount: int = 0
-    diagnostics: Optional[CrawlDiagnostics] = None
-    warnings: List[str] = Field(default_factory=list)
-    modelUsed: str = ""
-    source: str = "depth-1 crawl debug link analysis"
-    debug: bool = True
-    partial: bool = False
-    partialReason: str = ""
-
-    # Phase 1 debug outputs
-    debugFilteredLinks: List[dict] = Field(default_factory=list)
-    debugRejectedLinks: List[dict] = Field(default_factory=list)
-    debugSearchForms: List[CrawlSearchFormDiagnostic] = Field(default_factory=list)
-    debugInputs: List[CrawlInputDiagnostic] = Field(default_factory=list)
-    debugButtons: List[CrawlButtonDiagnostic] = Field(default_factory=list)
-    debugCapturedApis: List[CrawlApiDiagnostic] = Field(default_factory=list)
-    debugEmbeddedJsonHints: List[CrawlEmbeddedJsonDiagnostic] = Field(default_factory=list)
-    debugProgrammeTextBlocks: List[CrawlProgrammeTextBlockDiagnostic] = Field(default_factory=list)
-    debugProgrammeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
-    debugProgrammeCandidateQuality: Optional[CrawlProgrammeCandidateQualitySummary] = None
-    debugDetailExtraction: Optional[CrawlDetailExtractionSummary] = None
-    debugDetailExtractions: List[CrawlDetailExtractionDiagnostic] = Field(default_factory=list)
-    debugApiListingCandidates: List[CrawlApiListingCandidateDiagnostic] = Field(default_factory=list)
-    debugSearchApiReplay: List[CrawlSearchApiReplayDiagnostic] = Field(default_factory=list)
-    debugSourceDiscovery: Optional[CrawlSourceDiscoverySummary] = None
-    debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
-    debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
-    debugSupportSourceCandidates: List[CrawlSupportSourceCandidate] = Field(default_factory=list)
 class CrawlRuntimeBudget:
     def __init__(
         self,
@@ -10237,8 +9613,6 @@ def text_from_html(html: str, limit: int = 80_000) -> str:
     return plain[:limit]
 
 
-DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE = 180
-DETAIL_SNAPSHOT_SWITCH_MARGIN = 40
 DETAIL_SNAPSHOT_HIGH_VALUE_TERMS = (
     "fees",
     "tuition",

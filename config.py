@@ -1,0 +1,78 @@
+import os
+
+
+# ---------------------------------------------------------------------------
+# Server-side extraction / model configuration
+# ---------------------------------------------------------------------------
+
+SHARED_PASSWORD      = os.environ.get("SHARED_PASSWORD", "")
+OPENROUTER_API_KEY   = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL     = os.environ.get("OPENROUTER_MODEL") or "deepseek/deepseek-chat-v3-0324:free"
+OPENROUTER_URL       = "https://openrouter.ai/api/v1/chat/completions"
+MAX_EXTRACTION_CHARS = 80_000
+MAX_EXTRACTION_MARKDOWN_CHARS = int(os.getenv("MAX_EXTRACTION_MARKDOWN_CHARS", str(MAX_EXTRACTION_CHARS)))
+NORMALIZE_PROGRAM_TITLE_AWARD_ORDER = (
+    os.getenv("NORMALIZE_PROGRAM_TITLE_AWARD_ORDER", "1")
+    .strip()
+    .lower()
+    not in {"0", "false", "no", "off"}
+)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+ALLOWED_ORIGINS = [
+    "https://www.uniscrape.com",
+    "https://uniscrape.com",
+]
+ALLOWED_ORIGIN_REGEX = r"http://localhost(:\d+)?"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+
+NAVIGATION_TIMEOUT_MS   = 30_000
+NETWORK_IDLE_TIMEOUT_MS = 15_000
+POST_LOAD_WAIT_MS       = 2_000
+POST_SCROLL_WAIT_MS     = 800
+POST_CLICK_WAIT_MS      = 1_500
+MAX_LINKS               = 1000
+MAX_PROGRAM_LINKS       = 300
+MAX_PROGRAM_CARDS       = 300
+MAX_CAPTURED_RESPONSES  = 20   # max network responses to keep
+MAX_RESPONSE_BODY_CHARS = 80_000
+MAX_PAGINATION_PAGES    = 5    # max extra pages to follow during pagination
+
+
+# ---- Depth-1 crawl config: Phase 1 link analysis only ----
+
+CRAWL_DEFAULT_MAX_PAGES = 20
+CRAWL_HARD_MAX_PAGES = 50
+
+# Present now for request compatibility, but not used for detail crawling in Phase 1.
+CRAWL_DEFAULT_DELAY_MS = 1500
+CRAWL_MIN_DELAY_MS = 800
+CRAWL_MAX_DELAY_MS = 5000
+
+# Minimum score for a link to be considered a likely programme detail page.
+CRAWL_LINK_SCORE_THRESHOLD = 10
+
+
+# ---- Phase 1.2 programme candidate config ----
+
+PROGRAMME_CANDIDATE_MIN_CONFIDENCE = 40
+PROGRAMME_CANDIDATE_MAX_DEBUG = 300
+
+
+# ---- Phase 1.3 source page discovery config ----
+
+SOURCE_PAGE_MIN_SCORE = 20
+SOURCE_PAGE_ANALYSE_MIN_SCORE = 35
+
+
+DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE = 180
+DETAIL_SNAPSHOT_SWITCH_MARGIN = 40
