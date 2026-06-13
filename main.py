@@ -3,6 +3,7 @@ UniScrape Backend - main.py v3.0
 """
 
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -817,8 +818,15 @@ class ExtractResponse(BaseModel):
     markdownCharsAfterPreparser: int = 0
     markdownCharsAfterCompaction: int = 0
     debugMarkdownCompaction: dict = Field(default_factory=dict)
+    debugPipelineFingerprints: dict = Field(default_factory=dict)
     debugExtractionMode: dict = Field(default_factory=dict)
     debugCatalogExtraction: dict = Field(default_factory=dict)
+
+
+def stable_text_hash(value: str | None) -> str:
+    if not value:
+        return ""
+    return hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
 def is_valid_access_code(value: Optional[str]) -> bool:
@@ -3624,6 +3632,48 @@ RULES:
 - Skip navigation labels, news, events, staff pages, privacy/cookie text, social links, and unrelated marketing.
 - Source URL for context only: {source_url}
 """
+
+
+def build_programme_model_prompt_hash(
+    markdown: str,
+    source_url: str,
+    page_type: str = "unknown",
+    instruction_prefix: str = "",
+    max_programmes: Optional[int] = None,
+) -> str:
+    system_prompt = build_extraction_system_prompt(source_url)
+
+    user_prefix = str(instruction_prefix or "").strip()
+    if max_programmes is not None:
+        user_prefix = (
+            user_prefix
+            + f"\n\nReturn at most {int(max_programmes)} programme object(s) from this content."
+        ).strip()
+
+    user_content = f"Detected page type: {page_type}\n\nContent:\n\n{markdown}"
+    if user_prefix:
+        user_content = f"{user_prefix}\n\n{user_content}"
+
+    return stable_text_hash(f"system:{system_prompt}\n\nuser:{user_content}")
+
+
+def build_catalog_model_prompt_hash(
+    markdown: str,
+    source_url: str = "",
+    university_name_hint: str = "",
+    page_type: str = "unknown",
+) -> str:
+    system_prompt = build_catalog_extraction_system_prompt(
+        source_url=source_url,
+        university_name_hint=university_name_hint,
+    )
+    user_content = (
+        f"Detected page type: {page_type}\n\n"
+        "Extract catalog rows only from this content.\n\n"
+        f"Content:\n\n{markdown}"
+    )
+
+    return stable_text_hash(f"system:{system_prompt}\n\nuser:{user_content}")
 
 
 def extract_json_payload_from_model_text(text: str):
@@ -10559,8 +10609,17 @@ async def extract(request: ExtractRequest):
 
     # Reuse /render as the single source of truth for acquisition.
     render_data = await render(RenderRequest(url=request.url))
+    rendered_html = render_data.html or ""
+    cleaned_html = (
+        text_from_html(
+            rendered_html,
+            limit=max(MAX_EXTRACTION_MARKDOWN_CHARS * 3, 160_000),
+        )
+        if request.debug else ""
+    )
 
     markdown = build_extraction_markdown(render_data, url_str)
+    raw_markdown = markdown
 
     markdown_before_preparser = markdown
     page_type = detect_page_type(markdown_before_preparser, url_str)
@@ -10577,11 +10636,42 @@ async def extract(request: ExtractRequest):
 
     markdown_chars_before = len(markdown_before_preparser or "")
     markdown_chars_after = len(markdown or "")
+    preparsed_markdown = markdown
     markdown, markdown_compaction_diagnostics = compact_markdown_for_extraction(
         markdown,
         max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
     )
     markdown_chars_after_compaction = len(markdown or "")
+    model_prompt_hash = ""
+    if request.debug:
+        if extraction_mode == "catalog":
+            model_prompt_hash = build_catalog_model_prompt_hash(
+                markdown=markdown,
+                source_url=url_str,
+                page_type=page_type,
+            )
+        else:
+            model_prompt_hash = build_programme_model_prompt_hash(
+                markdown=markdown,
+                source_url=url_str,
+                page_type=page_type,
+            )
+
+    debug_pipeline_fingerprints = {
+        "renderedHtmlHash": stable_text_hash(rendered_html),
+        "cleanedHtmlHash": stable_text_hash(cleaned_html),
+        "rawMarkdownHash": stable_text_hash(raw_markdown),
+        "preparsedMarkdownHash": stable_text_hash(preparsed_markdown),
+        "compactedMarkdownHash": stable_text_hash(markdown),
+        "modelPromptHash": model_prompt_hash,
+        "renderedHtmlChars": len(rendered_html),
+        "cleanedHtmlChars": len(cleaned_html),
+        "rawMarkdownChars": len(raw_markdown or ""),
+        "preparsedMarkdownChars": markdown_chars_after,
+        "compactedMarkdownChars": markdown_chars_after_compaction,
+        "pageType": page_type,
+        "extractionMode": extraction_mode,
+    } if request.debug else {}
 
     warnings = list(render_data.warnings or [])
     warnings.append(
@@ -10625,6 +10715,7 @@ async def extract(request: ExtractRequest):
                 markdownCharsAfterPreparser=markdown_chars_after,
                 markdownCharsAfterCompaction=markdown_chars_after_compaction,
                 debugMarkdownCompaction=markdown_compaction_diagnostics,
+                debugPipelineFingerprints=debug_pipeline_fingerprints,
                 debugExtractionMode=debug_extraction_mode,
                 debugCatalogExtraction={
                     "rowCount": 0,
@@ -10659,6 +10750,7 @@ async def extract(request: ExtractRequest):
             markdownCharsAfterPreparser=markdown_chars_after,
             markdownCharsAfterCompaction=markdown_chars_after_compaction,
             debugMarkdownCompaction=markdown_compaction_diagnostics,
+            debugPipelineFingerprints=debug_pipeline_fingerprints,
             debugExtractionMode=debug_extraction_mode,
             debugCatalogExtraction={
                 "rowCount": 0,
@@ -10713,6 +10805,7 @@ async def extract(request: ExtractRequest):
             markdownCharsAfterPreparser=markdown_chars_after,
             markdownCharsAfterCompaction=markdown_chars_after_compaction,
             debugMarkdownCompaction={},
+            debugPipelineFingerprints={},
             debugExtractionMode={},
             debugCatalogExtraction={},
         )
@@ -10759,6 +10852,7 @@ async def extract(request: ExtractRequest):
         markdownCharsAfterPreparser=markdown_chars_after,
         markdownCharsAfterCompaction=markdown_chars_after_compaction,
         debugMarkdownCompaction=markdown_compaction_diagnostics if request.debug else {},
+        debugPipelineFingerprints=debug_pipeline_fingerprints if request.debug else {},
         debugExtractionMode=debug_extraction_mode if request.debug else {},
         debugCatalogExtraction={},
     )
