@@ -3938,15 +3938,14 @@ def extract_balanced_json_objects_from_text(text: str, max_objects: int = 1000) 
     """
     Extract balanced JSON object substrings from model text.
 
-    This is a recovery helper for catalog mode only. It does not repair individual
-    malformed objects; it simply salvages valid row objects when the outer array
-    or wrapper JSON is malformed.
+    This captures nested objects too, which is important for catalog responses
+    shaped like {"catalogRows": [{...}, {...}]} when the outer wrapper JSON is
+    malformed but individual row objects are still valid.
     """
     source = str(text or "")
     objects: list[str] = []
 
-    depth = 0
-    start = -1
+    stack: list[int] = []
     in_string = False
     escape = False
 
@@ -3965,23 +3964,24 @@ def extract_balanced_json_objects_from_text(text: str, max_objects: int = 1000) 
             continue
 
         if char == "{":
-            if depth == 0:
-                start = index
-            depth += 1
+            stack.append(index)
             continue
 
         if char == "}":
-            if depth <= 0:
+            if not stack:
                 continue
 
-            depth -= 1
-            if depth == 0 and start != -1:
-                candidate = source[start:index + 1]
-                objects.append(candidate)
-                start = -1
+            start = stack.pop()
+            candidate = source[start:index + 1]
 
-                if len(objects) >= max_objects:
-                    break
+            # Store every balanced object, including nested row objects.
+            objects.append(candidate)
+
+            if len(objects) >= max_objects:
+                break
+
+    # Smaller/nested objects are usually the useful row objects. Put them first.
+    objects.sort(key=len)
 
     return objects
 
