@@ -443,7 +443,6 @@ PROGRAMME_CANDIDATE_TITLE_DEGREE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 # ---- Phase 1.3 source page discovery config ----
 
 SOURCE_PAGE_MIN_SCORE = 20
@@ -610,14 +609,12 @@ IRRELEVANT_ROUTE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 # ---------------------------------------------------------------------------
 # Playwright browser lifecycle
 # ---------------------------------------------------------------------------
 
 _playwright = None
 _browser    = None
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -638,18 +635,15 @@ async def lifespan(app: FastAPI):
     await _playwright.stop()
     print("Playwright browser stopped.")
 
-
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
-
 app = FastAPI(
     title="UniScrape API",
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
     version="4.2.4",
     lifespan=lifespan,
 )
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -658,20 +652,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
-
 class RenderRequest(BaseModel):
     url: HttpUrl
-
 
 class RenderLink(BaseModel):
     text:  str = ""
     href:  str = ""
     title: str = ""
-
 
 class ProgramCard(BaseModel):
     title:  str = ""
@@ -679,14 +669,12 @@ class ProgramCard(BaseModel):
     text:   str = ""
     source: str = ""
 
-
 class CapturedProgram(BaseModel):
     """A single program record extracted from a captured network response."""
     name:  str = ""
     url:   str = ""
     level: str = ""
     extra: dict = Field(default_factory=dict)
-
 
 class CapturedApiResponse(BaseModel):
     """A network response that looks like it may contain course/programme data."""
@@ -697,7 +685,6 @@ class CapturedApiResponse(BaseModel):
     programs:       List[CapturedProgram] = Field(default_factory=list)
     programCount:   int = 0
     hasStrongSignal: bool = False
-
 
 class RenderStats(BaseModel):
     htmlLength:           int
@@ -714,7 +701,6 @@ class RenderStats(BaseModel):
     interactedSnapshotScore: int = 0
     finalPageUrl:         str = ""
 
-
 class RenderResponse(BaseModel):
     url:              str
     html:             str
@@ -727,23 +713,19 @@ class RenderResponse(BaseModel):
     warnings:         List[str] = Field(default_factory=list)
     source:           str = "playwright"
 
-
 class ExtractRequest(BaseModel):
     url: HttpUrl
     password: str = ""
     debug: bool = False
     extractionMode: str = "audit"
 
-
 class VerifyAccessRequest(BaseModel):
     accessCode: str = ""
     password: str = ""
 
-
 class VerifyAccessResponse(BaseModel):
     ok: bool = True
     valid: bool = True
-
 
 class ExtractedProgram(BaseModel):
     name: str = ""
@@ -791,8 +773,6 @@ class ExtractedProgram(BaseModel):
     interview: str = ""
     narrow_subject: str = ""
     broad_subject: str = ""
-
-
 class CatalogCourseRow(BaseModel):
     courseName: str = ""
     universityName: str = ""
@@ -805,7 +785,6 @@ class CatalogCourseRow(BaseModel):
     location: str = ""
     language: str = ""
     modeOfStudy: str = ""
-
 class ExtractResponse(BaseModel):
     programs: List[ExtractedProgram] = Field(default_factory=list)
     programCount: int = 0
@@ -828,16 +807,13 @@ class ExtractResponse(BaseModel):
     debugExtractionMode: dict = Field(default_factory=dict)
     debugCatalogExtraction: dict = Field(default_factory=dict)
 
-
 def stable_text_hash(value: str | None) -> str:
     if not value:
         return ""
     return hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
-
 def is_valid_access_code(value: Optional[str]) -> bool:
     return bool(SHARED_PASSWORD) and bool(value) and value == SHARED_PASSWORD
-
 
 def require_valid_access_code(
     value: Optional[str],
@@ -851,11 +827,8 @@ def require_valid_access_code(
     if not is_valid_access_code(value):
         raise HTTPException(status_code=401, detail=invalid_detail)
 
-
 def verify_access_code_from_request(request: VerifyAccessRequest) -> str:
     return request.accessCode or request.password or ""
-
-
 class CrawlRequest(BaseModel):
     url: HttpUrl
     password: str = ""
@@ -1002,8 +975,6 @@ class CrawlRequest(BaseModel):
         le=8,
         description="Maximum loaded script bundle URLs to fetch and inspect for search API templates per source page.",
     )
-
-
 class CrawlSearchFormDiagnostic(BaseModel):
     action: str = ""
     method: str = ""
@@ -1013,8 +984,6 @@ class CrawlSearchFormDiagnostic(BaseModel):
     inputs: List[dict] = Field(default_factory=list)
     selects: List[dict] = Field(default_factory=list)
     buttons: List[dict] = Field(default_factory=list)
-
-
 class CrawlInputDiagnostic(BaseModel):
     tag: str = ""
     type: str = ""
@@ -1024,8 +993,6 @@ class CrawlInputDiagnostic(BaseModel):
     value: str = ""
     ariaLabel: str = ""
     text: str = ""
-
-
 class CrawlButtonDiagnostic(BaseModel):
     tag: str = ""
     type: str = ""
@@ -1033,8 +1000,6 @@ class CrawlButtonDiagnostic(BaseModel):
     ariaLabel: str = ""
     id: str = ""
     className: str = ""
-
-
 class CrawlApiDiagnostic(BaseModel):
     url: str = ""
     contentType: str = ""
@@ -1042,15 +1007,11 @@ class CrawlApiDiagnostic(BaseModel):
     hasStrongSignal: bool = False
     programCount: int = 0
     bodyPreview: str = ""
-
-
 class CrawlEmbeddedJsonDiagnostic(BaseModel):
     source: str = ""
     keyHint: str = ""
     textPreview: str = ""
     score: int = 0
-
-
 class CrawlProgrammeTextBlockDiagnostic(BaseModel):
     text: str = ""
     tag: str = ""
@@ -1058,8 +1019,6 @@ class CrawlProgrammeTextBlockDiagnostic(BaseModel):
     id: str = ""
     score: int = 0
     nearbyHref: str = ""
-
-
 class CrawlProgrammeCandidate(BaseModel):
     """
     A likely programme record or programme detail URL discovered before extraction.
@@ -1080,8 +1039,6 @@ class CrawlProgrammeCandidate(BaseModel):
     resolvedUrl: str = ""
     urlKind: str = ""
     qualityFlags: List[str] = Field(default_factory=list)
-
-
 class CrawlNextSourceCandidate(BaseModel):
     """
     A discovered page that may lead to programme candidates but is not itself
@@ -1094,8 +1051,6 @@ class CrawlNextSourceCandidate(BaseModel):
     reasons: List[str] = Field(default_factory=list)
     sourceUrl: str = ""
     discoveredFrom: str = ""
-
-
 class CrawlSupportSourceCandidate(BaseModel):
     """
     A page likely useful later for enrichment, not for programme detail crawling.
@@ -1107,8 +1062,6 @@ class CrawlSupportSourceCandidate(BaseModel):
     score: int = 0
     reasons: List[str] = Field(default_factory=list)
     sourceUrl: str = ""
-
-
 class CrawlSourcePageCandidate(BaseModel):
     """
     A page likely to contain or lead to programme candidates.
@@ -1134,8 +1087,6 @@ class CrawlSourcePageCandidate(BaseModel):
     discoveryMode: str = ""
     warnings: List[str] = Field(default_factory=list)
     analysisWave: int = 0
-
-
 class CrawlSourceDiscoverySummary(BaseModel):
     enabled: bool = False
     seedLooksProgrammeBearing: bool = False
@@ -1151,8 +1102,6 @@ class CrawlSourceDiscoverySummary(BaseModel):
     secondWaveBestSourceUrl: str = ""
     secondWaveBestCandidateCount: int = 0
     totalAnalysedSourcePages: int = 0
-
-
 class CrawlDiagnostics(BaseModel):
     rootPageType: str = ""
     discoveryMode: str = ""
@@ -1245,8 +1194,6 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromSecondWave: int = 0
     nextSourceCandidatesAfterExpansion: int = 0
     totalSeedRenderTimeMs: int = 0
-
-
 class CrawlProgrammeCandidateQualitySummary(BaseModel):
     total: int = 0
     readyForPhase2: int = 0
@@ -1265,8 +1212,6 @@ class CrawlProgrammeCandidateQualitySummary(BaseModel):
     newsUrlLeaks: int = 0
     suspiciousUrls: int = 0
     examplesNeedingReview: List[dict] = Field(default_factory=list)
-
-
 class CrawlDetailExtractionDiagnostic(BaseModel):
     candidateName: str = ""
     candidateUrl: str = ""
@@ -1284,8 +1229,6 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     extractedProgrammeName: str = ""
     warnings: List[str] = Field(default_factory=list)
     error: str = ""
-
-
 class CrawlDetailExtractionSummary(BaseModel):
     enabled: bool = False
     attempted: int = 0
@@ -1301,8 +1244,6 @@ class CrawlDetailExtractionSummary(BaseModel):
     stoppedReason: str = ""
     modelCallsAttempted: int = 0
     modelCallsSkippedBudget: int = 0
-
-
 class CrawlApiListingCandidateDiagnostic(BaseModel):
     sourceUrl: str = ""
     apiUrl: str = ""
@@ -1315,8 +1256,6 @@ class CrawlApiListingCandidateDiagnostic(BaseModel):
     candidateKind: str = ""
     routeKind: str = ""
     confidence: int = 0
-
-
 class CrawlSearchApiReplayDiagnostic(BaseModel):
     sourcePageUrl: str = ""
     discoveredFrom: str = ""
@@ -1328,8 +1267,6 @@ class CrawlSearchApiReplayDiagnostic(BaseModel):
     recordsScanned: int = 0
     recordsRejected: int = 0
     reason: str = ""
-
-
 class CrawlResponse(BaseModel):
     seedUrl: str = ""
     programmes: List[ExtractedProgram] = Field(default_factory=list)
@@ -1361,8 +1298,6 @@ class CrawlResponse(BaseModel):
     debugSourcePageCandidates: List[CrawlSourcePageCandidate] = Field(default_factory=list)
     debugNextSourceCandidates: List[CrawlNextSourceCandidate] = Field(default_factory=list)
     debugSupportSourceCandidates: List[CrawlSupportSourceCandidate] = Field(default_factory=list)
-
-
 class CrawlRuntimeBudget:
     def __init__(
         self,
@@ -1408,7 +1343,6 @@ class CrawlRuntimeBudget:
     def detail_budget_exhausted(self) -> bool:
         return self.detail_elapsed_ms() >= self.max_detail_runtime_ms or self.should_stop_soft()
 
-
 def runtime_status(runtime: CrawlRuntimeBudget) -> dict:
     return {
         "elapsedMs": runtime.elapsed_ms(),
@@ -1418,7 +1352,6 @@ def runtime_status(runtime: CrawlRuntimeBudget) -> dict:
         "discoveryElapsedMs": runtime.discovery_elapsed_ms(),
         "detailElapsedMs": runtime.detail_elapsed_ms(),
     }
-
 
 def runtime_stage_timeout_seconds(runtime: CrawlRuntimeBudget, stage: str = "detail") -> float:
     total_budget_ms = max(0, runtime.remaining_ms() - runtime.soft_timeout_buffer_ms)
@@ -1432,13 +1365,11 @@ def runtime_stage_timeout_seconds(runtime: CrawlRuntimeBudget, stage: str = "det
     budget_ms = min(total_budget_ms, stage_budget_ms)
     return max(1.0, budget_ms / 1000)
 
-
 def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRuntimeBudget):
     diagnostics.runtimeElapsedMs = runtime.elapsed_ms()
     diagnostics.runtimeRemainingMs = runtime.remaining_ms()
     diagnostics.runtimeSoftStopTriggered = runtime.should_stop_soft()
     diagnostics.runtimeHardStopTriggered = runtime.should_stop()
-
 
 def mark_partial(
     diagnostics: CrawlDiagnostics,
@@ -1453,7 +1384,6 @@ def mark_partial(
     update_runtime_diagnostics(diagnostics, runtime)
     if reason and reason not in warnings:
         warnings.append(reason)
-
 
 def build_empty_partial_crawl_response(
     seed_url: str,
@@ -1563,7 +1493,6 @@ def is_vendor_or_asset_response(url: str, content_type: str = "") -> bool:
         return True
 
     return False
-
 
 def should_capture_response(url: str, content_type: str) -> bool:
     """Decide whether a network response is worth inspecting for structured program data."""
@@ -2084,7 +2013,6 @@ def preparse_program_blocks(markdown: str) -> str:
 
     return combined
 
-
 MARKDOWN_COMPACTION_POSITIVE_SIGNALS = [
     ("entry requirements", 18, "entry requirements"),
     ("admission requirements", 16, "entry requirements"),
@@ -2172,7 +2100,6 @@ MARKDOWN_COMPACTION_DEGREE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 def normalize_markdown_section_for_dedupe(text: str) -> str:
     cleaned = str(text or "").lower()
     cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.DOTALL)
@@ -2180,7 +2107,6 @@ def normalize_markdown_section_for_dedupe(text: str) -> str:
     cleaned = re.sub(r"[^a-z0-9\s]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:4000]
-
 
 def extract_markdown_section_title(text: str) -> str:
     for line in str(text or "").splitlines():
@@ -2191,7 +2117,6 @@ def extract_markdown_section_title(text: str) -> str:
             return re.sub(r"^#{1,6}\s+", "", stripped).strip()[:160]
         return stripped[:160]
     return ""
-
 
 def markdown_blocks_for_compaction(text: str) -> list[str]:
     """
@@ -2241,7 +2166,6 @@ def markdown_blocks_for_compaction(text: str) -> list[str]:
         return chunks
 
     return blocks
-
 
 def split_oversized_markdown_section(section: dict, max_section_chars: int = 12000) -> list[dict]:
     text = section.get("text", "") or ""
@@ -2294,7 +2218,6 @@ def split_oversized_markdown_section(section: dict, max_section_chars: int = 120
     flush()
     return out or [section]
 
-
 def split_markdown_into_compaction_sections(markdown: str) -> list[dict]:
     sections: list[dict] = []
     current: list[str] = []
@@ -2334,7 +2257,6 @@ def split_markdown_into_compaction_sections(markdown: str) -> list[dict]:
         section["index"] = idx
         section["chars"] = len(section.get("text", "") or "")
     return expanded
-
 
 def score_markdown_compaction_section(text: str, title: str = "", index: int = 0) -> tuple[int, list[str], bool]:
     blob = f"{title}\n{text}".lower()
@@ -2376,7 +2298,6 @@ def score_markdown_compaction_section(text: str, title: str = "", index: int = 0
 
     score = max(0, score)
     return score, list(dict.fromkeys(hints))[:12], is_noise
-
 
 def trim_markdown_section_for_budget(section: dict, budget: int) -> tuple[str, bool]:
     if budget <= 0:
@@ -2424,7 +2345,6 @@ def trim_markdown_section_for_budget(section: dict, budget: int) -> tuple[str, b
 
     body = "\n\n".join(block for _idx, block in sorted(chosen, key=lambda item: item[0]))
     return (prefix + marker + body).strip(), True
-
 
 def compact_markdown_for_extraction(markdown: str, max_chars: int = MAX_EXTRACTION_MARKDOWN_CHARS) -> tuple[str, dict]:
     """
@@ -2619,7 +2539,6 @@ def compact_markdown_for_extraction(markdown: str, max_chars: int = MAX_EXTRACTI
 
     return output, diagnostics
 
-
 def strip_detail_page_listing_context(markdown: str) -> str:
     """
     Remove listing-only sections from detail-page markdown before sending it to the model.
@@ -2673,7 +2592,6 @@ def _normalise_for_match(value: str) -> str:
     value = re.sub(r"[^a-z0-9]+", " ", value)
     return " ".join(value.split())
 
-
 def _source_slug_keywords(source_url: str) -> list[str]:
     slug = _last_url_slug(source_url)
     words = _slug_to_words(slug)
@@ -2685,7 +2603,6 @@ def _source_slug_keywords(source_url: str) -> list[str]:
     }
 
     return [word for word in words if word not in ignored and len(word) >= 3]
-
 
 def enforce_single_program_for_detail_page(
     programs: list,
@@ -2780,16 +2697,13 @@ def _normalise_url_path(url: str) -> str:
 
     return path
 
-
 def _url_path_segments(url: str) -> list[str]:
     path = _normalise_url_path(url)
     return [segment for segment in path.strip("/").split("/") if segment]
 
-
 def _last_url_slug(url: str) -> str:
     segments = _url_path_segments(url)
     return segments[-1] if segments else ""
-
 
 def _slug_to_words(slug: str) -> list[str]:
     import re
@@ -2798,7 +2712,6 @@ def _slug_to_words(slug: str) -> list[str]:
     slug = re.sub(r"[^a-z0-9]+", " ", slug)
     words = [w for w in slug.split() if w]
     return words
-
 
 def _looks_like_listing_url(url: str) -> bool:
     from urllib.parse import urlparse, parse_qs
@@ -2892,7 +2805,6 @@ def _looks_like_listing_url(url: str) -> bool:
 
     return False
 
-
 def _looks_like_specific_program_slug(url: str) -> bool:
     import re
 
@@ -2968,7 +2880,6 @@ def _looks_like_specific_program_slug(url: str) -> bool:
     ]
 
     return len(meaningful_words) >= 4
-
 
 def _count_markdown_program_links(markdown: str) -> int:
     import re
@@ -3072,7 +2983,6 @@ def _detail_content_score(markdown: str, url: str) -> int:
 
     return score
 
-
 def detect_page_type(markdown: str, url: str = "") -> str:
     """
     Classify a rendered university page as:
@@ -3166,7 +3076,6 @@ def detect_page_type(markdown: str, url: str = "") -> str:
     # Many links/cards without a dominant detail signal = listing.
     if program_link_count >= 6 or grouped_card_count >= 3:
         return "listing"
-
     return "unknown"
 
 def is_security_challenge_text(text: str) -> bool:
@@ -3190,7 +3099,6 @@ def is_security_challenge_text(text: str) -> bool:
     ]
     return any(signal in lower for signal in signals)
 
-
 def render_data_is_security_challenge(render_data: RenderResponse, markdown: str = "") -> bool:
     """Check render output and captured responses for bot/security challenge content."""
     pieces = [
@@ -3201,7 +3109,6 @@ def render_data_is_security_challenge(render_data: RenderResponse, markdown: str
         "\n".join(f"{api.endpointUrl}\n{api.bodyPreview}" for api in render_data.capturedApis[:10]),
     ]
     return is_security_challenge_text("\n".join(p for p in pieces if p))
-
 
 def build_extraction_system_prompt(source_url: str) -> str:
     return f"""You are UniScrape, a precise university programme data extraction engine.
@@ -3688,7 +3595,6 @@ async def call_openrouter(
         f"Raw response (first 500 chars): {str(raw_text)[:500]}"
     )
 
-
 def normalize_extraction_mode(value: Optional[str]) -> str:
     """
     Normalize supported /extract modes while preserving audit as the safe default.
@@ -3699,7 +3605,6 @@ def normalize_extraction_mode(value: Optional[str]) -> str:
     if raw in {"catalog", "catalogue"}:
         return "catalog"
     return "audit"
-
 
 def extraction_mode_was_unknown(value: Optional[str]) -> bool:
     raw = str(value or "").strip().lower()
@@ -3764,7 +3669,6 @@ RULES:
 - Source URL for context only: {source_url}
 """
 
-
 def build_programme_model_prompt_hash(
     markdown: str,
     source_url: str,
@@ -3787,7 +3691,6 @@ def build_programme_model_prompt_hash(
 
     return stable_text_hash(f"system:{system_prompt}\n\nuser:{user_content}")
 
-
 def build_catalog_model_prompt_hash(
     markdown: str,
     source_url: str = "",
@@ -3805,7 +3708,6 @@ def build_catalog_model_prompt_hash(
     )
 
     return stable_text_hash(f"system:{system_prompt}\n\nuser:{user_content}")
-
 
 def extract_json_payload_from_model_text(text: str):
     """
@@ -3851,7 +3753,6 @@ def extract_json_payload_from_model_text(text: str):
 
     raise ValueError(f"Could not parse catalog JSON response: {last_error or 'no JSON object/array found'}")
 
-
 def normalize_catalog_level_of_study(value: str, course_name: str = "") -> str:
     raw = " ".join(f"{value or ''} {course_name or ''}".split()).lower()
     explicit = str(value or "").strip()
@@ -3877,7 +3778,6 @@ def normalize_catalog_level_of_study(value: str, course_name: str = "") -> str:
         return "Other"
     return "Unknown"
 
-
 def catalog_row_field_value(item: dict, *keys: str) -> str:
     if not isinstance(item, dict):
         return ""
@@ -3894,7 +3794,6 @@ def catalog_row_field_value(item: dict, *keys: str) -> str:
         if text:
             return text
     return ""
-
 
 def coerce_catalog_rows_from_payload(
     payload,
@@ -4022,12 +3921,127 @@ def coerce_catalog_rows_from_payload(
 
     return rows, warnings, deduped
 
+def extract_balanced_json_objects_from_text(text: str, max_objects: int = 1000) -> list[str]:
+    """
+    Extract balanced JSON object substrings from model text.
+
+    This is a recovery helper for catalog mode only. It does not repair individual
+    malformed objects; it simply salvages valid row objects when the outer array
+    or wrapper JSON is malformed.
+    """
+    source = str(text or "")
+    objects: list[str] = []
+
+    depth = 0
+    start = -1
+    in_string = False
+    escape = False
+
+    for index, char in enumerate(source):
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+            continue
+
+        if char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+            continue
+
+        if char == "}":
+            if depth <= 0:
+                continue
+
+            depth -= 1
+            if depth == 0 and start != -1:
+                candidate = source[start:index + 1]
+                objects.append(candidate)
+                start = -1
+
+                if len(objects) >= max_objects:
+                    break
+
+    return objects
+
+def coerce_catalog_rows_from_jsonish_text(
+    text: str,
+    source_url: str = "",
+    max_rows: int = 500,
+) -> tuple[list[CatalogCourseRow], list[str], int]:
+    """
+    Best-effort catalog parser fallback.
+
+    Used only when the model's outer JSON is invalid. It tries to salvage valid
+    row objects from the response instead of failing the entire catalog run.
+    """
+    warnings: list[str] = []
+    recovered_items: list[dict] = []
+    skipped = 0
+
+    for object_text in extract_balanced_json_objects_from_text(text, max_objects=max_rows * 3):
+        try:
+            obj = json.loads(object_text)
+        except json.JSONDecodeError:
+            skipped += 1
+            continue
+
+        if not isinstance(obj, dict):
+            skipped += 1
+            continue
+
+        # Skip wrapper objects like {"catalogRows": [...]} here because the strict
+        # parser already handles valid wrappers. This fallback is for row objects.
+        if any(key in obj for key in [
+            "courseName",
+            "course_name",
+            "name",
+            "course",
+            "programme",
+            "program",
+            "courseUrl",
+            "course_url",
+            "url",
+            "levelOfStudy",
+            "level_of_study",
+            "credits",
+            "duration",
+            "fees",
+        ]):
+            recovered_items.append(obj)
+        else:
+            skipped += 1
+
+        if len(recovered_items) >= max_rows:
+            break
+
+    if skipped:
+        warnings.append(f"Recovered catalog rows from malformed JSON; skipped {skipped} malformed/non-row object(s).")
+
+    if not recovered_items:
+        warnings.append("Could not recover any valid catalog row objects from malformed JSON.")
+        return [], warnings, 0
+
+    rows, row_warnings, deduped = coerce_catalog_rows_from_payload(
+        recovered_items,
+        source_url=source_url,
+        max_rows=max_rows,
+    )
+    warnings.extend(row_warnings)
+    return rows, warnings, deduped
 
 def parse_catalog_model_response(text: str) -> list[CatalogCourseRow]:
     payload = extract_json_payload_from_model_text(text)
     rows, _warnings, _deduped = coerce_catalog_rows_from_payload(payload)
     return rows
-
 
 async def run_catalog_model_extraction(
     markdown: str,
@@ -4069,7 +4083,7 @@ async def run_catalog_model_extraction(
             json={
                 "model": model_used,
                 "max_tokens": 12000,
-                "temperature": 0.1,
+                "temperature": 0,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
@@ -4090,11 +4104,23 @@ async def run_catalog_model_extraction(
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"Unexpected OpenRouter response shape: {str(exc)}")
 
-    payload = extract_json_payload_from_model_text(raw_text)
-    rows, parser_warnings, deduped = coerce_catalog_rows_from_payload(
+    try:
+        payload = extract_json_payload_from_model_text(raw_text)
+        rows, parser_warnings, deduped = coerce_catalog_rows_from_payload(
         payload,
         source_url=source_url,
     )
+    except ValueError as exc:
+        rows, parser_warnings, deduped = coerce_catalog_rows_from_jsonish_text(
+        raw_text,
+        source_url=source_url,
+    )
+    parser_warnings.insert(0, f"Strict catalog JSON parse failed; used recovery parser. Error: {str(exc)}")
+
+    if not rows:
+        raise ValueError(
+            f"Could not parse catalog JSON response and recovery found no valid rows: {str(exc)}"
+        )
     diagnostics = {
         "rowCount": len(rows),
         "parserWarnings": parser_warnings,
@@ -4103,7 +4129,6 @@ async def run_catalog_model_extraction(
         "modelUsed": model_used,
     }
     return rows, model_used, diagnostics
-
 
 def extracted_program_field_names() -> set[str]:
     fields = getattr(ExtractedProgram, "model_fields", None)
