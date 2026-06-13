@@ -3522,7 +3522,7 @@ async def call_openrouter(
             json={
                 "model": OPENROUTER_MODEL,
                 "max_tokens": 24000,
-                "temperature": 0.1,
+                "temperature": 0,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
@@ -3585,10 +3585,23 @@ async def call_openrouter(
             if isinstance(parsed, list):
                 return parsed
         except json.JSONDecodeError as exc:
+            recovered = recover_programme_objects_from_jsonish_text(raw_text)
+            if recovered:
+                return recovered
+
             raise ValueError(
                 f"Could not parse extracted JSON array: {exc}. "
                 f"Raw response (first 500 chars): {str(raw_text)[:500]}"
             )
+
+    recovered = recover_programme_objects_from_jsonish_text(raw_text)
+    if recovered:
+        return recovered
+
+    raise ValueError(
+        f"Could not parse model response as JSON array. "
+        f"Raw response (first 500 chars): {str(raw_text)[:500]}"
+    )
 
     raise ValueError(
         f"Could not parse model response as JSON array. "
@@ -3972,6 +3985,41 @@ def extract_balanced_json_objects_from_text(text: str, max_objects: int = 1000) 
 
     return objects
 
+def recover_programme_objects_from_jsonish_text(
+    text: str,
+    max_programmes: int = 500,
+) -> list[dict]:
+    """
+    Best-effort recovery for audit mode when the model returns malformed JSON.
+
+    This salvages valid programme objects from a broken JSON array instead of
+    failing the entire extraction. It does not repair malformed objects.
+    """
+    recovered: list[dict] = []
+
+    for object_text in extract_balanced_json_objects_from_text(
+        text,
+        max_objects=max_programmes * 3,
+    ):
+        try:
+            obj = json.loads(object_text)
+        except json.JSONDecodeError:
+            continue
+
+        if not isinstance(obj, dict):
+            continue
+
+        # Programme rows should at least have a name/title-like field.
+        if not any(key in obj for key in ["name", "programName", "programmeName", "title"]):
+            continue
+
+        recovered.append(obj)
+
+        if len(recovered) >= max_programmes:
+            break
+
+    return recovered
+
 def coerce_catalog_rows_from_jsonish_text(
     text: str,
     source_url: str = "",
@@ -4107,15 +4155,28 @@ async def run_catalog_model_extraction(
     try:
         payload = extract_json_payload_from_model_text(raw_text)
         rows, parser_warnings, deduped = coerce_catalog_rows_from_payload(
-        payload,
-        source_url=source_url,
-    )
+            payload,
+            source_url=source_url,
+        )
     except ValueError as exc:
+        recovery_error = str(exc)
         rows, parser_warnings, deduped = coerce_catalog_rows_from_jsonish_text(
-        raw_text,
-        source_url=source_url,
-    )
-    parser_warnings.insert(0, f"Strict catalog JSON parse failed; used recovery parser. Error: {str(exc)}")
+            raw_text,
+            source_url=source_url,
+        )
+        parser_warnings.insert(
+            0,
+            f"Strict catalog JSON parse failed; used recovery parser. Error: {recovery_error}",
+        )
+
+        if not rows:
+            raise ValueError(
+                "Could not parse catalog JSON response and recovery found no valid rows: "
+                f"{recovery_error}"
+            )
+
+    if not rows:
+        raise ValueError("Catalog model returned no valid catalog rows.")
 
     if not rows:
         raise ValueError(
