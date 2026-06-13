@@ -728,6 +728,16 @@ class ExtractRequest(BaseModel):
     extractionMode: str = "audit"
 
 
+class VerifyAccessRequest(BaseModel):
+    accessCode: str = ""
+    password: str = ""
+
+
+class VerifyAccessResponse(BaseModel):
+    ok: bool = True
+    valid: bool = True
+
+
 class ExtractedProgram(BaseModel):
     name: str = ""
     url: str = ""
@@ -809,6 +819,27 @@ class ExtractResponse(BaseModel):
     debugMarkdownCompaction: dict = Field(default_factory=dict)
     debugExtractionMode: dict = Field(default_factory=dict)
     debugCatalogExtraction: dict = Field(default_factory=dict)
+
+
+def is_valid_access_code(value: Optional[str]) -> bool:
+    return bool(SHARED_PASSWORD) and bool(value) and value == SHARED_PASSWORD
+
+
+def require_valid_access_code(
+    value: Optional[str],
+    *,
+    not_configured_detail: str,
+    invalid_detail: str,
+) -> None:
+    if not SHARED_PASSWORD:
+        raise HTTPException(status_code=503, detail=not_configured_detail)
+
+    if not is_valid_access_code(value):
+        raise HTTPException(status_code=401, detail=invalid_detail)
+
+
+def verify_access_code_from_request(request: VerifyAccessRequest) -> str:
+    return request.accessCode or request.password or ""
 
 
 class CrawlRequest(BaseModel):
@@ -10488,6 +10519,17 @@ async def render(request: RenderRequest):
             await context.close()
 
 
+@app.post("/verify-access", response_model=VerifyAccessResponse)
+async def verify_access(request: VerifyAccessRequest):
+    require_valid_access_code(
+        verify_access_code_from_request(request),
+        not_configured_detail="SHARED_PASSWORD not configured.",
+        invalid_detail="Invalid access code.",
+    )
+
+    return VerifyAccessResponse(ok=True, valid=True)
+
+
 @app.post("/extract", response_model=ExtractResponse)
 async def extract(request: ExtractRequest):
     """
@@ -10506,11 +10548,11 @@ async def extract(request: ExtractRequest):
         "usedCatalogMode": extraction_mode == "catalog",
     }
 
-    if not SHARED_PASSWORD:
-        raise HTTPException(status_code=503, detail="Server not configured: SHARED_PASSWORD not set.")
-
-    if request.password != SHARED_PASSWORD:
-        raise HTTPException(status_code=401, detail="Invalid password.")
+    require_valid_access_code(
+        request.password,
+        not_configured_detail="Server not configured: SHARED_PASSWORD not set.",
+        invalid_detail="Invalid password.",
+    )
 
     if not OPENROUTER_API_KEY and not request.debug:
         raise HTTPException(status_code=503, detail="Server not configured: OPENROUTER_API_KEY not set.")
@@ -10739,17 +10781,11 @@ async def crawl(request: CrawlRequest):
     """
     url_str = str(request.url)
 
-    if not SHARED_PASSWORD:
-        raise HTTPException(
-            status_code=503,
-            detail="SHARED_PASSWORD not configured.",
-        )
-
-    if request.password != SHARED_PASSWORD:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid password.",
-        )
+    require_valid_access_code(
+        request.password,
+        not_configured_detail="SHARED_PASSWORD not configured.",
+        invalid_detail="Invalid password.",
+    )
 
     if not request.debug:
         raise HTTPException(
