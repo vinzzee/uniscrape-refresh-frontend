@@ -671,6 +671,42 @@ PROGRAMME_BROAD_LISTING_SLUG_RE = re.compile(
     re.IGNORECASE,
 )
 
+PROGRAMME_BROAD_LISTING_PATH_RE = re.compile(
+    r"/("
+    r"degree-programmes?|postgraduate-programmes?|doctorate-programmes?|"
+    r"undergraduate-programmes?|academic-programs?|academic-programmes?|"
+    r"courses?|programmes?|programs?"
+    r")/",
+    re.IGNORECASE,
+)
+
+PROGRAMME_CATEGORY_SLUG_RE = re.compile(
+    r"^("
+    r"(qualifying|official|private|all|online|part-time|full-time|international|"
+    r"undergraduate|postgraduate|doctorate|phd|mba|masters?|bachelors?)"
+    r"-(masters?|bachelors?|degree|degrees|programmes?|programs?|courses?)"
+    r"(-(degrees?|programmes?|programs?|courses?))?|"
+    r"(masters?|bachelors?|doctorate|phd|mba|degree|degrees|programmes?|programs?|courses?)"
+    r"-(qualifying|official|private|all|online|part-time|full-time|international)|"
+    r"all-(degree|postgraduate|undergraduate|doctorate|phd|masters?|bachelors?)-"
+    r"(programmes?|programs?|courses?)|"
+    r"(doctorate|phd|postgraduate|undergraduate|degree|academic)-"
+    r"(programmes?|programs?|courses?)"
+    r")$",
+    re.IGNORECASE,
+)
+
+PROGRAMME_SPECIFIC_SLUG_SIGNAL_RE = re.compile(
+    r"\b("
+    r"engineering|science|technology|management|business|economics|finance|"
+    r"accounting|law|medicine|nursing|education|psychology|design|art|"
+    r"marketing|trade|automation|energy|petroleum|chemical|mechanical|"
+    r"computer|biomedicine|biomedical|relations|coaching|data|derecho|"
+    r"ciencias|datos"
+    r")\b",
+    re.IGNORECASE,
+)
+
 PROGRAMME_SLUG_SUPPORT_TOKEN_RE = re.compile(
     r"(^|-)"
     r"(fees?|funding|tuition|apply|application|admission|admissions|"
@@ -2885,6 +2921,53 @@ def has_programme_slug_prefix(slug: str) -> bool:
     return bool(PROGRAMME_SLUG_PREFIX_RE.search(value))
 
 
+def is_broad_programme_listing_path(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        path = unquote(parsed.path or "").lower()
+    except Exception:
+        return False
+    return bool(PROGRAMME_BROAD_LISTING_PATH_RE.search(path))
+
+
+def is_category_programme_slug(slug: str) -> bool:
+    value = str(slug or "").strip().lower()
+    if not value:
+        return False
+    if PROGRAMME_BROAD_LISTING_SLUG_RE.match(value):
+        return True
+    return bool(PROGRAMME_CATEGORY_SLUG_RE.match(value))
+
+
+def is_specific_programme_slug(slug: str, text: str = "") -> bool:
+    value = str(slug or "").strip().lower()
+    if not value or is_category_programme_slug(value):
+        return False
+
+    combined = f"{value.replace('-', ' ')} {text or ''}".lower()
+    if PROGRAMME_SPECIFIC_SLUG_SIGNAL_RE.search(combined):
+        return True
+
+    non_generic_tokens = [
+        tok for tok in re.split(r"[^a-z0-9]+", value)
+        if tok
+        and tok not in {
+            "degree", "degrees", "bachelor", "bachelors", "master", "masters",
+            "mba", "doctorate", "phd", "diploma", "certificate", "foundation",
+            "course", "courses", "programme", "program", "programmes", "programs",
+            "grado", "curso", "doctorado", "online", "madrid", "real",
+        }
+    ]
+    return len(non_generic_tokens) >= 2
+
+
+def is_broad_programme_category_url(text: str, url: str) -> bool:
+    if not is_broad_programme_listing_path(url):
+        return False
+    slug = final_url_slug(url)
+    return is_category_programme_slug(slug) and not is_specific_programme_slug(slug, text)
+
+
 def is_slug_prefix_programme_detail_url(text: str, url: str) -> bool:
     """
     Detect specific programme-detail URLs whose final human-readable slug starts
@@ -2892,6 +2975,8 @@ def is_slug_prefix_programme_detail_url(text: str, url: str) -> bool:
     """
     slug = final_url_slug(url)
     if not slug or "-" not in slug:
+        return False
+    if is_broad_programme_category_url(text, url):
         return False
     if not has_programme_slug_prefix(slug):
         return False
@@ -2982,7 +3067,7 @@ def explicit_programme_detail_route_reason(text: str, url: str) -> str:
     if slug_reason:
         return slug_reason
 
-    if PROGRAMME_DETAIL_ROUTE_RE.search(url_clean):
+    if PROGRAMME_DETAIL_ROUTE_RE.search(url_clean) and not is_broad_programme_category_url(text_clean, url_clean):
         return "programme detail URL pattern"
 
     return ""
@@ -5450,7 +5535,8 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
     if not check_url:
         flags.append("missing_url")
     lower_url = (check_url or "").lower()
-    lower_name = (candidate.name or "").lower()
+    candidate_name = candidate.name or ""
+    lower_name = candidate_name.lower()
 
     candidate_kind = getattr(candidate, "candidateKind", "") or ""
     route_kind = getattr(candidate, "routeKind", "") or ""
@@ -5465,9 +5551,14 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
     )
     explicit_detail_reason = explicit_programme_detail_route_reason(lower_name, lower_url)
     opaque_detail_reason = opaque_cms_programme_detail_match_reason(
-        lower_name,
+        candidate_name,
         lower_url,
         parent_context_programme_bearing=parent_context_programme_bearing,
+    )
+    opaque_programme_detail_exemption = bool(
+        opaque_detail_reason
+        and candidate_kind == "programme_detail"
+        and route_kind == "course_detail"
     )
 
     if candidate_kind not in {"programme_detail", "programme_record_api"}:
@@ -5490,7 +5581,7 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
     if (
         (SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_url) or SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_name))
         and not explicit_detail_reason
-        and not opaque_detail_reason
+        and not opaque_programme_detail_exemption
     ):
         flags.append("support_url_leak")
 
@@ -5511,7 +5602,7 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
         has_direct_programme_url = bool(
             PROGRAMME_DETAIL_ROUTE_RE.search(lower_url)
             or explicit_detail_reason
-            or opaque_detail_reason
+            or opaque_programme_detail_exemption
         )
     except NameError:
         has_direct_programme_url = bool(PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(lower_url))
@@ -6357,6 +6448,9 @@ def classify_route_kind(
             "programme-bearing parent context",
             "programme-like link text",
         ]
+
+    if is_broad_programme_category_url(text_clean, url_clean):
+        return "source_page", "listing_page", ["broad programme category route"]
 
     if IRRELEVANT_ROUTE_RE.search(url_clean):
         return "reject", "news_page", ["irrelevant route pattern"]
