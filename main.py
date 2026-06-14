@@ -12,7 +12,7 @@ import time
 import httpx
 from contextlib import asynccontextmanager
 from typing import List, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -761,6 +761,43 @@ SUPPORT_OR_NAVIGATION_TEXT_RE = re.compile(
     r"student affairs|academic affairs|registration|accommodation|insurance|alumni|"
     r"apply|apply now|learn more|read more|find out more|home|more|details?|overview|"
     r"fees?|funding|tuition|privacy|terms|cookies?"
+    r")$",
+    re.IGNORECASE,
+)
+
+SEARCH_OR_LISTING_PATH_RE = re.compile(
+    r"("
+    r"/course-search(?:/|$)|"
+    r"/find-a-course(?:/|$)|"
+    r"/search(?:/|$)|"
+    r"/courses?/search(?:/|$)|"
+    r"/programmes?/search(?:/|$)|"
+    r"/programs?/search(?:/|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+LISTING_QUERY_PARAM_RE = re.compile(
+    r"^(page|p|start|offset|limit|sort|order|filter|filters?|q|query|search|keyword|keywords?|"
+    r"course_type|type|level|subject|location|mode|attendance|study_mode|f(\[.*\])?)$",
+    re.IGNORECASE,
+)
+
+PAGINATION_LINK_TEXT_RE = re.compile(
+    r"^("
+    r"current\s+page(\s+\d+)?|last\s+page.*|first\s+page.*|next|previous|prev|"
+    r"start|end|\d+|page\s+\d+"
+    r")$",
+    re.IGNORECASE,
+)
+
+GENERIC_BROWSE_OR_CATEGORY_LABEL_RE = re.compile(
+    r"^("
+    r"find\s+a\s+course|browse\s+all.*|undergraduate\s+courses?|postgraduate\s+courses?|"
+    r"short\s+courses?|research\s+degrees?|degree\s+apprenticeships?|courses?|"
+    r"programmes?|programs?|all\s+courses?|all\s+programmes?|all\s+programs?|"
+    r"degree\s+programmes?|degree\s+programs?|postgraduate\s+programmes?|"
+    r"postgraduate\s+programs?|undergraduate\s+programmes?|undergraduate\s+programs?"
     r")$",
     re.IGNORECASE,
 )
@@ -2863,6 +2900,111 @@ def is_support_or_navigation_text(text: str) -> bool:
     return bool(SUPPORT_OR_NAVIGATION_TEXT_RE.match(value))
 
 
+def is_pagination_link_text(text: str) -> bool:
+    value = " ".join(str(text or "").split()).strip()
+    if not value:
+        return False
+    if ">>" in value or "<<" in value:
+        return True
+    return bool(PAGINATION_LINK_TEXT_RE.match(value))
+
+
+def is_generic_browse_or_category_label(text: str) -> bool:
+    value = " ".join(str(text or "").split()).strip()
+    if not value:
+        return False
+    lower = value.lower()
+    if GENERIC_BROWSE_OR_CATEGORY_LABEL_RE.match(value):
+        return True
+    if "browse all" in lower and any(
+        token in lower
+        for token in [
+            "undergraduate courses",
+            "postgraduate courses",
+            "degree apprenticeships",
+            "research degrees",
+            "short courses",
+        ]
+    ):
+        return True
+    return False
+
+
+def parsed_query_pairs(url: str) -> list[tuple[str, str]]:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        return [(str(k), str(v)) for k, v in parse_qsl(parsed.query, keep_blank_values=True)]
+    except Exception:
+        return []
+
+
+def is_search_or_listing_url(url: str) -> bool:
+    if not url:
+        return False
+
+    try:
+        parsed = urlparse(str(url).strip())
+        path = unquote(parsed.path or "").lower().rstrip("/")
+        query_pairs = parsed_query_pairs(url)
+    except Exception:
+        return False
+
+    if SEARCH_OR_LISTING_PATH_RE.search(path):
+        return True
+
+    listing_paths = {
+        "/courses",
+        "/course",
+        "/programmes",
+        "/programme",
+        "/programs",
+        "/program",
+        "/degree-programmes",
+        "/academic-programs",
+    }
+    if path in listing_paths:
+        return True
+
+    if query_pairs and any(LISTING_QUERY_PARAM_RE.match(key) for key, _value in query_pairs):
+        if (
+            SEARCH_OR_LISTING_PATH_RE.search(path)
+            or path in listing_paths
+            or re.search(r"/(courses?|programmes?|programs?|search|find-a-course|course-search)(/|$)", path)
+        ):
+            return True
+
+    return False
+
+
+def is_seed_equivalent_or_pagination_url(url: str, seed_url: str) -> bool:
+    if not url or not seed_url:
+        return False
+
+    try:
+        candidate = urlparse(str(url).strip())
+        seed = urlparse(str(seed_url).strip())
+    except Exception:
+        return False
+
+    candidate_domain = candidate.netloc.lower().replace("www.", "")
+    seed_domain = seed.netloc.lower().replace("www.", "")
+    if candidate_domain and seed_domain and candidate_domain != seed_domain:
+        return False
+
+    candidate_path = unquote(candidate.path or "").rstrip("/").lower()
+    seed_path = unquote(seed.path or "").rstrip("/").lower()
+    if candidate_path != seed_path:
+        return False
+
+    candidate_pairs = [(k.lower(), v.lower()) for k, v in parsed_query_pairs(url)]
+    seed_pairs = [(k.lower(), v.lower()) for k, v in parsed_query_pairs(seed_url)]
+
+    def without_pagination(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        return sorted((k, v) for k, v in pairs if k not in {"page", "p", "start", "offset"})
+
+    return without_pagination(candidate_pairs) == without_pagination(seed_pairs)
+
+
 def is_programme_title_like_link_text(text: str, allow_short: bool = False) -> bool:
     """
     Generic programme title check for link text.
@@ -2973,6 +3115,9 @@ def is_slug_prefix_programme_detail_url(text: str, url: str) -> bool:
     Detect specific programme-detail URLs whose final human-readable slug starts
     with a programme/degree prefix, without accepting broad listing slugs.
     """
+    if is_search_or_listing_url(url) or is_pagination_link_text(text) or is_generic_browse_or_category_label(text):
+        return False
+
     slug = final_url_slug(url)
     if not slug or "-" not in slug:
         return False
@@ -3060,6 +3205,9 @@ def explicit_programme_detail_route_reason(text: str, url: str) -> str:
     url_clean = str(url or "").strip()
     text_clean = str(text or "").strip()
 
+    if is_search_or_listing_url(url_clean) or is_pagination_link_text(text_clean) or is_generic_browse_or_category_label(text_clean):
+        return ""
+
     if academic_year_course_detail_match_reason(text_clean, url_clean):
         return "academic-year course detail URL"
 
@@ -3112,6 +3260,15 @@ def score_programme_link(
 
     if parsed.fragment and not parsed.path.rstrip("/"):
         return 0, "anchor-only link"
+
+    if is_pagination_link_text(text_clean):
+        return 0, "pagination link text"
+
+    if is_generic_browse_or_category_label(text_clean):
+        return 0, "generic browse/category link text"
+
+    if is_search_or_listing_url(href):
+        return 0, "search/listing url"
 
     explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, href)
     opaque_detail_reason = opaque_cms_programme_detail_match_reason(
@@ -3310,6 +3467,18 @@ async def collect_and_filter_programme_links(
                     "href": href,
                     "score": 0,
                     "reason": "seed page or same-page anchor",
+                }
+            )
+            continue
+
+        if is_seed_equivalent_or_pagination_url(href, seed_url):
+            diagnostics.linksSkippedPattern += 1
+            rejected.append(
+                {
+                    "text": text,
+                    "href": href,
+                    "score": 0,
+                    "reason": "seed-equivalent or pagination URL",
                 }
             )
             continue
@@ -5579,6 +5748,13 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
         flags.append("subject_url_leak")
 
     if (
+        is_search_or_listing_url(lower_url)
+        or is_pagination_link_text(candidate_name)
+        or is_generic_browse_or_category_label(candidate_name)
+    ):
+        flags.append("listing_url_leak")
+
+    if (
         (SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_url) or SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_name))
         and not explicit_detail_reason
         and not opaque_programme_detail_exemption
@@ -6427,6 +6603,15 @@ def classify_route_kind(
             or is_programme_listing_context(str(raw.get("parentContext") or ""))
         )
     )
+
+    if is_pagination_link_text(text_clean):
+        return "source_page", "listing_page", ["pagination link text"]
+
+    if is_generic_browse_or_category_label(text_clean):
+        return "source_page", "listing_page", ["generic browse/category link text"]
+
+    if is_search_or_listing_url(url_clean):
+        return "source_page", "search_page", ["search/listing URL"]
 
     explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, url_clean)
     if explicit_detail_reason:
