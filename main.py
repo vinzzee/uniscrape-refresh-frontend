@@ -8,6 +8,7 @@ import html
 import json
 import re
 import time
+import unicodedata
 
 import httpx
 from contextlib import asynccontextmanager
@@ -1355,6 +1356,92 @@ def normalise_level(raw: str) -> str:
         return "Certificate / Diploma"
 
     return ""
+
+
+def infer_level_from_source_path(value: str) -> str:
+    """
+    Infer level from programme-listing/source path tokens, not hostnames.
+    Old CMS paths often encode listing type with compact segments such as UP2.
+    """
+    if not value:
+        return ""
+
+    try:
+        parsed = urlparse(str(value))
+        path_text = unquote(parsed.path or str(value))
+    except Exception:
+        path_text = str(value)
+
+    lower = path_text.lower()
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", lower) if tok]
+
+    if any(tok in {"pdp", "pdp2"} for tok in tokens):
+        return "PhD"
+    if re.search(r"\b(phd|ph\.?\s*d\.?|doctoral|doctorate|research[-\s]+degrees?)\b", lower):
+        return "PhD"
+    if re.search(r"\b(phd|doctoral|doctorate)[-\s]+program(me)?s?\b", lower):
+        return "PhD"
+    if re.search(r"\bdoctorate[-\s]+programmes?\b", lower):
+        return "PhD"
+
+    if any(tok in {"mp", "mp2"} for tok in tokens):
+        return "Master's"
+    if re.search(r"\bmasters?[-\s]+program(me)?s?\b", lower):
+        return "Master's"
+    if re.search(r"\bpostgraduate[-\s]+taught\b", lower):
+        return "Master's"
+
+    if any(tok in {"up", "up2"} for tok in tokens):
+        return "Bachelor's"
+    if re.search(r"\bundergraduate[-\s]+program(me)?s?\b", lower):
+        return "Bachelor's"
+
+    return ""
+
+
+def infer_level_from_listing_context(
+    title: str = "",
+    candidate_url: str = "",
+    source_url: str = "",
+    parent_context: str = "",
+) -> str:
+    """
+    Infer level from source/listing context when the programme title itself is silent.
+    """
+    for value in [source_url, candidate_url, parent_context]:
+        inferred = infer_level_from_source_path(value)
+        if inferred:
+            return inferred
+    return ""
+
+
+def merge_candidate_level(
+    explicit_level: str,
+    title: str = "",
+    candidate_url: str = "",
+    source_url: str = "",
+    parent_context: str = "",
+    candidate_kind: str = "",
+    route_kind: str = "",
+) -> str:
+    """
+    Keep title/URL-derived levels first; use listing context only for true candidates.
+    """
+    explicit = str(explicit_level or "").strip()
+    if explicit:
+        return explicit
+
+    if candidate_kind and candidate_kind not in {"programme_detail", "programme_record_api"}:
+        return ""
+    if route_kind and route_kind not in {"course_detail", "api_programme_record"}:
+        return ""
+
+    return infer_level_from_listing_context(
+        title=title,
+        candidate_url=candidate_url,
+        source_url=source_url,
+        parent_context=parent_context,
+    )
 
 # ---------------------------------------------------------------------------
 # Extraction helpers
@@ -5411,6 +5498,115 @@ def strip_course_title_metadata(value: str) -> str:
     return format_award_parentheses(cleaned)
 
 
+DELIVERY_METADATA_RE = re.compile(
+    r"\b(campus[-\s]?based|online|blended|full[-\s]?time|part[-\s]?time)\b",
+    re.IGNORECASE,
+)
+
+TRAILING_LANGUAGE_METADATA_RE = re.compile(
+    r"([,|;/]\s*)?(english|spanish|french)\s*$",
+    re.IGNORECASE,
+)
+
+LIKELY_LOCATION_SUFFIXES = {
+    "madrid",
+    "valencia",
+    "malaga",
+    "canarias",
+    "alicante",
+    "barcelona",
+    "paris",
+    "london",
+    "campus",
+}
+
+
+def normalize_metadata_token(value: str) -> str:
+    token = unicodedata.normalize("NFKD", str(value or ""))
+    token = "".join(ch for ch in token if not unicodedata.combining(ch))
+    token = re.sub(r"[^a-z0-9]+", " ", token.lower()).strip()
+    return " ".join(token.split())
+
+
+def is_likely_location_suffix(value: str) -> bool:
+    token = normalize_metadata_token(value)
+    if not token:
+        return False
+    return token in LIKELY_LOCATION_SUFFIXES
+
+
+def strip_trailing_delivery_metadata(name: str, raw_text: str = "") -> str:
+    value = " ".join(str(name or "").split()).strip()
+    if not value:
+        return ""
+
+    if not (
+        PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(value)
+        or re.search(r"\b(bachelor|master|degree|diploma|certificate|foundation|phd|doctorate)\b", value, re.IGNORECASE)
+    ):
+        return value
+
+    match = DELIVERY_METADATA_RE.search(value)
+    if match and match.start() >= 10:
+        value = value[:match.start()].strip(" ,;|-")
+
+    # Treat trailing language words as metadata only when they are separated
+    # from the title or accompanied by other delivery metadata in the raw card.
+    raw_has_delivery = bool(DELIVERY_METADATA_RE.search(raw_text or ""))
+    if raw_has_delivery or re.search(r"[,|;/]\s*(english|spanish|french)\s*$", value, re.IGNORECASE):
+        value = TRAILING_LANGUAGE_METADATA_RE.sub("", value).strip(" ,;|-")
+
+    return value
+
+
+def strip_trailing_location_list(name: str) -> str:
+    value = " ".join(str(name or "").split()).strip()
+    if not value:
+        return ""
+
+    if not (
+        PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(value)
+        or re.search(r"\b(bachelor|master|degree|diploma|certificate|foundation|phd|doctorate)\b", value, re.IGNORECASE)
+    ):
+        return value
+
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) > 1:
+        while len(parts) > 1 and is_likely_location_suffix(parts[-1]):
+            parts.pop()
+        value = ", ".join(parts).strip()
+
+    # After removing comma-separated locations, remove one final location word
+    # that may have appeared before the first comma.
+    words = value.split()
+    while len(words) >= 2 and is_likely_location_suffix(words[-1]):
+        words.pop()
+        value = " ".join(words).strip()
+
+    return value
+
+
+def clean_listing_metadata_from_candidate_name(
+    name: str,
+    raw_text: str = "",
+    url: str = "",
+) -> str:
+    """
+    Clean display names polluted by listing-card metadata, without changing URLs.
+    """
+    value = " ".join(str(name or "").split()).strip()
+    if not value:
+        return ""
+
+    cleaned = strip_trailing_delivery_metadata(value, raw_text)
+    cleaned = strip_trailing_location_list(cleaned)
+    cleaned = format_award_parentheses(cleaned)
+
+    if cleaned and len(cleaned) >= 4:
+        return cleaned
+    return value
+
+
 def extract_course_title_from_card_text(text: str, url: Optional[str] = None) -> str:
     """
     Extract a clean programme title from course-card text.
@@ -5523,11 +5719,11 @@ def candidate_preferred_programme_name(candidate: CrawlProgrammeCandidate) -> st
     if source == "anchor" and raw_text:
         raw_title = extract_course_title_from_card_text(raw_text, None)
         if raw_title and not is_polluted_course_title(raw_title):
-            return format_award_parentheses(raw_title)
+            return clean_listing_metadata_from_candidate_name(raw_title, raw_text)
 
     name = getattr(candidate, "name", "") or ""
     title = extract_course_title_from_card_text(name, url) if name else ""
-    return format_award_parentheses(title or name)
+    return clean_listing_metadata_from_candidate_name(title or name, raw_text, url)
 
 
 def choose_cleaner_programme_name(existing: str, incoming: str, url: Optional[str] = None) -> str:
@@ -5839,6 +6035,24 @@ def normalize_final_programme_candidates_for_phase2(
 
     for cand in candidates:
         try:
+            raw = getattr(cand, "raw", {}) or {}
+            raw_text = str(raw.get("rawText") or "") if isinstance(raw, dict) else ""
+            cand.name = clean_listing_metadata_from_candidate_name(
+                cand.name or "",
+                raw_text=raw_text,
+                url=cand.url or "",
+            )
+            parent_context = str(raw.get("parentContext") or "") if isinstance(raw, dict) else ""
+            cand.level = merge_candidate_level(
+                explicit_level=cand.level or "",
+                title=cand.name or "",
+                candidate_url=cand.url or "",
+                source_url=cand.sourceUrl or "",
+                parent_context=parent_context,
+                candidate_kind=cand.candidateKind or "",
+                route_kind=cand.routeKind or "",
+            )
+
             resolved_url, initial_kind, redirect_flags = resolve_candidate_redirect_url(cand.url or "")
             url_kind, quality_flags, ready = classify_candidate_url_quality(cand)
 
@@ -7169,6 +7383,7 @@ def build_anchor_programme_candidates(
         raw_name = str(link.get("text") or "").strip()
         url = str(link.get("href") or "").strip()
         name = extract_course_title_from_card_text(raw_name, url) or raw_name
+        name = clean_listing_metadata_from_candidate_name(name, raw_name, url)
 
         confidence, reasons, candidate_kind, route_kind = score_programme_candidate(
             name=name,
@@ -7187,7 +7402,14 @@ def build_anchor_programme_candidates(
         if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
             continue
 
-        level = normalise_level(name + " " + url)
+        level = merge_candidate_level(
+            explicit_level=normalise_level(name + " " + url),
+            title=name,
+            candidate_url=url,
+            source_url=seed_url,
+            candidate_kind=candidate_kind,
+            route_kind=route_kind,
+        )
 
         candidates.append(CrawlProgrammeCandidate(
             name=name,
@@ -7228,6 +7450,7 @@ def build_text_block_programme_candidates(
             continue
 
         name = extract_course_title_from_card_text(raw_name, url) or raw_name
+        name = clean_listing_metadata_from_candidate_name(name, raw_name, url)
 
         if len(name) > 180:
             name = strip_course_title_metadata(name)[:180].strip()
@@ -7245,7 +7468,14 @@ def build_text_block_programme_candidates(
         if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
             continue
 
-        level = normalise_level(name + " " + url)
+        level = merge_candidate_level(
+            explicit_level=normalise_level(name + " " + url),
+            title=name,
+            candidate_url=url,
+            source_url=seed_url,
+            candidate_kind=candidate_kind,
+            route_kind=route_kind,
+        )
 
         candidates.append(CrawlProgrammeCandidate(
             name=name,
