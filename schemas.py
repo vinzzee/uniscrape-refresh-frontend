@@ -475,6 +475,14 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesWithSuspiciousUrls: int = 0
     programmeCandidatesReadyForPhase2: int = 0
     programmeCandidatesNeedingReview: int = 0
+    discoveredProgrammeCount: int = 0
+    debugProgrammeCandidateCount: int = 0
+    phase1CandidateCount: int = 0
+    uniqueProgrammeUrls: int = 0
+    uniqueProgrammeNames: int = 0
+    academicYearVariantCount: int = 0
+    campusVariantCount: int = 0
+    finalCandidateCount: int = 0
     detailExtractionEnabled: bool = False
     detailReadyCandidatesAvailable: int = 0
     detailPagesSelected: int = 0
@@ -607,6 +615,10 @@ class CrawlResponse(BaseModel):
     seedUrl: str = ""
     programmes: List[ExtractedProgram] = Field(default_factory=list)
     programmeCount: int = 0
+    programmeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
+    discoveredProgrammeCount: int = 0
+    debugProgrammeCandidateCount: int = 0
+    phase1CandidateCount: int = 0
     diagnostics: Optional[CrawlDiagnostics] = None
     warnings: List[str] = Field(default_factory=list)
     modelUsed: str = ""

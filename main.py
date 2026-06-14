@@ -12,7 +12,7 @@ import time
 import httpx
 from contextlib import asynccontextmanager
 from typing import List, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -607,6 +607,52 @@ PROGRAMME_DETAIL_ROUTE_RE = re.compile(
     re.IGNORECASE,
 )
 
+ACADEMIC_YEAR_SEGMENT_RE = re.compile(r"^20\d{2}-\d{2}$", re.IGNORECASE)
+
+COURSE_START_PERIOD_SEGMENT_RE = re.compile(
+    r"^(january|february|march|april|may|june|july|august|september|october|november|december)$",
+    re.IGNORECASE,
+)
+
+COURSE_STUDY_MODE_SEGMENT_RE = re.compile(
+    r"(full-time|part-time|part-time-day-release|online|distance-learning|sandwich|placement|blended)",
+    re.IGNORECASE,
+)
+
+COURSE_AWARD_OR_PROGRAMME_SIGNAL_RE = re.compile(
+    r"("
+    r"ba-honours|bsc-honours|llb-honours|beng-honours|ma-honours|"
+    r"meng|msc|mba|foundation|degree|honours|undergraduate|postgraduate"
+    r")",
+    re.IGNORECASE,
+)
+
+COURSE_CARD_LEVEL_LABEL_RE = re.compile(
+    r"^(undergraduate|postgraduate|foundation|short course|research)$",
+    re.IGNORECASE,
+)
+
+COURSE_CARD_METADATA_LABEL_RE = re.compile(
+    r"\b("
+    r"start date|duration|study mode|location|attendance|delivery|campus|"
+    r"apply|find out more|intakes?|delivered on|learn more|apply now"
+    r")\b",
+    re.IGNORECASE,
+)
+
+COURSE_CARD_AWARD_LINE_RE = re.compile(
+    r"^(BA|BSc|LLB|BEng|MEng|MA|MSc|MBA|Foundation|FdA|FdSc)(\s+(Honours|\(Hons\)))?$",
+    re.IGNORECASE,
+)
+
+COURSE_TITLE_POLLUTION_RE = re.compile(
+    r"\b("
+    r"start date|duration|study mode|location|delivered on|intakes?|"
+    r"learn more|apply now|find out more|attendance|delivery|campus"
+    r")\b",
+    re.IGNORECASE,
+)
+
 SOURCE_ROUTE_RE = re.compile(
     r"("
     r"/courses?/?$|"
@@ -839,6 +885,10 @@ def build_empty_partial_crawl_response(
         seedUrl=seed_url,
         programmes=[],
         programmeCount=0,
+        programmeCandidates=[],
+        discoveredProgrammeCount=0,
+        debugProgrammeCandidateCount=0,
+        phase1CandidateCount=0,
         diagnostics=diagnostics,
         warnings=warnings,
         modelUsed=model_used,
@@ -1107,18 +1157,54 @@ def extract_programs_from_json(data, source_url: str = "") -> List[CapturedProgr
 
 def normalise_level(raw: str) -> str:
     """Map raw level strings to our standard level values."""
-    lower = raw.lower()
-    if any(x in lower for x in ["bsc", "ba ", "beng", "bba", "llb", "bachelor", "undergraduate", "ug"]):
-        return "Bachelor's"
-    if any(x in lower for x in ["msc", "ma ", "mba", "meng", "mres", "mphil", "llm", "pgdip", "pgcert",
-                                 "postgraduate diploma", "postgraduate certificate", "master", "postgrad", "pg"]):
-        return "Master's"
-    if any(x in lower for x in ["phd", "dphil", "dba", "doctorate", "doctoral"]):
+    lower = str(raw or "").lower()
+    if not lower:
+        return ""
+
+    has_undergraduate_path = bool(re.search(r"(^|/)undergraduate(/|$)", lower))
+    has_postgraduate_path = bool(re.search(r"(^|/)postgraduate(/|$)", lower))
+
+    doctorate_re = re.compile(r"\b(phd|dphil|dba|doctorate|doctoral)\b|programmeresearch", re.IGNORECASE)
+    strong_postgraduate_re = re.compile(
+        r"\b(msc|mba|mres|mphil|llm|pgdip|pgcert)\b|"
+        r"postgraduate diploma|postgraduate certificate|\bmaster'?s?\b|\bpostgrad(uate)?\b",
+        re.IGNORECASE,
+    )
+    uk_undergraduate_honours_re = re.compile(
+        r"\b(ma|ba|bsc|bba|llb|beng)\s*(\((hons|honours)\)|honours\b)|"
+        r"\bmeng\b",
+        re.IGNORECASE,
+    )
+    bachelor_re = re.compile(
+        r"\b(bsc|ba|beng|bba|llb|bed|barch|bcomm)\b|"
+        r"\bbachelor'?s?\b|\bundergraduate\b|\bug\b",
+        re.IGNORECASE,
+    )
+
+    if doctorate_re.search(lower):
         return "PhD / Doctorate"
-    if any(x in lower for x in ["foundation", "access"]):
+
+    if has_postgraduate_path:
+        return "Master's"
+
+    if has_undergraduate_path:
+        if strong_postgraduate_re.search(lower):
+            return "Master's"
+        if uk_undergraduate_honours_re.search(lower) or bachelor_re.search(lower):
+            return "Bachelor's"
+
+    if bachelor_re.search(lower):
+        return "Bachelor's"
+
+    if strong_postgraduate_re.search(lower) or re.search(r"\bma\b|\bmeng\b", lower):
+        return "Master's"
+
+    if re.search(r"\bfoundation\b|\baccess\b", lower):
         return "Foundation"
-    if any(x in lower for x in ["diploma", "certificate", "hnd", "hnc"]):
+
+    if re.search(r"\b(diploma|certificate|hnd|hnc|du|diu|fq)\b", lower):
         return "Certificate / Diploma"
+
     return ""
 
 # ---------------------------------------------------------------------------
@@ -2579,6 +2665,89 @@ def normalise_crawl_url(url: str) -> str:
         return url.strip().lower().rstrip("/")
 
 
+def academic_year_course_detail_match_reason(text: str, url: str) -> str:
+    """
+    Detect course-detail URLs shaped like:
+    /<subject-bucket-courses>/<academic-year>/<month>/<study-mode>/<course-slug>
+
+    This is intentionally generic and requires the academic-year path plus an
+    award/programme signal; a broad *-courses bucket alone is not enough.
+    """
+    if not url:
+        return ""
+
+    try:
+        parsed = urlparse(str(url).strip())
+        path = unquote(parsed.path or "").strip().lower()
+    except Exception:
+        return ""
+
+    segments = [seg for seg in path.split("/") if seg]
+    if len(segments) < 5:
+        return ""
+
+    course_bucket_indexes = [
+        idx for idx, segment in enumerate(segments)
+        if segment.endswith("-courses")
+    ]
+    if not course_bucket_indexes:
+        return ""
+
+    for bucket_idx in course_bucket_indexes:
+        year_indexes = [
+            idx for idx in range(bucket_idx + 1, len(segments))
+            if ACADEMIC_YEAR_SEGMENT_RE.match(segments[idx])
+        ]
+        for year_idx in year_indexes:
+            month_idx = next(
+                (
+                    idx for idx in range(year_idx + 1, len(segments))
+                    if COURSE_START_PERIOD_SEGMENT_RE.match(segments[idx])
+                ),
+                None,
+            )
+            if month_idx is None:
+                continue
+
+            mode_idx = next(
+                (
+                    idx for idx in range(month_idx + 1, len(segments))
+                    if COURSE_STUDY_MODE_SEGMENT_RE.search(segments[idx])
+                ),
+                None,
+            )
+            if mode_idx is None or mode_idx >= len(segments) - 1:
+                continue
+
+            final_slug = segments[-1]
+            signal_blob = f"{final_slug} {text or ''}".lower()
+            if COURSE_AWARD_OR_PROGRAMME_SIGNAL_RE.search(signal_blob):
+                return "westminster-style academic-year course detail URL"
+
+    return ""
+
+
+def is_academic_year_course_detail_url(url: str, text: str = "") -> bool:
+    return bool(academic_year_course_detail_match_reason(text=text, url=url))
+
+
+def explicit_programme_detail_route_reason(text: str, url: str) -> str:
+    """
+    Return a deterministic reason when the URL is an explicit programme detail.
+    Broad reject/source patterns are applied only after this check.
+    """
+    url_clean = str(url or "").strip()
+    text_clean = str(text or "").strip()
+
+    if academic_year_course_detail_match_reason(text_clean, url_clean):
+        return "westminster-style academic-year course detail URL"
+
+    if PROGRAMME_DETAIL_ROUTE_RE.search(url_clean):
+        return "programme detail URL pattern"
+
+    return ""
+
+
 def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, str]:
     """
     Score a candidate link for how likely it is to be a programme detail page.
@@ -2607,10 +2776,6 @@ def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, s
     if link_domain and link_domain != base_domain:
         return 0, f"external domain: {link_domain}"
 
-    # Reject obvious non-programme URLs.
-    if CRAWL_REJECT_PATTERNS.search(href):
-        return 0, "reject url pattern"
-
     # Reject root, empty path, and same-page anchors.
     if not parsed.path or parsed.path == "/":
         return 0, "root or empty path"
@@ -2618,18 +2783,27 @@ def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, s
     if parsed.fragment and not parsed.path.rstrip("/"):
         return 0, "anchor-only link"
 
+    explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, href)
+
+    # Reject obvious non-programme URLs.
+    if CRAWL_REJECT_PATTERNS.search(href) and not explicit_detail_reason:
+        return 0, "reject url pattern"
+
     # Reject utility/navigation text.
-    if CRAWL_REJECT_LINK_TEXT.match(text_clean):
+    if CRAWL_REJECT_LINK_TEXT.match(text_clean) and not explicit_detail_reason:
         return 0, "reject link text"
 
     # Reject text that is too short to be meaningful.
-    if len(text_clean) < 3:
+    if len(text_clean) < 3 and not explicit_detail_reason:
         return 0, "text too short"
 
     score = 0
     href_lower = href.lower()
     path_lower = parsed.path.lower()
     text_lower = text_clean.lower()
+
+    if explicit_detail_reason:
+        score += 45
 
     # Strong positive: programme-like path segment.
     if CRAWL_POSITIVE_PATH_SEGMENTS.search(href):
@@ -4603,6 +4777,214 @@ def normalise_candidate_url(url: str, base_url: str = "") -> str:
         return str(url).strip().lower().rstrip("/")
 
 
+def title_case_course_slug(slug: str) -> str:
+    """
+    Convert a programme slug into a displayable title while preserving common awards.
+    """
+    if not slug:
+        return ""
+
+    value = re.sub(r"[-_]+", " ", unquote(str(slug))).strip()
+    value = re.sub(r"\s+", " ", value)
+    if not value:
+        return ""
+
+    value = value.title()
+    award_replacements = {
+        " Ba ": " BA ",
+        " Bsc ": " BSc ",
+        " Llb ": " LLB ",
+        " Beng ": " BEng ",
+        " Meng ": " MEng ",
+        " Ma ": " MA ",
+        " Msc ": " MSc ",
+        " Mba ": " MBA ",
+        " Mres ": " MRes ",
+        " Fda ": " FdA ",
+        " Fdsc ": " FdSc ",
+        " Hnd ": " HND ",
+        " Hnc ": " HNC ",
+        " Pgdip ": " PGDip ",
+        " Pgcert ": " PGCert ",
+    }
+    padded = f" {value} "
+    for old, new in award_replacements.items():
+        padded = padded.replace(old, new)
+    return padded.strip()
+
+
+def course_title_from_url_slug(url: str) -> str:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if not segments:
+            return ""
+        return title_case_course_slug(segments[-1])
+    except Exception:
+        return ""
+
+
+def is_polluted_course_title(name: str) -> bool:
+    """
+    True when a candidate display name includes card/listing metadata.
+    """
+    value = " ".join(str(name or "").split()).strip()
+    if not value:
+        return False
+    return bool(COURSE_TITLE_POLLUTION_RE.search(value))
+
+
+def strip_course_title_metadata(value: str) -> str:
+    if not value:
+        return ""
+    cleaned = " ".join(str(value).split()).strip()
+    cleaned = COURSE_CARD_METADATA_LABEL_RE.split(cleaned, maxsplit=1)[0].strip()
+    cleaned = re.sub(
+        r"^(undergraduate|postgraduate|foundation|short course|research)\s+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    return cleaned
+
+
+def extract_course_title_from_card_text(text: str, url: Optional[str] = None) -> str:
+    """
+    Extract a clean programme title from course-card text.
+
+    The card may be line-oriented or a single whitespace-normalized text block.
+    If it is too noisy, fall back to a title derived from the URL slug.
+    """
+    raw = str(text or "").strip()
+    fallback = course_title_from_url_slug(url or "")
+
+    if not raw:
+        return fallback
+
+    raw_lines = [" ".join(line.split()).strip() for line in raw.splitlines()]
+    lines = [line for line in raw_lines if line]
+
+    if len(lines) <= 1:
+        compact = " ".join(raw.split()).strip()
+        compact = re.sub(
+            r"^(undergraduate|postgraduate|foundation|short course|research)\s+",
+            "",
+            compact,
+            flags=re.IGNORECASE,
+        ).strip()
+        title = COURSE_CARD_METADATA_LABEL_RE.split(compact, maxsplit=1)[0].strip()
+        title = strip_course_title_metadata(title)
+        if title and not is_polluted_course_title(title):
+            return title
+        return fallback or title
+
+    title_parts: list[str] = []
+
+    for line in lines:
+        if COURSE_CARD_LEVEL_LABEL_RE.match(line):
+            if not title_parts:
+                continue
+            if line.lower() != "foundation":
+                continue
+
+        if COURSE_CARD_METADATA_LABEL_RE.search(line):
+            before_meta = COURSE_CARD_METADATA_LABEL_RE.split(line, maxsplit=1)[0].strip()
+            if before_meta:
+                title_parts.append(before_meta)
+            break
+
+        if COURSE_CARD_AWARD_LINE_RE.match(line):
+            title_parts.append(line)
+            break
+
+        title_parts.append(line)
+
+        if re.search(r"\b(BA|BSc|LLB|BEng|MEng|MA|MSc|MBA|FdA|FdSc)\b(?:\s*(\((Hons|Honours)\)|Honours\b))?", line, re.IGNORECASE):
+            break
+
+        if len(title_parts) >= 3:
+            break
+
+    title = strip_course_title_metadata(" ".join(title_parts))
+    title = re.sub(r"\s+", " ", title).strip(" -|")
+
+    if not title or is_polluted_course_title(title) or len(title) > 180:
+        return fallback or title[:180].strip()
+
+    return title
+
+
+def programme_name_cleanliness_score(name: str, url: Optional[str] = None) -> int:
+    value = " ".join(str(name or "").split()).strip()
+    if not value:
+        return -100
+
+    lower = value.lower()
+    score = 0
+
+    if is_polluted_course_title(value):
+        score -= 80
+
+    if PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(value):
+        score += 35
+
+    if COURSE_AWARD_OR_PROGRAMME_SIGNAL_RE.search(value.replace(" ", "-")):
+        score += 15
+
+    if 8 <= len(value) <= 120:
+        score += 20
+    elif len(value) > 180:
+        score -= 30
+
+    if lower in {"undergraduate", "postgraduate", "courses", "course", "programmes", "programs", "study"}:
+        score -= 50
+
+    slug_title = course_title_from_url_slug(url or "")
+    if slug_title and normalise_candidate_name(value) == normalise_candidate_name(slug_title):
+        score += 10
+
+    score -= max(0, len(value) - 90) // 10
+    return score
+
+
+def choose_cleaner_programme_name(existing: str, incoming: str, url: Optional[str] = None) -> str:
+    """
+    Pick the best display name when duplicate candidates share a resolved URL.
+    """
+    existing_clean = extract_course_title_from_card_text(existing, url) if existing else ""
+    incoming_clean = extract_course_title_from_card_text(incoming, url) if incoming else ""
+
+    if not existing_clean:
+        return incoming_clean
+    if not incoming_clean:
+        return existing_clean
+
+    existing_score = programme_name_cleanliness_score(existing_clean, url)
+    incoming_score = programme_name_cleanliness_score(incoming_clean, url)
+
+    if incoming_score > existing_score:
+        return incoming_clean
+    if existing_score > incoming_score:
+        return existing_clean
+
+    existing_has_award = bool(PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(existing_clean))
+    incoming_has_award = bool(PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(incoming_clean))
+    if incoming_has_award and not existing_has_award:
+        return incoming_clean
+    if existing_has_award and not incoming_has_award:
+        return existing_clean
+
+    if is_polluted_course_title(existing_clean) and not is_polluted_course_title(incoming_clean):
+        return incoming_clean
+    if is_polluted_course_title(incoming_clean) and not is_polluted_course_title(existing_clean):
+        return existing_clean
+
+    if abs(len(incoming_clean) - len(existing_clean)) >= 8:
+        return incoming_clean if len(incoming_clean) < len(existing_clean) else existing_clean
+
+    return existing_clean
+
+
 def resolve_candidate_redirect_url(url: str) -> tuple[str, str, list[str]]:
     """
     Resolve common redirect wrapper URLs into the real destination URL.
@@ -4765,7 +5147,10 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
 
     has_direct_programme_url = False
     try:
-        has_direct_programme_url = bool(PROGRAMME_DETAIL_ROUTE_RE.search(lower_url))
+        has_direct_programme_url = bool(
+            PROGRAMME_DETAIL_ROUTE_RE.search(lower_url)
+            or explicit_programme_detail_route_reason(lower_name, lower_url)
+        )
     except NameError:
         has_direct_programme_url = bool(PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(lower_url))
 
@@ -4944,6 +5329,55 @@ def candidate_is_from_discovered_source(candidate: CrawlProgrammeCandidate, seed
         return False
 
 
+def compute_programme_candidate_diagnostic_counts(
+    candidates: list[CrawlProgrammeCandidate],
+) -> dict[str, int]:
+    """
+    Compute final Phase 1 candidate counters for debug diagnostics.
+    """
+    url_keys: set[str] = set()
+    name_keys: set[str] = set()
+    academic_year_groups: dict[str, set[str]] = {}
+    academic_year_candidate_counts: dict[str, int] = {}
+    campus_variant_count = 0
+
+    for cand in candidates:
+        name = getattr(cand, "name", "") or ""
+        url = getattr(cand, "resolvedUrl", "") or getattr(cand, "url", "") or ""
+        base = getattr(cand, "sourceUrl", "") or ""
+
+        name_key = normalise_candidate_name(name)
+        if name_key:
+            name_keys.add(name_key)
+
+        url_key = normalise_candidate_url(url, base) if url else ""
+        if url_key:
+            url_keys.add(url_key)
+            years = set(re.findall(r"/(20\d{2}-\d{2})(?=/|$)", url_key, flags=re.IGNORECASE))
+            if years:
+                variant_key = re.sub(r"/20\d{2}-\d{2}(?=/|$)", "/{academic-year}", url_key, flags=re.IGNORECASE)
+                academic_year_groups.setdefault(variant_key, set()).update(years)
+                academic_year_candidate_counts[variant_key] = academic_year_candidate_counts.get(variant_key, 0) + 1
+
+        joined = f"{url} {name}".lower()
+        if re.search(r"(/|\b)(dubai|malaysia|online|study)(/|\b)", joined):
+            campus_variant_count += 1
+
+    academic_year_variant_count = sum(
+        academic_year_candidate_counts.get(group_key, 0)
+        for group_key, years in academic_year_groups.items()
+        if len(years) > 1
+    )
+
+    return {
+        "uniqueProgrammeUrls": len(url_keys),
+        "uniqueProgrammeNames": len(name_keys),
+        "academicYearVariantCount": academic_year_variant_count,
+        "campusVariantCount": campus_variant_count,
+        "finalCandidateCount": len(candidates),
+    }
+
+
 def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate) -> bool:
     """
     Return True if candidate is safe enough for Phase 2 detail-page rendering.
@@ -5021,6 +5455,9 @@ def select_detail_candidates_for_phase2(
             score += 10
 
         if "/courses/" in url or "/course/" in url:
+            score += 20
+
+        if explicit_programme_detail_route_reason(c.name or "", url):
             score += 20
 
         if "/programmes/" in url or "/programs/" in url:
@@ -5513,6 +5950,15 @@ def classify_route_kind(
     }:
         return "reject", "unknown", [f"non-programme API contentTypeId={content_type_id}"]
 
+    explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, url_clean)
+    if explicit_detail_reason:
+        route_reason = (
+            "academic-year course detail route"
+            if "academic-year" in explicit_detail_reason
+            else explicit_detail_reason
+        )
+        return "programme_detail", "course_detail", [route_reason]
+
     if IRRELEVANT_ROUTE_RE.search(url_clean):
         return "reject", "news_page", ["irrelevant route pattern"]
 
@@ -5536,9 +5982,6 @@ def classify_route_kind(
 
     if re.search(r"/(catalogue|catalog|offre-de-formation|formations?|diplomes?)", url_clean, re.IGNORECASE):
         return "source_page", "listing_page", ["catalogue/listing route"]
-
-    if PROGRAMME_DETAIL_ROUTE_RE.search(url_clean):
-        return "programme_detail", "course_detail", ["programme detail URL pattern"]
 
     if SOURCE_ROUTE_RE.search(url_clean):
         return "source_page", "listing_page", ["source/listing URL pattern"]
@@ -5651,9 +6094,11 @@ def score_programme_candidate(
         confidence += 10
         reasons.append("has URL")
 
-    if PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url_clean):
+    explicit_detail_reason = explicit_programme_detail_route_reason(name_clean, url_clean)
+
+    if PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url_clean) or explicit_detail_reason:
         confidence += 25
-        reasons.append("programme-like URL path")
+        reasons.append(explicit_detail_reason or "programme-like URL path")
 
     if re.search(r"-(ba|bsc|beng|meng|ma|msc|mba|llm|phd|hnd|hnc|pgdip|pgcert)(/|$)", lower_url):
         confidence += 20
@@ -5663,6 +6108,8 @@ def score_programme_candidate(
         if source == "api" and api_explicit_programme:
             confidence -= 15
             reasons.append("support-like URL but explicit API programme")
+        elif candidate_kind == "programme_detail" and explicit_detail_reason:
+            reasons.append("broad reject pattern ignored for explicit programme detail route")
         else:
             confidence -= 60
             reasons.append("support/admissions/fee/non-programme URL pattern")
@@ -5861,20 +6308,13 @@ def extract_level_from_api_record(record: dict) -> str:
     raw = extract_value_by_keys(record, [
         "level", "studyLevel", "qualification", "award", "degree",
     ])
-
-    if raw:
-        raw_lower = raw.lower()
-        if any(x in raw_lower for x in ["phd", "dphil", "dba", "doctorate", "doctoral", "programmeresearch"]):
-            return "PhD / Doctorate"
-        if any(x in raw_lower for x in ["msc", "ma ", " mba", "mba", "mba ", "meng", "llm", "pgdip", "pgcert", "postgraduate", "/postgraduate/"]):
-            return "Master's"
-        if any(x in raw_lower for x in ["bsc", "ba ", "beng", "bba", "llb", "undergraduate", "/undergraduate/"]):
-            return "Bachelor's"
-        return normalise_level(raw)
-
-    pieces = []
     name = extract_name_from_api_record(record)
     url = extract_url_from_api_record(record, "")
+
+    if raw:
+        return normalise_level(f"{raw} {name} {url}") or normalise_level(raw)
+
+    pieces = []
     pieces.extend([name, url])
 
     sys_obj = record.get("sys")
@@ -5882,20 +6322,8 @@ def extract_level_from_api_record(record: dict) -> str:
         pieces.append(str(sys_obj.get("uri") or ""))
         pieces.append(str(sys_obj.get("contentTypeId") or ""))
 
-    joined = " ".join(pieces).lower()
-
-    if any(x in joined for x in ["phd", "dphil", "dba", "doctorate", "doctoral", "programmeresearch"]):
-        return "PhD / Doctorate"
-    if any(x in joined for x in ["msc", "ma ", " mba", "mba", "mba ", "meng", "llm", "pgdip", "pgcert", "postgraduate", "/postgraduate/"]):
-        return "Master's"
-    if any(x in joined for x in ["bsc", "ba ", "beng", "bba", "llb", "undergraduate", "/undergraduate/"]):
-        return "Bachelor's"
-    if "foundation" in joined:
-        return "Foundation"
-    if any(x in joined for x in ["diploma", "certificate", "hnd", "hnc", "du ", "diu ", "fq "]):
-        return "Certificate / Diploma"
-
-    return ""
+    joined = " ".join(pieces)
+    return normalise_level(joined)
 
 
 def looks_like_api_programme_record(record: dict) -> bool:
@@ -5945,6 +6373,7 @@ def looks_like_api_programme_record(record: dict) -> bool:
     if name and url and (
         PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(name)
         or PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url)
+        or explicit_programme_detail_route_reason(name, url)
     ):
         return True
 
@@ -6049,8 +6478,9 @@ def build_anchor_programme_candidates(
     candidates: list[CrawlProgrammeCandidate] = []
 
     for link in filtered_links:
-        name = str(link.get("text") or "").strip()
+        raw_name = str(link.get("text") or "").strip()
         url = str(link.get("href") or "").strip()
+        name = extract_course_title_from_card_text(raw_name, url) or raw_name
 
         confidence, reasons, candidate_kind, route_kind = score_programme_candidate(
             name=name,
@@ -6075,7 +6505,10 @@ def build_anchor_programme_candidates(
             sourceUrl=seed_url,
             confidence=confidence,
             reasons=reasons + [f"raw link score={link.get('score', 0)}"],
-            raw={"linkScore": link.get("score", 0)},
+            raw={
+                "linkScore": link.get("score", 0),
+                "rawText": raw_name[:500],
+            },
             candidateKind=candidate_kind,
             routeKind=route_kind,
         ))
@@ -6095,14 +6528,16 @@ def build_text_block_programme_candidates(
     candidates: list[CrawlProgrammeCandidate] = []
 
     for block in text_blocks:
-        name = str(block.text or "").strip()
+        raw_name = str(block.text or "").strip()
         url = str(block.nearbyHref or "").strip()
 
         if not url:
             continue
 
+        name = extract_course_title_from_card_text(raw_name, url) or raw_name
+
         if len(name) > 180:
-            name = re.split(r"[\n\r]| {2,}", name)[0].strip()[:180]
+            name = strip_course_title_metadata(name)[:180].strip()
 
         confidence, reasons, candidate_kind, route_kind = score_programme_candidate(
             name=name,
@@ -6132,6 +6567,7 @@ def build_text_block_programme_candidates(
                 "className": block.className,
                 "id": block.id,
                 "blockScore": block.score,
+                "rawText": raw_name[:500],
             },
             candidateKind=candidate_kind,
             routeKind=route_kind,
@@ -6197,7 +6633,13 @@ def deduplicate_programme_candidates(
         return bool(c.url and PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(c.url))
 
     def candidate_has_programme_url(c: CrawlProgrammeCandidate) -> bool:
-        return bool(c.url and PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(c.url))
+        return bool(
+            c.url
+            and (
+                PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(c.url)
+                or explicit_programme_detail_route_reason(c.name or "", c.url)
+            )
+        )
 
     def is_better(new: CrawlProgrammeCandidate, old: CrawlProgrammeCandidate) -> bool:
         new_priority = programme_candidate_merge_priority(new)
@@ -6236,6 +6678,11 @@ def deduplicate_programme_candidates(
 
         if existing_idx is not None:
             existing = result[existing_idx]
+            merged_name = choose_cleaner_programme_name(
+                existing.name,
+                cand.name,
+                cand.url or existing.url or existing.resolvedUrl,
+            )
 
             if is_better(cand, existing):
                 merged_reasons = []
@@ -6243,6 +6690,9 @@ def deduplicate_programme_candidates(
                     if reason and reason not in merged_reasons:
                         merged_reasons.append(reason)
 
+                if merged_name and merged_name != cand.name:
+                    merged_reasons.append("display name cleaned during candidate dedupe")
+                    cand.name = merged_name
                 cand.reasons = merged_reasons[:20]
                 result[existing_idx] = cand
 
@@ -6251,6 +6701,10 @@ def deduplicate_programme_candidates(
                 else:
                     seen_name_level[name_key] = existing_idx
             else:
+                if merged_name and merged_name != existing.name:
+                    existing.name = merged_name
+                    if "display name cleaned during candidate dedupe" not in existing.reasons:
+                        existing.reasons.append("display name cleaned during candidate dedupe")
                 for reason in cand.reasons:
                     if reason and reason not in existing.reasons:
                         existing.reasons.append(reason)
@@ -9107,8 +9561,23 @@ async def crawl(request: CrawlRequest):
         debug_next_source_candidates: list[CrawlNextSourceCandidate] = []
         debug_support_source_candidates: list[CrawlSupportSourceCandidate] = []
         candidate_quality_summary: Optional[CrawlProgrammeCandidateQualitySummary] = None
+        seed_explicit_programme_candidate_count = sum(
+            1 for c in programme_candidates
+            if (
+                getattr(c, "candidateKind", "") == "programme_detail"
+                and (getattr(c, "sourceUrl", "") or url_str) == url_str
+                and int(getattr(c, "confidence", 0) or 0) >= PROGRAMME_CANDIDATE_MIN_CONFIDENCE
+            )
+        )
+        should_run_source_discovery = bool(request.discover_sources)
 
-        if request.discover_sources:
+        if request.discover_sources and seed_explicit_programme_candidate_count > 0:
+            should_run_source_discovery = False
+            warnings.append(
+                f"Skipped broad source discovery because {seed_explicit_programme_candidate_count} explicit programme detail candidates were already promoted from the seed page."
+            )
+
+        if request.discover_sources and should_run_source_discovery:
             if runtime.discovery_budget_exhausted():
                 mark_partial(
                     diagnostics=diagnostics,
@@ -9279,6 +9748,16 @@ async def crawl(request: CrawlRequest):
             programme_candidates
         )
         diagnostics.programmeCandidateCount = len(programme_candidates)
+        diagnostics.discoveredProgrammeCount = len(programme_candidates)
+        diagnostics.debugProgrammeCandidateCount = len(programme_candidates)
+        diagnostics.phase1CandidateCount = len(programme_candidates)
+
+        final_candidate_counts = compute_programme_candidate_diagnostic_counts(programme_candidates)
+        diagnostics.uniqueProgrammeUrls = final_candidate_counts["uniqueProgrammeUrls"]
+        diagnostics.uniqueProgrammeNames = final_candidate_counts["uniqueProgrammeNames"]
+        diagnostics.academicYearVariantCount = final_candidate_counts["academicYearVariantCount"]
+        diagnostics.campusVariantCount = final_candidate_counts["campusVariantCount"]
+        diagnostics.finalCandidateCount = final_candidate_counts["finalCandidateCount"]
 
         final_from_anchors = sum(
             1 for c in programme_candidates
@@ -9616,6 +10095,10 @@ async def crawl(request: CrawlRequest):
             seedUrl=url_str,
             programmes=extracted_programmes if request.extract_details else [],
             programmeCount=len(extracted_programmes) if request.extract_details else 0,
+            programmeCandidates=response_programme_candidates,
+            discoveredProgrammeCount=len(programme_candidates),
+            debugProgrammeCandidateCount=len(programme_candidates),
+            phase1CandidateCount=len(programme_candidates),
             diagnostics=diagnostics,
             warnings=warnings,
             modelUsed=OPENROUTER_MODEL,
