@@ -653,6 +653,82 @@ COURSE_TITLE_POLLUTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+PROGRAMME_SLUG_PREFIX_RE = re.compile(
+    r"^(degree|bachelor|bachelors|master|masters|mba|doctorate|phd|"
+    r"diploma|certificate|foundation|course|programme|program|grado|curso|doctorado)-|"
+    r"-(degree|bachelor|bachelors|master|masters|mba|doctorate|phd|"
+    r"diploma|certificate|foundation|course|programme|program|grado|curso|doctorado)(-|$)",
+    re.IGNORECASE,
+)
+
+PROGRAMME_BROAD_LISTING_SLUG_RE = re.compile(
+    r"^("
+    r"degree-programmes?|postgraduate-programmes?|doctorate-programmes?|"
+    r"undergraduate-programmes?|academic-programs?|academic-programmes?|"
+    r"courses?|programmes?|programs?|mba|masters?|bachelors?|doctorates?|"
+    r"grado|grados|curso|cursos|master|doctorado"
+    r")$",
+    re.IGNORECASE,
+)
+
+PROGRAMME_SLUG_SUPPORT_TOKEN_RE = re.compile(
+    r"(^|-)"
+    r"(fees?|funding|tuition|apply|application|admission|admissions|"
+    r"scholarships?|faq|download|about|news|contact|accommodation|"
+    r"insurance|registration|alumni|student|affairs)"
+    r"(-|$)",
+    re.IGNORECASE,
+)
+
+PROGRAMME_LISTING_CONTEXT_RE = re.compile(
+    r"\b("
+    r"undergraduate programs?|undergraduate programmes?|master programs?|master programmes?|"
+    r"ph\.?\s*d\.?\s*programs?|ph\.?\s*d\.?\s*programmes?|degree programs?|degree programmes?|"
+    r"bachelor programs?|bachelor programmes?|postgraduate programs?|postgraduate programmes?|"
+    r"programmes?|programs?|courses?|admission|admissions"
+    r")\b",
+    re.IGNORECASE,
+)
+
+PROGRAMME_CONTEXT_PATH_RE = re.compile(
+    r"/("
+    r"admission|admissions|undergraduate|postgraduate|master|masters|phd|doctorate|"
+    r"program|programme|programs|programmes|courses"
+    r")(/|$)",
+    re.IGNORECASE,
+)
+
+OPAQUE_DETAIL_PATH_RE = re.compile(
+    r"("
+    r"\.(html?|shtml)$|"
+    r"/[a-f0-9]{12,}\.(html?|shtml)$|"
+    r"/\d{4,}\.(html?|shtml)$|"
+    r"/[a-z0-9]{12,}$"
+    r")",
+    re.IGNORECASE,
+)
+
+OPAQUE_REJECT_ROUTE_RE = re.compile(
+    r"("
+    r"/index\.(html?|shtml)$|"
+    r"/faq(/|$)|/scholarships?(/|$)|/download(/|$)|"
+    r"/about(/|$)|/news(/|$)|/contact(/|$)|"
+    r"/student-affairs(/|$)|/academic-affairs(/|$)|"
+    r"/registration(/|$)|/accommodation(/|$)|/insurance(/|$)|/alumni(/|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+SUPPORT_OR_NAVIGATION_TEXT_RE = re.compile(
+    r"^("
+    r"admissions?|scholarships?|faq|download center|downloads?|about us|about|news|contact|"
+    r"student affairs|academic affairs|registration|accommodation|insurance|alumni|"
+    r"apply|apply now|learn more|read more|find out more|home|more|details?|overview|"
+    r"fees?|funding|tuition|privacy|terms|cookies?"
+    r")$",
+    re.IGNORECASE,
+)
+
 SOURCE_ROUTE_RE = re.compile(
     r"("
     r"/courses?/?$|"
@@ -2731,6 +2807,166 @@ def is_academic_year_course_detail_url(url: str, text: str = "") -> bool:
     return bool(academic_year_course_detail_match_reason(text=text, url=url))
 
 
+def final_url_slug(url: str) -> str:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        segments = [seg for seg in unquote(parsed.path or "").strip("/").split("/") if seg]
+        if not segments:
+            return ""
+        slug = segments[-1].lower()
+        slug = re.sub(r"\.(html?|shtml)$", "", slug, flags=re.IGNORECASE)
+        return slug.strip()
+    except Exception:
+        return ""
+
+
+def is_support_or_navigation_text(text: str) -> bool:
+    value = " ".join(str(text or "").split()).strip()
+    if not value:
+        return True
+    return bool(SUPPORT_OR_NAVIGATION_TEXT_RE.match(value))
+
+
+def is_programme_title_like_link_text(text: str, allow_short: bool = False) -> bool:
+    """
+    Generic programme title check for link text.
+
+    Short one-word names are allowed only when the caller has strong parent
+    context, because titles like Finance or Accounting are valid programmes.
+    """
+    value = " ".join(str(text or "").split()).strip()
+    if not value or is_support_or_navigation_text(value):
+        return False
+
+    lower = value.lower()
+    if lower in {
+        "program", "programs", "programme", "programmes", "course", "courses",
+        "degree", "degrees", "undergraduate", "postgraduate", "master", "masters",
+        "bachelor", "bachelors", "doctorate", "phd",
+    }:
+        return False
+
+    if PROGRAMME_CANDIDATE_TITLE_DEGREE_RE.search(value):
+        return True
+
+    if re.search(
+        r"\b("
+        r"bachelor|master|degree|honours|hons|undergraduate|postgraduate|"
+        r"foundation|diploma|certificate|doctorate|phd|engineering|science|"
+        r"technology|management|business|economics|finance|accounting|law|"
+        r"medicine|nursing|education|psychology|design|art|marketing|trade|"
+        r"automation|energy|petroleum|chemical|mechanical|computer"
+        r")\b",
+        lower,
+    ):
+        return True
+
+    word_count = len(re.findall(r"[a-zA-Z][a-zA-Z&'-]*", value))
+    if word_count >= 2 and len(value) >= 8:
+        return True
+
+    if allow_short and re.match(r"^[A-Z][A-Za-z&' -]{2,80}$", value):
+        return True
+
+    return False
+
+
+def is_programme_listing_context(context: str) -> bool:
+    value = " ".join(str(context or "").split()).strip()
+    if not value:
+        return False
+    return bool(PROGRAMME_LISTING_CONTEXT_RE.search(value))
+
+
+def has_programme_slug_prefix(slug: str) -> bool:
+    value = str(slug or "").strip().lower()
+    if not value or PROGRAMME_BROAD_LISTING_SLUG_RE.match(value):
+        return False
+    return bool(PROGRAMME_SLUG_PREFIX_RE.search(value))
+
+
+def is_slug_prefix_programme_detail_url(text: str, url: str) -> bool:
+    """
+    Detect specific programme-detail URLs whose final human-readable slug starts
+    with a programme/degree prefix, without accepting broad listing slugs.
+    """
+    slug = final_url_slug(url)
+    if not slug or "-" not in slug:
+        return False
+    if not has_programme_slug_prefix(slug):
+        return False
+    if PROGRAMME_BROAD_LISTING_SLUG_RE.match(slug):
+        return False
+    if PROGRAMME_SLUG_SUPPORT_TOKEN_RE.search(slug):
+        return False
+    if OPAQUE_REJECT_ROUTE_RE.search(str(url or "")):
+        return False
+
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", slug) if tok]
+    if len(tokens) < 2:
+        return False
+
+    if is_programme_title_like_link_text(text):
+        return True
+
+    non_prefix_tokens = [
+        tok for tok in tokens
+        if tok not in {
+            "degree", "bachelor", "bachelors", "master", "masters", "mba",
+            "doctorate", "phd", "diploma", "certificate", "foundation", "course",
+            "programme", "program", "grado", "curso", "doctorado",
+        }
+    ]
+    return len(non_prefix_tokens) >= 2
+
+
+def classify_programme_like_slug_route(text: str, url: str) -> str:
+    if is_slug_prefix_programme_detail_url(text, url):
+        return "slug-prefix programme detail URL"
+    return ""
+
+
+def is_opaque_cms_programme_detail_url(
+    text: str,
+    url: str,
+    parent_context_programme_bearing: bool = False,
+) -> bool:
+    """
+    Promote opaque CMS document URLs only when URL context, parent context, and
+    programme-like link text all line up.
+    """
+    if not url or not parent_context_programme_bearing:
+        return False
+
+    text_clean = " ".join(str(text or "").split()).strip()
+    if not is_programme_title_like_link_text(text_clean, allow_short=True):
+        return False
+
+    try:
+        parsed = urlparse(str(url).strip())
+        path = unquote(parsed.path or "").lower()
+    except Exception:
+        return False
+
+    if not path or OPAQUE_REJECT_ROUTE_RE.search(path):
+        return False
+
+    if not PROGRAMME_CONTEXT_PATH_RE.search(path):
+        return False
+
+    return bool(OPAQUE_DETAIL_PATH_RE.search(path))
+
+
+def opaque_cms_programme_detail_match_reason(
+    text: str,
+    url: str,
+    parent_context_programme_bearing: bool = False,
+) -> str:
+    if is_opaque_cms_programme_detail_url(text, url, parent_context_programme_bearing):
+        return "opaque CMS programme detail URL"
+    return ""
+
+
 def explicit_programme_detail_route_reason(text: str, url: str) -> str:
     """
     Return a deterministic reason when the URL is an explicit programme detail.
@@ -2742,13 +2978,22 @@ def explicit_programme_detail_route_reason(text: str, url: str) -> str:
     if academic_year_course_detail_match_reason(text_clean, url_clean):
         return "academic-year course detail URL"
 
+    slug_reason = classify_programme_like_slug_route(text_clean, url_clean)
+    if slug_reason:
+        return slug_reason
+
     if PROGRAMME_DETAIL_ROUTE_RE.search(url_clean):
         return "programme detail URL pattern"
 
     return ""
 
 
-def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, str]:
+def score_programme_link(
+    text: str,
+    href: str,
+    base_domain: str,
+    parent_context_programme_bearing: bool = False,
+) -> tuple[int, str]:
     """
     Score a candidate link for how likely it is to be a programme detail page.
 
@@ -2784,17 +3029,22 @@ def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, s
         return 0, "anchor-only link"
 
     explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, href)
+    opaque_detail_reason = opaque_cms_programme_detail_match_reason(
+        text_clean,
+        href,
+        parent_context_programme_bearing=parent_context_programme_bearing,
+    )
 
     # Reject obvious non-programme URLs.
-    if CRAWL_REJECT_PATTERNS.search(href) and not explicit_detail_reason:
+    if CRAWL_REJECT_PATTERNS.search(href) and not explicit_detail_reason and not opaque_detail_reason:
         return 0, "reject url pattern"
 
     # Reject utility/navigation text.
-    if CRAWL_REJECT_LINK_TEXT.match(text_clean) and not explicit_detail_reason:
+    if CRAWL_REJECT_LINK_TEXT.match(text_clean) and not explicit_detail_reason and not opaque_detail_reason:
         return 0, "reject link text"
 
     # Reject text that is too short to be meaningful.
-    if len(text_clean) < 3 and not explicit_detail_reason:
+    if len(text_clean) < 3 and not explicit_detail_reason and not opaque_detail_reason:
         return 0, "text too short"
 
     score = 0
@@ -2805,6 +3055,9 @@ def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, s
     if explicit_detail_reason:
         score += 45
 
+    if opaque_detail_reason:
+        score += 55
+
     # Strong positive: programme-like path segment.
     if CRAWL_POSITIVE_PATH_SEGMENTS.search(href):
         score += 25
@@ -2812,6 +3065,9 @@ def score_programme_link(text: str, href: str, base_domain: str) -> tuple[int, s
     # Strong positive: degree abbreviation in visible link text.
     if CRAWL_DEGREE_IN_TEXT.search(text_clean):
         score += 30
+
+    if parent_context_programme_bearing and is_programme_title_like_link_text(text_clean, allow_short=True):
+        score += 25
 
     # Medium positive: degree abbreviation in URL/path.
     if CRAWL_DEGREE_IN_TEXT.search(path_lower):
@@ -2933,6 +3189,13 @@ async def collect_and_filter_programme_links(
         raw_links = []
 
     diagnostics.candidateLinksFound = len(raw_links)
+    try:
+        page_context_text = await page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        page_context_text = ""
+    parent_context_programme_bearing = is_programme_listing_context(
+        f"{seed_url} {page_context_text[:12000]}"
+    )
 
     seed_normalised = normalise_crawl_url(seed_url)
     seen_normalised = set()
@@ -2976,6 +3239,7 @@ async def collect_and_filter_programme_links(
             text=text,
             href=href,
             base_domain=base_domain,
+            parent_context_programme_bearing=parent_context_programme_bearing,
         )
 
         if reject_reason:
@@ -3011,6 +3275,7 @@ async def collect_and_filter_programme_links(
                 "text": text,
                 "href": href,
                 "score": score,
+                "programmeContext": parent_context_programme_bearing,
             }
         )
 
@@ -5189,6 +5454,21 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
 
     candidate_kind = getattr(candidate, "candidateKind", "") or ""
     route_kind = getattr(candidate, "routeKind", "") or ""
+    raw = getattr(candidate, "raw", {}) or {}
+    parent_context_programme_bearing = bool(
+        isinstance(raw, dict)
+        and (
+            raw.get("programmeContext")
+            or raw.get("parentContextProgrammeBearing")
+            or is_programme_listing_context(str(raw.get("parentContext") or ""))
+        )
+    )
+    explicit_detail_reason = explicit_programme_detail_route_reason(lower_name, lower_url)
+    opaque_detail_reason = opaque_cms_programme_detail_match_reason(
+        lower_name,
+        lower_url,
+        parent_context_programme_bearing=parent_context_programme_bearing,
+    )
 
     if candidate_kind not in {"programme_detail", "programme_record_api"}:
         flags.append(f"unexpected_candidateKind={candidate_kind or 'missing'}")
@@ -5207,7 +5487,11 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
     if re.search(r"/(study/)?subjects?(/|$)", lower_url):
         flags.append("subject_url_leak")
 
-    if SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_url) or SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_name):
+    if (
+        (SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_url) or SUPPORT_ENRICHMENT_ROUTE_RE.search(lower_name))
+        and not explicit_detail_reason
+        and not opaque_detail_reason
+    ):
         flags.append("support_url_leak")
 
     try:
@@ -5226,7 +5510,8 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
     try:
         has_direct_programme_url = bool(
             PROGRAMME_DETAIL_ROUTE_RE.search(lower_url)
-            or explicit_programme_detail_route_reason(lower_name, lower_url)
+            or explicit_detail_reason
+            or opaque_detail_reason
         )
     except NameError:
         has_direct_programme_url = bool(PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(lower_url))
@@ -5535,6 +5820,22 @@ def select_detail_candidates_for_phase2(
             score += 20
 
         if explicit_programme_detail_route_reason(c.name or "", url):
+            score += 20
+
+        raw = getattr(c, "raw", {}) or {}
+        parent_context_programme_bearing = bool(
+            isinstance(raw, dict)
+            and (
+                raw.get("programmeContext")
+                or raw.get("parentContextProgrammeBearing")
+                or is_programme_listing_context(str(raw.get("parentContext") or ""))
+            )
+        )
+        if opaque_cms_programme_detail_match_reason(
+            c.name or "",
+            url,
+            parent_context_programme_bearing=parent_context_programme_bearing,
+        ):
             score += 20
 
         if "/programmes/" in url or "/programs/" in url:
@@ -6027,6 +6328,15 @@ def classify_route_kind(
     }:
         return "reject", "unknown", [f"non-programme API contentTypeId={content_type_id}"]
 
+    parent_context_programme_bearing = bool(
+        isinstance(raw, dict)
+        and (
+            raw.get("programmeContext")
+            or raw.get("parentContextProgrammeBearing")
+            or is_programme_listing_context(str(raw.get("parentContext") or ""))
+        )
+    )
+
     explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, url_clean)
     if explicit_detail_reason:
         route_reason = (
@@ -6035,6 +6345,18 @@ def classify_route_kind(
             else explicit_detail_reason
         )
         return "programme_detail", "course_detail", [route_reason]
+
+    opaque_detail_reason = opaque_cms_programme_detail_match_reason(
+        text_clean,
+        url_clean,
+        parent_context_programme_bearing=parent_context_programme_bearing,
+    )
+    if opaque_detail_reason:
+        return "programme_detail", "course_detail", [
+            opaque_detail_reason,
+            "programme-bearing parent context",
+            "programme-like link text",
+        ]
 
     if IRRELEVANT_ROUTE_RE.search(url_clean):
         return "reject", "news_page", ["irrelevant route pattern"]
@@ -6172,10 +6494,20 @@ def score_programme_candidate(
         reasons.append("has URL")
 
     explicit_detail_reason = explicit_programme_detail_route_reason(name_clean, url_clean)
+    parent_context_programme_bearing = bool(
+        raw.get("programmeContext")
+        or raw.get("parentContextProgrammeBearing")
+        or is_programme_listing_context(str(raw.get("parentContext") or ""))
+    )
+    opaque_detail_reason = opaque_cms_programme_detail_match_reason(
+        name_clean,
+        url_clean,
+        parent_context_programme_bearing=parent_context_programme_bearing,
+    )
 
-    if PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url_clean) or explicit_detail_reason:
+    if PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(url_clean) or explicit_detail_reason or opaque_detail_reason:
         confidence += 25
-        reasons.append(explicit_detail_reason or "programme-like URL path")
+        reasons.append(explicit_detail_reason or opaque_detail_reason or "programme-like URL path")
 
     if re.search(r"-(ba|bsc|beng|meng|ma|msc|mba|llm|phd|hnd|hnc|pgdip|pgcert)(/|$)", lower_url):
         confidence += 20
@@ -6563,7 +6895,11 @@ def build_anchor_programme_candidates(
             name=name,
             url=url,
             source="anchor",
-            raw={"linkScore": link.get("score")},
+            raw={
+                "linkScore": link.get("score"),
+                "programmeContext": bool(link.get("programmeContext")),
+                "rawText": raw_name[:500],
+            },
         )
 
         if candidate_kind not in {"programme_detail", "programme_record_api"}:
@@ -6584,6 +6920,7 @@ def build_anchor_programme_candidates(
             reasons=reasons + [f"raw link score={link.get('score', 0)}"],
             raw={
                 "linkScore": link.get("score", 0),
+                "programmeContext": bool(link.get("programmeContext")),
                 "rawText": raw_name[:500],
             },
             candidateKind=candidate_kind,
@@ -6710,11 +7047,25 @@ def deduplicate_programme_candidates(
         return bool(c.url and PROGRAMME_CANDIDATE_MEDIA_REJECT_PATTERNS.search(c.url))
 
     def candidate_has_programme_url(c: CrawlProgrammeCandidate) -> bool:
+        raw = getattr(c, "raw", {}) or {}
+        parent_context_programme_bearing = bool(
+            isinstance(raw, dict)
+            and (
+                raw.get("programmeContext")
+                or raw.get("parentContextProgrammeBearing")
+                or is_programme_listing_context(str(raw.get("parentContext") or ""))
+            )
+        )
         return bool(
             c.url
             and (
                 PROGRAMME_CANDIDATE_POSITIVE_URL_PATTERNS.search(c.url)
                 or explicit_programme_detail_route_reason(c.name or "", c.url)
+                or opaque_cms_programme_detail_match_reason(
+                    c.name or "",
+                    c.url,
+                    parent_context_programme_bearing=parent_context_programme_bearing,
+                )
             )
         )
 
