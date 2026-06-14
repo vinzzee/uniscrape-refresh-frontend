@@ -641,7 +641,7 @@ COURSE_CARD_METADATA_LABEL_RE = re.compile(
 )
 
 COURSE_CARD_AWARD_LINE_RE = re.compile(
-    r"^(BA|BSc|LLB|BEng|MEng|MA|MSc|MBA|Foundation|FdA|FdSc)(\s+(Honours|\(Hons\)))?$",
+    r"^(BA|BSc|LLB|BEng|MEng|MA|MSc|MBA|Foundation|FdA|FdSc)(\s+(Honours|\(Hons\)|Hons))?$",
     re.IGNORECASE,
 )
 
@@ -2722,7 +2722,7 @@ def academic_year_course_detail_match_reason(text: str, url: str) -> str:
             final_slug = segments[-1]
             signal_blob = f"{final_slug} {text or ''}".lower()
             if COURSE_AWARD_OR_PROGRAMME_SIGNAL_RE.search(signal_blob):
-                return "westminster-style academic-year course detail URL"
+                return "academic-year course detail URL"
 
     return ""
 
@@ -2740,7 +2740,7 @@ def explicit_programme_detail_route_reason(text: str, url: str) -> str:
     text_clean = str(text or "").strip()
 
     if academic_year_course_detail_match_reason(text_clean, url_clean):
-        return "westminster-style academic-year course detail URL"
+        return "academic-year course detail URL"
 
     if PROGRAMME_DETAIL_ROUTE_RE.search(url_clean):
         return "programme detail URL pattern"
@@ -4810,7 +4810,51 @@ def title_case_course_slug(slug: str) -> str:
     padded = f" {value} "
     for old, new in award_replacements.items():
         padded = padded.replace(old, new)
-    return padded.strip()
+    return format_award_parentheses(padded.strip())
+
+
+def format_award_parentheses(title: str) -> str:
+    """
+    Preserve the common UK honours award style when a slug or loose text yields
+    BA Hons/BSc Hons/etc. Do not rewrite full "Honours" awards.
+    """
+    if not title:
+        return ""
+
+    canonical = {
+        "ba": "BA",
+        "bsc": "BSc",
+        "bba": "BBA",
+        "llb": "LLB",
+        "beng": "BEng",
+        "ma": "MA",
+    }
+
+    def repl(match: re.Match) -> str:
+        award = canonical.get(match.group(1).lower(), match.group(1))
+        return f"{award} (Hons)"
+
+    formatted = re.sub(
+        r"\b(BA|BSc|BBA|LLB|BEng|MA)\s+Hons\b",
+        repl,
+        str(title),
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"\b(Foundation\s+Degree|Degree)\s+\(?\s*(FdA|FdSc)(?:\s*\))?",
+        lambda match: f"{match.group(1)} ({canonicalise_foundation_award(match.group(2))})",
+        formatted,
+        flags=re.IGNORECASE,
+    )
+
+
+def canonicalise_foundation_award(value: str) -> str:
+    lower = str(value or "").lower()
+    if lower == "fda":
+        return "FdA"
+    if lower == "fdsc":
+        return "FdSc"
+    return str(value or "").strip()
 
 
 def course_title_from_url_slug(url: str) -> str:
@@ -4840,12 +4884,12 @@ def strip_course_title_metadata(value: str) -> str:
     cleaned = " ".join(str(value).split()).strip()
     cleaned = COURSE_CARD_METADATA_LABEL_RE.split(cleaned, maxsplit=1)[0].strip()
     cleaned = re.sub(
-        r"^(undergraduate|postgraduate|foundation|short course|research)\s+",
+        r"^(undergraduate|postgraduate|short course|research)\s+",
         "",
         cleaned,
         flags=re.IGNORECASE,
     ).strip()
-    return cleaned
+    return format_award_parentheses(cleaned)
 
 
 def extract_course_title_from_card_text(text: str, url: Optional[str] = None) -> str:
@@ -4867,7 +4911,7 @@ def extract_course_title_from_card_text(text: str, url: Optional[str] = None) ->
     if len(lines) <= 1:
         compact = " ".join(raw.split()).strip()
         compact = re.sub(
-            r"^(undergraduate|postgraduate|foundation|short course|research)\s+",
+            r"^(undergraduate|postgraduate|short course|research)\s+",
             "",
             compact,
             flags=re.IGNORECASE,
@@ -4875,7 +4919,7 @@ def extract_course_title_from_card_text(text: str, url: Optional[str] = None) ->
         title = COURSE_CARD_METADATA_LABEL_RE.split(compact, maxsplit=1)[0].strip()
         title = strip_course_title_metadata(title)
         if title and not is_polluted_course_title(title):
-            return title
+            return format_award_parentheses(title)
         return fallback or title
 
     title_parts: list[str] = []
@@ -4899,7 +4943,7 @@ def extract_course_title_from_card_text(text: str, url: Optional[str] = None) ->
 
         title_parts.append(line)
 
-        if re.search(r"\b(BA|BSc|LLB|BEng|MEng|MA|MSc|MBA|FdA|FdSc)\b(?:\s*(\((Hons|Honours)\)|Honours\b))?", line, re.IGNORECASE):
+        if re.search(r"\b(BA|BSc|LLB|BEng|MEng|MA|MSc|MBA|FdA|FdSc)\b(?:\s*(\((Hons|Honours)\)|Honours\b|Hons\b))?", line, re.IGNORECASE):
             break
 
         if len(title_parts) >= 3:
@@ -4911,7 +4955,7 @@ def extract_course_title_from_card_text(text: str, url: Optional[str] = None) ->
     if not title or is_polluted_course_title(title) or len(title) > 180:
         return fallback or title[:180].strip()
 
-    return title
+    return format_award_parentheses(title)
 
 
 def programme_name_cleanliness_score(name: str, url: Optional[str] = None) -> int:
@@ -4939,12 +4983,32 @@ def programme_name_cleanliness_score(name: str, url: Optional[str] = None) -> in
     if lower in {"undergraduate", "postgraduate", "courses", "course", "programmes", "programs", "study"}:
         score -= 50
 
-    slug_title = course_title_from_url_slug(url or "")
-    if slug_title and normalise_candidate_name(value) == normalise_candidate_name(slug_title):
-        score += 10
-
     score -= max(0, len(value) - 90) // 10
     return score
+
+
+def candidate_preferred_programme_name(candidate: CrawlProgrammeCandidate) -> str:
+    """
+    Prefer clean human-authored candidate text over generated URL-slug fallback.
+    """
+    if not candidate:
+        return ""
+
+    url = getattr(candidate, "url", "") or getattr(candidate, "resolvedUrl", "") or ""
+    raw = getattr(candidate, "raw", {}) or {}
+    raw_text = ""
+    if isinstance(raw, dict):
+        raw_text = str(raw.get("rawText") or "").strip()
+
+    source = (getattr(candidate, "source", "") or "").lower()
+    if source == "anchor" and raw_text:
+        raw_title = extract_course_title_from_card_text(raw_text, None)
+        if raw_title and not is_polluted_course_title(raw_title):
+            return format_award_parentheses(raw_title)
+
+    name = getattr(candidate, "name", "") or ""
+    title = extract_course_title_from_card_text(name, url) if name else ""
+    return format_award_parentheses(title or name)
 
 
 def choose_cleaner_programme_name(existing: str, incoming: str, url: Optional[str] = None) -> str:
@@ -4958,6 +5022,19 @@ def choose_cleaner_programme_name(existing: str, incoming: str, url: Optional[st
         return incoming_clean
     if not incoming_clean:
         return existing_clean
+
+    slug_title = course_title_from_url_slug(url or "")
+    slug_key = normalise_candidate_name(slug_title)
+    existing_key = normalise_candidate_name(existing_clean)
+    incoming_key = normalise_candidate_name(incoming_clean)
+
+    if slug_key:
+        existing_is_slug = existing_key == slug_key
+        incoming_is_slug = incoming_key == slug_key
+        if incoming_is_slug and not existing_is_slug and not is_polluted_course_title(existing_clean):
+            return existing_clean
+        if existing_is_slug and not incoming_is_slug and not is_polluted_course_title(incoming_clean):
+            return incoming_clean
 
     existing_score = programme_name_cleanliness_score(existing_clean, url)
     incoming_score = programme_name_cleanliness_score(incoming_clean, url)
@@ -6679,8 +6756,8 @@ def deduplicate_programme_candidates(
         if existing_idx is not None:
             existing = result[existing_idx]
             merged_name = choose_cleaner_programme_name(
-                existing.name,
-                cand.name,
+                candidate_preferred_programme_name(existing) or existing.name,
+                candidate_preferred_programme_name(cand) or cand.name,
                 cand.url or existing.url or existing.resolvedUrl,
             )
 
