@@ -9493,6 +9493,11 @@ async def health():
     return {"status": "ok", "service": "uniscrape-render-api"}
 
 
+@app.get("/databases/status")
+async def database_status():
+    return {"status": "prototype", "connected": False}
+
+
 @app.post("/render", response_model=RenderResponse)
 async def render(request: RenderRequest):
     """
