@@ -969,18 +969,31 @@ def decode_session_token(token: str) -> Optional[dict]:
 
 
 def verify_google_id_token(token_str: str) -> Optional[dict]:
-    """Return the decoded Google payload, or None if invalid/unverified."""
+    """
+    Verify a Google ID token server-side.
+    Logs the specific failure reason to stdout (visible in Railway logs)
+    instead of silently returning None for every failure type.
+    """
+    if not GOOGLE_CLIENT_ID:
+        print("[auth] GOOGLE_CLIENT_ID is not set on the server.")
+        return None
     try:
         req = google_requests.Request()
-        payload = google_id_token.verify_oauth2_token(
-            token_str,
-            req,
-            GOOGLE_CLIENT_ID,
-        )
+        payload = google_id_token.verify_oauth2_token(token_str, req, GOOGLE_CLIENT_ID)
         if not payload.get("email_verified"):
+            print(
+                "[auth] Token verified but email not marked verified: "
+                f"{payload.get('email')}"
+            )
             return None
         return payload
-    except Exception:
+    except ValueError as e:
+        # This is the exception Google's library raises for: wrong audience
+        # (Client ID mismatch), expired token, invalid signature, malformed token
+        print(f"[auth] Google token verification failed: {e}")
+        return None
+    except Exception as e:
+        print(f"[auth] Unexpected error verifying Google token: {e}")
         return None
 
 
@@ -10031,6 +10044,24 @@ async def verify_access(request: VerifyAccessRequest):
     )
 
     return VerifyAccessResponse(ok=True, valid=True)
+
+
+@app.get("/auth/config-check")
+async def auth_config_check():
+    """
+    Diagnostic endpoint - confirms the server has the auth env vars it needs
+    without exposing the actual secret values. Use this to debug sign-in
+    issues before suspecting the Google token itself.
+    """
+    return {
+        "google_client_id_configured": bool(GOOGLE_CLIENT_ID),
+        "google_client_id_suffix": (
+            GOOGLE_CLIENT_ID[-20:] if GOOGLE_CLIENT_ID else ""
+        ),
+        "session_secret_configured": bool(SESSION_SECRET),
+        "admin_email_count": len(ADMIN_EMAILS),
+        "admin_emails": sorted(ADMIN_EMAILS),
+    }
 
 
 @app.post("/auth/google", response_model=AuthStatusResponse)

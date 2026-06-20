@@ -9,7 +9,8 @@ SHARED_PASSWORD      = os.environ.get("SHARED_PASSWORD", "")
 GOOGLE_CLIENT_ID     = os.environ.get("GOOGLE_CLIENT_ID", "")
 ADMIN_EMAILS         = set(
     e.strip().lower() for e in os.environ.get(
-        "ADMIN_EMAILS", "itsvineth05@gmail.com,vineth@ceylonknowledge.com"
+        "ADMIN_EMAILS",
+        "itsvineth05@gmail.com,vineth@ceylonknowledge.com,vinethsam@gmail.com"
     ).split(",") if e.strip()
 )
 SESSION_SECRET       = os.environ.get("SESSION_SECRET", "")
