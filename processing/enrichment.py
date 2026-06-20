@@ -1,8 +1,8 @@
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from processing.compaction import split_markdown_into_compaction_sections
-from schemas import ScopedEnrichmentRule
+from schemas import CanonicalEnrichmentUrl, ScopedEnrichmentRule
 
 
 ENRICHMENT_PAGE_KEYWORDS = {
@@ -87,6 +87,105 @@ FIELD_KEYWORDS = {
     "credits": ("credits", "ects", "credit hours"),
 }
 
+TRACKING_QUERY_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "utm_name", "gclid", "dclid", "fbclid", "msclkid", "yclid",
+    "mc_cid", "mc_eid", "_ga", "_gl", "ref", "referrer",
+}
+
+MEANINGFUL_QUERY_PARAM_HINTS = {
+    "level", "course", "programme", "program", "campus", "location", "mode",
+    "year", "student", "fee", "status", "country", "subject", "study",
+}
+
+
+def canonicalize_enrichment_url(
+    url: str,
+    page_type_hint: str = "",
+) -> CanonicalEnrichmentUrl:
+    original = str(url or "").strip()
+    try:
+        parsed = urlparse(original)
+    except Exception:
+        return CanonicalEnrichmentUrl(
+            originalUrl=original,
+            canonicalUrl=original,
+            canonicalUrlWithoutHash=original.split("#", 1)[0],
+            pageTypeHint=page_type_hint,
+        )
+
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = host
+    if port and not (
+        (scheme == "http" and port == 80)
+        or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{host}:{port}"
+
+    path = re.sub(r"/{2,}", "/", parsed.path or "/")
+    if path != "/":
+        path = path.rstrip("/")
+
+    preserved_pairs: list[tuple[str, str]] = []
+    preserved_names: list[str] = []
+    dropped_names: list[str] = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        lower_key = key.lower()
+        tracking_only = (
+            lower_key in TRACKING_QUERY_PARAMS
+            or lower_key.startswith("utm_")
+        )
+        if tracking_only:
+            dropped_names.append(key)
+            continue
+        preserved_pairs.append((key, value))
+        preserved_names.append(key)
+
+    preserved_pairs.sort(key=lambda pair: (pair[0].lower(), pair[1]))
+    query = urlencode(preserved_pairs, doseq=True)
+    anchor = parsed.fragment or ""
+    if netloc:
+        base = urlunparse((scheme or "https", netloc, path, "", query, ""))
+    else:
+        base = path + (f"?{query}" if query else "")
+    canonical = f"{base}#{anchor}" if anchor else base
+    return CanonicalEnrichmentUrl(
+        originalUrl=original,
+        canonicalUrl=canonical,
+        canonicalUrlWithoutHash=base,
+        hash=anchor,
+        queryParamsPreserved=preserved_names,
+        queryParamsDropped=dropped_names,
+        host=host,
+        path=path,
+        pageTypeHint=page_type_hint,
+    )
+
+
+def enrichment_page_target_fields(page_type: str) -> set[str]:
+    if page_type == "fees_page":
+        return {"fees", "fee_international", "fee_domestic", "fee_eu", "fee_per", "currency"}
+    if page_type == "english_requirements_page":
+        return {
+            "entry_ielts", "entry_toefl", "entry_pte", "entry_duolingo",
+            "entry_cambridge", "entry_other_english",
+        }
+    if page_type == "entry_requirements_page":
+        return {
+            "entry_requirements_general", "entry_requirements_international",
+            "ucasEntryRequirements",
+        }
+    if page_type == "funding_page":
+        return {"financial_aid", "scholarship", "scholarship_details"}
+    if page_type == "general_admissions_page":
+        return {"intake_dates", "application_deadline"}
+    return set()
+
 
 def classify_field_enrichment_page_type(text: str = "", url: str = "") -> str:
     blob = " ".join(f"{text or ''} {url or ''}".lower().split())
@@ -141,33 +240,130 @@ def select_field_enrichment_links(
     links: list[dict],
     programme_url: str,
     limit: int = 2,
+    target_fields: list[str] | None = None,
 ) -> list[dict]:
     scored = []
     seen = set()
+    requested = set(target_fields or [])
     programme_base = str(programme_url or "").split("#", 1)[0].rstrip("/").lower()
     for link in links or []:
         href = str(link.get("href") or "").strip()
         text = " ".join(str(link.get("text") or "").split()).strip()
         if not href:
             continue
-        normalized = href.split("#", 1)[0].rstrip("/").lower()
+        score, page_type, keywords = score_field_enrichment_link(text, href, programme_url)
+        canonical = canonicalize_enrichment_url(href, page_type)
+        normalized = canonical.canonicalUrlWithoutHash.lower()
         if not normalized or normalized in seen:
             continue
         if normalized == programme_base:
             continue
         seen.add(normalized)
-        score, page_type, keywords = score_field_enrichment_link(text, href, programme_url)
         if score <= 0:
             continue
+        fields_for_page = enrichment_page_target_fields(page_type)
+        matched_target_fields = sorted(requested & fields_for_page)
+        if requested and not matched_target_fields:
+            continue
+        score += 30 * len(matched_target_fields)
         scored.append({
             "url": href,
+            "canonicalUrl": canonical.canonicalUrl,
+            "canonicalUrlWithoutHash": canonical.canonicalUrlWithoutHash,
+            "anchorHint": canonical.hash,
             "text": text,
             "pageType": page_type,
             "score": score,
             "matchedKeywords": keywords,
+            "targetFields": matched_target_fields,
         })
     scored.sort(key=lambda item: item["score"], reverse=True)
     return scored[:max(0, int(limit))]
+
+
+def build_cross_programme_enrichment_plan(
+    programme_inputs: list[dict],
+    *,
+    max_links_per_programme: int = 2,
+) -> dict:
+    """
+    Combine programme enrichment needs into one canonical page plan.
+    """
+    pages: dict[str, dict] = {}
+    programme_plans: list[dict] = []
+    raw_link_count = 0
+
+    for item in programme_inputs or []:
+        programme_key = str(item.get("programmeKey") or "")
+        target_fields = list(dict.fromkeys(item.get("targetFields") or []))
+        selected = (
+            select_field_enrichment_links(
+                item.get("links") or [],
+                str(item.get("programmeUrl") or ""),
+                limit=max_links_per_programme,
+                target_fields=target_fields,
+            )
+            if target_fields
+            else []
+        )
+        raw_link_count += len(selected)
+        page_keys: list[str] = []
+        for link in selected:
+            page_type = str(link.get("pageType") or "support_enrichment")
+            canonical = canonicalize_enrichment_url(
+                str(link.get("url") or ""),
+                page_type,
+            )
+            key = canonical.canonicalUrlWithoutHash
+            page = pages.setdefault(key, {
+                "cacheKey": key,
+                "canonicalUrl": canonical.canonicalUrl,
+                "canonicalUrlWithoutHash": canonical.canonicalUrlWithoutHash,
+                "sourcePageType": page_type,
+                "pageTypeHints": [],
+                "originalUrlsSeen": [],
+                "anchorsSeen": [],
+                "targetFieldsSeen": [],
+                "linkedByProgrammes": [],
+                "linkedProgrammeNames": [],
+                "primaryProgrammeKey": programme_key,
+                "selected": True,
+                "status": "not_started",
+                "rendered": False,
+                "expanded": False,
+                "rules": [],
+                "timings": {},
+                "error": "",
+                "diagnostics": {},
+            })
+            if page_type not in page["pageTypeHints"]:
+                page["pageTypeHints"].append(page_type)
+            if canonical.originalUrl not in page["originalUrlsSeen"]:
+                page["originalUrlsSeen"].append(canonical.originalUrl)
+            if canonical.hash and canonical.hash not in page["anchorsSeen"]:
+                page["anchorsSeen"].append(canonical.hash)
+            for field in link.get("targetFields") or target_fields:
+                if field not in page["targetFieldsSeen"]:
+                    page["targetFieldsSeen"].append(field)
+            if programme_key and programme_key not in page["linkedByProgrammes"]:
+                page["linkedByProgrammes"].append(programme_key)
+            programme_name = str(item.get("programmeName") or "")
+            if programme_name and programme_name not in page["linkedProgrammeNames"]:
+                page["linkedProgrammeNames"].append(programme_name)
+            page_keys.append(key)
+
+        programme_plans.append({
+            **item,
+            "selectedLinks": selected,
+            "pageKeys": list(dict.fromkeys(page_keys)),
+        })
+
+    return {
+        "programmes": programme_plans,
+        "pages": pages,
+        "uniquePagesDiscovered": len(pages),
+        "duplicateFetchesAvoided": max(0, raw_link_count - len(pages)),
+    }
 
 
 def build_programme_scope_context(
@@ -479,6 +675,35 @@ def match_scoped_enrichment_rule(
     if rule.needsReview:
         return False, score, "rule marked needs review"
     return True, score, "; ".join(reasons)
+
+
+def match_scoped_rule_to_programme(
+    rule: ScopedEnrichmentRule,
+    programme_context: dict,
+) -> dict:
+    matched, confidence, reason = match_scoped_enrichment_rule(
+        rule,
+        programme_context,
+    )
+    if "programme-specific" in reason:
+        match_type = "programme_specific"
+    elif "subject" in reason:
+        match_type = "subject_level"
+    elif "level-wide" in reason:
+        match_type = "level_wide"
+    elif "universal" in reason:
+        match_type = "universal"
+    else:
+        match_type = "none" if not matched else "scoped"
+    return {
+        "matched": matched,
+        "confidence": confidence,
+        "matchType": match_type,
+        "matchReason": reason,
+        "conflicts": [] if matched else [reason],
+        "eligibleFields": [rule.fieldName] if matched else [],
+        "needsReview": bool(rule.needsReview or not matched),
+    }
 
 
 def normalize_scope_level(value: str) -> str:

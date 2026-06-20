@@ -131,6 +131,12 @@ DESCRIPTION_BLOCKED_HEADINGS = [
     "related courses",
     "events",
     "news",
+    "accreditation",
+    "professional accreditation",
+    "regulatory information",
+    "important information",
+    "disclaimer",
+    "review",
 ]
 
 DESCRIPTION_FALLBACK_PHRASE_RE = re.compile(
@@ -205,6 +211,9 @@ def detect_programme_description_section(markdown: str) -> dict:
         "descriptionDroppedReason": "",
         "sectionIndex": -1,
         "body": "",
+        "descriptionCandidateBlocks": [],
+        "descriptionSelectedReason": "",
+        "descriptionDownrankedReasons": [],
     }
     existing_preserved_body = extract_preserved_description_markdown(markdown)
     if existing_preserved_body:
@@ -221,12 +230,22 @@ def detect_programme_description_section(markdown: str) -> dict:
             "descriptionSectionCharsBefore": len(existing_preserved_body),
             "sectionIndex": int(existing_section.get("index", -1)),
             "body": existing_preserved_body,
+            "descriptionSelectedReason": "existing preserved verbatim description block",
         })
         return diagnostics
 
     preferred_rank = {
         heading: index for index, heading in enumerate(DESCRIPTION_PREFERRED_HEADINGS)
     }
+    for section in sections:
+        heading = normalize_description_heading(section.get("title", ""))
+        if any(
+            heading == blocked or heading.startswith(f"{blocked} ")
+            for blocked in DESCRIPTION_BLOCKED_HEADINGS
+        ):
+            diagnostics["descriptionDownrankedReasons"].append(
+                f"{section.get('title') or heading}: excluded non-overview section"
+            )
     explicit_candidates: list[tuple[int, int, dict, str]] = []
     for section in sections:
         heading = normalize_description_heading(section.get("title", ""))
@@ -239,6 +258,12 @@ def detect_programme_description_section(markdown: str) -> dict:
             min_words=7,
         ):
             continue
+        diagnostics["descriptionCandidateBlocks"].append({
+            "heading": str(section.get("title") or "").strip(),
+            "index": int(section.get("index", 0)),
+            "chars": len(body),
+            "kind": "explicit_overview",
+        })
         explicit_candidates.append(
             (
                 preferred_rank[heading],
@@ -256,6 +281,7 @@ def detect_programme_description_section(markdown: str) -> dict:
             "descriptionSectionCharsBefore": len(body),
             "sectionIndex": int(section.get("index", -1)),
             "body": body,
+            "descriptionSelectedReason": "preferred explicit overview/about/description heading",
         })
         return diagnostics
 
@@ -286,6 +312,12 @@ def detect_programme_description_section(markdown: str) -> dict:
         )
         if not title_looks_programme_specific and not DESCRIPTION_FALLBACK_PHRASE_RE.search(body):
             continue
+        diagnostics["descriptionCandidateBlocks"].append({
+            "heading": str(section.get("title") or "").strip(),
+            "index": int(section.get("index", 0)),
+            "chars": len(body),
+            "kind": "course_specific_intro",
+        })
 
         diagnostics.update({
             "descriptionSectionDetected": True,
@@ -294,6 +326,7 @@ def detect_programme_description_section(markdown: str) -> dict:
             "descriptionFallbackUsed": True,
             "sectionIndex": int(section.get("index", -1)),
             "body": body,
+            "descriptionSelectedReason": "first meaningful course-specific intro after title",
         })
         return diagnostics
 
@@ -1035,5 +1068,14 @@ def compact_detail_markdown_for_extraction(
             else str(description_diagnostics.get("descriptionDroppedReason") or "")
             or "description block could not fit within extraction character budget"
         ),
+        "descriptionCandidateBlocks": list(
+            description_diagnostics.get("descriptionCandidateBlocks") or []
+        )[:20],
+        "descriptionSelectedReason": str(
+            description_diagnostics.get("descriptionSelectedReason") or ""
+        ),
+        "descriptionDownrankedReasons": list(
+            description_diagnostics.get("descriptionDownrankedReasons") or []
+        )[:20],
     })
     return compacted, diagnostics

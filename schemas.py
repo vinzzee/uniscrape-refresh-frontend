@@ -97,6 +97,11 @@ class ExtractRequest(BaseModel):
     expand_detail_accordions: bool = True
     expand_enrichment_accordions: bool = True
     use_scoped_enrichment_cache: bool = True
+    max_field_enrichment_runtime_ms_per_programme: int = Field(
+        default=10000,
+        ge=1000,
+        le=60000,
+    )
 
 class VerifyAccessRequest(BaseModel):
     accessCode: str = ""
@@ -294,6 +299,12 @@ class CrawlRequest(BaseModel):
     expand_detail_accordions: bool = True
     expand_enrichment_accordions: bool = True
     use_scoped_enrichment_cache: bool = True
+    max_field_enrichment_runtime_ms_per_programme: int = Field(
+        default=10000,
+        ge=1000,
+        le=60000,
+        description="Maximum proportional shared-enrichment budget assigned to one programme.",
+    )
     max_runtime_ms: int = Field(
         default=90000,
         ge=15000,
@@ -641,6 +652,16 @@ class ScopedEnrichmentRule(BaseModel):
     matchReason: str = ""
     isUniversal: bool = False
     needsReview: bool = False
+class CanonicalEnrichmentUrl(BaseModel):
+    originalUrl: str = ""
+    canonicalUrl: str = ""
+    canonicalUrlWithoutHash: str = ""
+    hash: str = ""
+    queryParamsPreserved: List[str] = Field(default_factory=list)
+    queryParamsDropped: List[str] = Field(default_factory=list)
+    host: str = ""
+    path: str = ""
+    pageTypeHint: str = ""
 class CrawlDetailExtractionDiagnostic(BaseModel):
     taskIndex: int = 0
     candidateName: str = ""
@@ -675,6 +696,9 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     descriptionPreserved: bool = False
     descriptionFallbackUsed: bool = False
     descriptionDroppedReason: str = ""
+    descriptionCandidateBlocks: List[dict] = Field(default_factory=list)
+    descriptionSelectedReason: str = ""
+    descriptionDownrankedReasons: List[str] = Field(default_factory=list)
     modelUsed: str = ""
     extractedProgrammeCount: int = 0
     extractedProgrammeName: str = ""
@@ -711,7 +735,28 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     fieldEnrichmentFieldsFilled: int = 0
     fieldEnrichmentFieldsSkippedAmbiguous: int = 0
     fieldEnrichmentLinks: List[dict] = Field(default_factory=list)
+    missingCriticalFields: List[str] = Field(default_factory=list)
+    fieldEnrichmentTargetFields: List[str] = Field(default_factory=list)
+    fieldEnrichmentPlanned: bool = False
+    fieldEnrichmentLinksSkippedBecauseFieldsAlreadyStrong: int = 0
     fieldSources: dict = Field(default_factory=dict)
+    essentialFieldsRequired: List[str] = Field(default_factory=list)
+    essentialFieldsFound: List[str] = Field(default_factory=list)
+    essentialFieldsMissing: List[str] = Field(default_factory=list)
+    essentialFieldsAttemptedViaDetail: List[str] = Field(default_factory=list)
+    essentialFieldsAttemptedViaEnrichment: List[str] = Field(default_factory=list)
+    essentialFieldsUnresolvedReason: dict = Field(default_factory=dict)
+    seedIntent: str = ""
+    seedLevelPreference: str = ""
+    candidateRankingReason: str = ""
+    titleCleaned: bool = False
+    originalTitle: str = ""
+    cleanedTitle: str = ""
+    titleCleanupReason: str = ""
+    renderCrash: bool = False
+    renderCrashReason: str = ""
+    recoveredBrowserContext: bool = False
+    taskFailedReason: str = ""
     warnings: List[str] = Field(default_factory=list)
     error: str = ""
     errorMessage: str = ""
@@ -746,6 +791,21 @@ class CrawlDetailExtractionSummary(BaseModel):
     detailTotalCompactionElapsedMs: int = 0
     detailTotalFieldEnrichmentElapsedMs: int = 0
     detailTotalFieldEnrichmentModelElapsedMs: int = 0
+    uniqueEnrichmentPagesDiscovered: int = 0
+    uniqueEnrichmentPagesSelected: int = 0
+    uniqueEnrichmentPagesRendered: int = 0
+    uniqueEnrichmentPagesFromCache: int = 0
+    uniqueEnrichmentPagesFailed: int = 0
+    uniqueEnrichmentPagesTimedOut: int = 0
+    uniqueEnrichmentRulesExtracted: int = 0
+    uniqueEnrichmentRulesMatched: int = 0
+    uniqueEnrichmentFieldsFilled: int = 0
+    enrichmentAvoidedDuplicateFetches: int = 0
+    enrichmentTotalUniqueRenderElapsedMs: int = 0
+    enrichmentTotalUniqueModelElapsedMs: int = 0
+    enrichmentTotalRuleMatchElapsedMs: int = 0
+    enrichmentTotalElapsedMs: int = 0
+    uniqueEnrichmentPages: List[dict] = Field(default_factory=list)
 class CrawlApiListingCandidateDiagnostic(BaseModel):
     sourceUrl: str = ""
     apiUrl: str = ""

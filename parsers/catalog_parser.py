@@ -13,6 +13,7 @@ from parsers.json_recovery import (
     extract_balanced_json_objects_from_text,
 )
 from schemas import CatalogCourseRow
+from processing.normalization import clean_programme_title
 
 def normalize_catalog_level_of_study(value: str, course_name: str = "") -> str:
     raw = " ".join(f"{value or ''} {course_name or ''}".split()).lower()
@@ -89,6 +90,7 @@ def coerce_catalog_rows_from_payload(
             continue
 
         course_name = catalog_row_field_value(item, "courseName", "course_name", "name", "course", "programme", "program")
+        course_name, _cleanup_reason = clean_programme_title(course_name)
         course_name = normalize_program_title_award_order(course_name)
         course_url = catalog_row_field_value(item, "courseUrl", "course_url", "url", "href", "link")
         if course_url and source_url:

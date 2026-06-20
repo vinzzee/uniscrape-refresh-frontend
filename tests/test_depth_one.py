@@ -85,12 +85,15 @@ from processing.compaction import (
 )
 from parsers.audit_parser import enforce_verbatim_programme_descriptions
 from processing.enrichment import (
+    build_cross_programme_enrichment_plan,
     build_programme_scope_context,
+    canonicalize_enrichment_url,
     classify_field_enrichment_page_type,
     extract_scoped_rules_from_snippets,
     match_scoped_enrichment_rule,
     select_field_enrichment_links,
 )
+from processing.normalization import clean_programme_title
 from schemas import (
     CatalogCourseRow,
     CrawlProgrammeCandidate,
@@ -114,6 +117,58 @@ def detail_candidate(name, url, confidence=90):
 
 
 class DepthOneFoundationTests(unittest.TestCase):
+    def test_canonical_enrichment_url_dedupes_tracking_and_anchors(self):
+        variants = [
+            canonicalize_enrichment_url("HTTPS://Example.edu/fees"),
+            canonicalize_enrichment_url("https://example.edu/fees/"),
+            canonicalize_enrichment_url("https://example.edu/fees?utm_source=x"),
+            canonicalize_enrichment_url("https://example.edu/fees#undergraduate"),
+        ]
+        self.assertEqual(
+            {item.canonicalUrlWithoutHash for item in variants},
+            {"https://example.edu/fees"},
+        )
+        self.assertEqual(variants[-1].hash, "undergraduate")
+        meaningful = canonicalize_enrichment_url(
+            "https://example.edu/fees?level=undergraduate"
+        )
+        self.assertNotEqual(
+            meaningful.canonicalUrlWithoutHash,
+            variants[0].canonicalUrlWithoutHash,
+        )
+        self.assertIn("level", meaningful.queryParamsPreserved)
+        self.assertEqual(
+            canonicalize_enrichment_url("/fees/?utm_campaign=x#postgraduate")
+            .canonicalUrlWithoutHash,
+            "/fees",
+        )
+
+    def test_cross_programme_plan_groups_shared_page_once(self):
+        inputs = []
+        for index in range(10):
+            inputs.append({
+                "programmeKey": f"programme-{index}",
+                "programmeUrl": f"https://example.edu/courses/subject-{index}",
+                "targetFields": ["fees"],
+                "links": [{
+                    "text": "Tuition fees",
+                    "href": (
+                        "https://example.edu/fees"
+                        if index % 2 == 0
+                        else f"https://example.edu/fees/?utm_source=test#{index}"
+                    ),
+                }],
+            })
+        plan = build_cross_programme_enrichment_plan(
+            inputs,
+            max_links_per_programme=2,
+        )
+        self.assertEqual(plan["uniquePagesDiscovered"], 1)
+        self.assertEqual(plan["duplicateFetchesAvoided"], 9)
+        page = next(iter(plan["pages"].values()))
+        self.assertEqual(len(page["linkedByProgrammes"]), 10)
+        self.assertEqual(len(page["anchorsSeen"]), 5)
+
     def test_request_controls_default_disabled_and_hard_capped(self):
         extract_request = ExtractRequest(url="https://example.edu")
         crawl_request = CrawlRequest(url="https://example.edu")
@@ -126,6 +181,10 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(extract_request.max_field_enrichment_links_per_programme, 2)
         self.assertEqual(extract_request.max_total_field_enrichment_pages, 10)
         self.assertEqual(extract_request.max_field_enrichment_chars_per_page, 12000)
+        self.assertEqual(
+            extract_request.max_field_enrichment_runtime_ms_per_programme,
+            10000,
+        )
         self.assertTrue(extract_request.expand_detail_accordions)
         self.assertTrue(extract_request.expand_enrichment_accordions)
         self.assertTrue(extract_request.use_scoped_enrichment_cache)
@@ -531,6 +590,83 @@ class DepthOneFoundationTests(unittest.TestCase):
             "<p>You will learn to build responsible data products for real organisations.</p>",
         )
 
+    def test_description_prefers_overview_over_accreditation_notice(self):
+        markdown = """
+        # Architecture BA(Hons)
+
+        ## Accreditation
+
+        This course is prescribed by a professional regulator and remains subject to review.
+
+        ## Course overview
+
+        This course explores architecture through design studios, material investigation and public practice.
+
+        You will develop an independent approach to place, climate and construction.
+
+        ## Modules
+
+        Studio, Technology, Dissertation.
+        """
+        compacted, diagnostics = compact_detail_markdown_for_extraction(
+            markdown,
+            max_chars=5000,
+            preserve_description=True,
+        )
+        description = extract_preserved_description_html(compacted)
+        self.assertIn("This course explores architecture", description)
+        self.assertNotIn("professional regulator", description)
+        self.assertEqual(diagnostics["descriptionSectionHeading"], "Course overview")
+        self.assertIn("preferred explicit overview", diagnostics["descriptionSelectedReason"])
+
+    def test_safe_title_cleanup_preserves_complete_parentheticals(self):
+        self.assertEqual(
+            clean_programme_title("Integrated Master's Combined Arts MA (")[0],
+            "Integrated Master's Combined Arts MA",
+        )
+        self.assertEqual(
+            clean_programme_title("Illustration BA(Hons)")[0],
+            "Illustration BA(Hons)",
+        )
+        self.assertEqual(
+            clean_programme_title("Illustration BA(Hons) (Online)")[0],
+            "Illustration BA(Hons) (Online)",
+        )
+
+    def test_seed_level_ranking_preference_is_not_hard_rejection(self):
+        undergraduate = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/study/undergraduate/architecture",
+        )
+        postgraduate = detail_candidate(
+            "Architecture MSc",
+            "https://example.edu/study/postgraduate/architecture",
+        )
+        selected, tasks = main.build_detail_extraction_tasks(
+            [postgraduate, undergraduate],
+            max_detail_pages=1,
+            extraction_mode="catalog",
+            seed_url="https://example.edu/study/undergraduate",
+        )
+        self.assertEqual(selected[0][0].name, "Architecture BA(Hons)")
+        postgraduate_task = next(
+            task for task in tasks if task.candidateName == "Architecture MSc"
+        )
+        self.assertIn("downranked", postgraduate_task.seedLevelPreference)
+        self.assertNotIn(
+            "generic/category",
+            postgraduate_task.skipReason,
+        )
+
+    def test_plural_courses_category_is_rejected(self):
+        category = detail_candidate(
+            "Expert Postgraduate Courses and Specialist Postgraduate Courses",
+            "https://example.edu/en/courses/expert-specialist-postgraduate-courses/",
+        )
+        result = main.is_depth_one_eligible(category)
+        self.assertFalse(result.eligible)
+        self.assertIn("generic", result.skipReason)
+
     def test_audit_parser_replaces_model_summary_with_preserved_source_text(self):
         markdown = f"""
         ## Preserved Programme Overview / Description
@@ -707,6 +843,143 @@ class DepthOneFoundationTests(unittest.TestCase):
             match_scoped_enrichment_rule(universal, undergraduate_context)[0]
         )
 
+    def test_shared_fee_rules_map_by_level_and_programme_without_cross_contamination(self):
+        rules = [
+            ScopedEnrichmentRule(
+                fieldName="fee_international",
+                value="GBP 12,000 per year",
+                confidence=4,
+                scope={
+                    "level": "undergraduate",
+                    "feeStatus": "international",
+                    "appliesUnlessOtherwiseStated": True,
+                },
+            ),
+            ScopedEnrichmentRule(
+                fieldName="fee_international",
+                value="GBP 20,000 per year",
+                confidence=4,
+                scope={
+                    "level": "postgraduate",
+                    "feeStatus": "international",
+                    "appliesUnlessOtherwiseStated": True,
+                },
+            ),
+            ScopedEnrichmentRule(
+                fieldName="fee_international",
+                value="GBP 15,500 per year",
+                confidence=5,
+                scope={
+                    "programmeName": "Architecture BA(Hons)",
+                    "programmeNameTokens": ["architecture"],
+                    "level": "undergraduate",
+                    "feeStatus": "international",
+                },
+            ),
+        ]
+
+        cases = [
+            (
+                CatalogCourseRow(
+                    courseName="Architecture BA(Hons)",
+                    levelOfStudy="Bachelors",
+                ),
+                build_programme_scope_context(
+                    candidate_name="Architecture BA(Hons)",
+                    detail_name="Architecture BA(Hons)",
+                    url="https://example.edu/courses/architecture-ba",
+                    level="Bachelors",
+                ),
+                "15,500",
+            ),
+            (
+                CatalogCourseRow(
+                    courseName="History BA",
+                    levelOfStudy="Bachelors",
+                ),
+                build_programme_scope_context(
+                    candidate_name="History BA",
+                    detail_name="History BA",
+                    url="https://example.edu/courses/history-ba",
+                    level="Bachelors",
+                ),
+                "12,000",
+            ),
+            (
+                CatalogCourseRow(
+                    courseName="Data Science MSc",
+                    levelOfStudy="Masters",
+                ),
+                build_programme_scope_context(
+                    candidate_name="Data Science MSc",
+                    detail_name="Data Science MSc",
+                    url="https://example.edu/courses/data-science-msc",
+                    level="Masters",
+                ),
+                "20,000",
+            ),
+        ]
+        for record, context, expected in cases:
+            enriched, _sources, _stats = main.apply_scoped_enrichment_rules(
+                record,
+                rules,
+                context,
+                "catalog",
+            )
+            self.assertIn(expected, enriched.fees)
+
+    def test_shared_english_rules_preserve_level_specific_wording(self):
+        rules = [
+            ScopedEnrichmentRule(
+                fieldName="entry_ielts",
+                value="IELTS 6.0 overall with no band below 5.5",
+                confidence=4,
+                scope={
+                    "level": "undergraduate",
+                    "appliesUnlessOtherwiseStated": True,
+                },
+            ),
+            ScopedEnrichmentRule(
+                fieldName="entry_ielts",
+                value="IELTS 6.5 overall with no band below 6.0",
+                confidence=4,
+                scope={
+                    "level": "postgraduate",
+                    "appliesUnlessOtherwiseStated": True,
+                },
+            ),
+        ]
+        cases = [
+            (
+                ExtractedProgram(name="History BA", level="Bachelor's"),
+                build_programme_scope_context(
+                    candidate_name="History BA",
+                    detail_name="History BA",
+                    url="https://example.edu/courses/history-ba",
+                    level="Bachelor's",
+                ),
+                "IELTS 6.0 overall with no band below 5.5",
+            ),
+            (
+                ExtractedProgram(name="History MA", level="Master's"),
+                build_programme_scope_context(
+                    candidate_name="History MA",
+                    detail_name="History MA",
+                    url="https://example.edu/courses/history-ma",
+                    level="Master's",
+                ),
+                "IELTS 6.5 overall with no band below 6.0",
+            ),
+        ]
+        for record, context, expected in cases:
+            enriched, _sources, _stats = main.apply_scoped_enrichment_rules(
+                record,
+                rules,
+                context,
+                "audit",
+            )
+            self.assertEqual(enriched.entry_ielts, expected)
+
     def test_fee_scope_does_not_cross_status_or_mode(self):
         context = build_programme_scope_context(
             candidate_name="Architecture BA(Hons)",
@@ -811,6 +1084,367 @@ class DepthOneFoundationTests(unittest.TestCase):
 
 
 class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_target_crash_isolated_and_recorded(self):
+        candidates = [
+            detail_candidate(
+                "Crashed Course BSc",
+                "https://example.edu/courses/crashed-course-bsc",
+            ),
+            detail_candidate(
+                "Working Course BSc",
+                "https://example.edu/courses/working-course-bsc",
+            ),
+        ]
+        request = CrawlRequest(
+            url="https://example.edu/courses/undergraduate",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=2,
+            max_model_calls_per_request=2,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            if "crashed-course" in url:
+                raise RuntimeError("Page.content: Target crashed")
+            return (
+                "<main><h1>Working Course BSc</h1>"
+                "<p>This programme contains enough rendered academic content "
+                "for successful detail extraction and validation.</p></main>",
+                200,
+                5,
+                [],
+                {"pageTitle": "Working Course BSc", "links": []},
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Working Course BSc\n\nDuration: 3 years. This programme "
+                "contains modules, requirements, location and study information."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    levelOfStudy="Bachelors",
+                    duration="3 years",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=candidates,
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(summary.detailPagesFailed, 1)
+        crashed = next(task for task in tasks if "Crashed" in task.candidateName)
+        self.assertTrue(crashed.renderCrash)
+        self.assertIn("Target crashed", crashed.renderCrashReason)
+        self.assertEqual(crashed.statusDetail, "render_failed")
+
+    async def test_cross_programme_shared_page_renders_once_and_matches_ten_times(self):
+        candidates = [
+            detail_candidate(
+                f"Subject {index} BSc",
+                f"https://example.edu/courses/subject-{index}-bsc",
+            )
+            for index in range(10)
+        ]
+        request = CrawlRequest(
+            url="https://example.edu/courses/undergraduate",
+            extractionMode="catalog",
+            extract_details=True,
+            max_detail_pages=10,
+            max_model_calls_per_request=10,
+            max_field_enrichment_links_per_programme=1,
+            max_total_field_enrichment_pages=3,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+        calls = {"detail": 0, "enrichment": 0}
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            if url.rstrip("/") == "https://example.edu/fees":
+                calls["enrichment"] += 1
+                return (
+                    "<main><h1>Tuition fees</h1>"
+                    "<h2>All undergraduate courses international fees</h2>"
+                    "<p>All undergraduate courses require an international fee "
+                    "of GBP 19,950 per year unless otherwise stated.</p></main>",
+                    200,
+                    8,
+                    [],
+                    {"pageTitle": "Tuition fees", "links": []},
+                )
+            calls["detail"] += 1
+            title = url.rsplit("/", 1)[-1].replace("-", " ").title()
+            return (
+                f"<main><h1>{title}</h1><p>Duration: 3 years.</p>"
+                "<p>This programme includes academic study, practical projects, "
+                "professional development and an independent final project.</p></main>",
+                200,
+                4,
+                [],
+                {
+                    "pageTitle": title,
+                    "links": [{
+                        "text": "Tuition fees",
+                        "href": (
+                            "https://example.edu/fees?utm_source=detail"
+                            if calls["detail"] % 2
+                            else "https://example.edu/fees/#undergraduate"
+                        ),
+                    }],
+                },
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Course\n\nDuration: 3 years. Programme detail content with "
+                "location, study mode, entry requirements, course structure, "
+                "learning outcomes and academic information."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    levelOfStudy="Bachelors",
+                    duration="3 years",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=candidates,
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(calls["detail"], 10)
+        self.assertEqual(calls["enrichment"], 1)
+        self.assertEqual(summary.uniqueEnrichmentPagesDiscovered, 1)
+        self.assertEqual(summary.uniqueEnrichmentPagesRendered, 1)
+        self.assertEqual(summary.enrichmentAvoidedDuplicateFetches, 9)
+        self.assertEqual(summary.uniqueEnrichmentFieldsFilled, 10)
+        self.assertTrue(all("19,950" in row.fees for row in rows))
+        selected_tasks = [task for task in tasks if task.selected]
+        self.assertEqual(
+            sum(task.fieldEnrichmentPagesFetched for task in selected_tasks),
+            1,
+        )
+        self.assertEqual(
+            sum(task.fieldEnrichmentPagesFromCache for task in selected_tasks),
+            9,
+        )
+        self.assertTrue(all(task.essentialFieldsRequired for task in tasks if task.selected))
+
+    async def test_negative_shared_page_cache_does_not_rerender(self):
+        inputs = [{
+            "programmeKey": "one",
+            "programmeUrl": "https://example.edu/courses/one-bsc",
+            "targetFields": ["fees"],
+            "links": [{
+                "text": "Tuition fees",
+                "href": "https://example.edu/fees#undergraduate",
+            }],
+            "programmeContext": {},
+            "diagnostic": main.CrawlDetailExtractionDiagnostic(),
+            "record": CatalogCourseRow(
+                courseName="One BSc",
+                levelOfStudy="Bachelors",
+            ),
+        }]
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            max_total_field_enrichment_pages=2,
+        )
+        cache = {}
+        calls = {"count": 0}
+        original_render = main.render_programme_detail_page_for_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            calls["count"] += 1
+            return (
+                "<main><h1>Tuition fees</h1><p>Contact the fees team for information.</p></main>",
+                200,
+                5,
+                [],
+                {"pageTitle": "Tuition fees", "links": []},
+            )
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        try:
+            first_plan = build_cross_programme_enrichment_plan(inputs)
+            await main.execute_unique_enrichment_pages(
+                browser_context=object(),
+                plan=first_plan,
+                request=request,
+                runtime=None,
+                warnings=[],
+                cache=cache,
+            )
+            second_plan = build_cross_programme_enrichment_plan(inputs)
+            second_stats = await main.execute_unique_enrichment_pages(
+                browser_context=object(),
+                plan=second_plan,
+                request=request,
+                runtime=None,
+                warnings=[],
+                cache=cache,
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(
+            next(iter(first_plan["pages"].values()))["status"],
+            "no_relevant_rules_for_requested_fields",
+        )
+        self.assertEqual(second_stats["pagesFromCache"], 1)
+
+    async def test_shared_page_model_parses_once_for_multiple_programmes(self):
+        inputs = []
+        for index in range(2):
+            context = build_programme_scope_context(
+                candidate_name=f"Subject {index} BSc",
+                detail_name=f"Subject {index} BSc",
+                url=f"https://example.edu/courses/subject-{index}-bsc",
+                level="Bachelors",
+            )
+            inputs.append({
+                "programmeKey": f"programme-{index}",
+                "programmeName": f"Subject {index} BSc",
+                "programmeUrl": context["programmeUrl"],
+                "targetFields": ["fees"],
+                "links": [{
+                    "text": "Tuition fees",
+                    "href": "https://example.edu/fees",
+                }],
+                "programmeContext": context,
+                "diagnostic": main.CrawlDetailExtractionDiagnostic(),
+                "record": CatalogCourseRow(
+                    courseName=f"Subject {index} BSc",
+                    levelOfStudy="Bachelors",
+                ),
+            })
+        plan = build_cross_programme_enrichment_plan(inputs)
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_model = main.run_scoped_enrichment_model_extraction
+        original_api_key = main.OPENROUTER_API_KEY
+        calls = {"render": 0, "model": 0}
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            calls["render"] += 1
+            return (
+                "<main><h1>Tuition fees</h1><p>See the current undergraduate "
+                "tuition schedule below for the applicable annual amount.</p></main>",
+                200,
+                5,
+                [],
+                {"pageTitle": "Tuition fees", "links": []},
+            )
+
+        async def fake_model(
+            snippets,
+            *,
+            target_context=None,
+            target_fields=None,
+            programme_contexts=None,
+            source_url,
+            page_type,
+        ):
+            calls["model"] += 1
+            return [
+                ScopedEnrichmentRule(
+                    fieldName="fee_international",
+                    value="GBP 19,950 per year",
+                    normalizedValue="GBP 19,950 per year",
+                    sourceUrl=source_url,
+                    sourcePageType=page_type,
+                    confidence=4,
+                    scope={
+                        "level": "undergraduate",
+                        "feeStatus": "international",
+                        "appliesUnlessOtherwiseStated": True,
+                    },
+                )
+            ], {"modelCallElapsedMs": 3, "parseElapsedMs": 1}
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.run_scoped_enrichment_model_extraction = fake_model
+        main.OPENROUTER_API_KEY = "fixture-key"
+        try:
+            await main.execute_unique_enrichment_pages(
+                browser_context=object(),
+                plan=plan,
+                request=request,
+                runtime=None,
+                warnings=[],
+                cache={},
+            )
+            updated, stats = main.apply_cross_programme_enrichment_plan(
+                plan=plan,
+                extraction_mode="catalog",
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.run_scoped_enrichment_model_extraction = original_model
+            main.OPENROUTER_API_KEY = original_api_key
+
+        self.assertEqual(calls["render"], 1)
+        self.assertEqual(calls["model"], 1)
+        self.assertEqual(stats["fieldsFilled"], 2)
+        self.assertTrue(all("19,950" in item["record"].fees for item in updated))
+
     async def test_generic_detail_result_is_rejected(self):
         candidate = detail_candidate(
             "Architecture BA(Hons)",

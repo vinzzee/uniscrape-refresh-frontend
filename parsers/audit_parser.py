@@ -4,7 +4,7 @@ import re
 from typing import Optional
 
 from processing.compaction import extract_preserved_description_html
-from processing.normalization import normalize_program_title_award_order
+from processing.normalization import clean_programme_title, normalize_program_title_award_order
 from parsers.json_recovery import extract_balanced_json_objects_from_text
 from schemas import ExtractedProgram
 
@@ -71,6 +71,7 @@ def validate_extracted_programs(
         if not name:
             continue
 
+        name, _cleanup_reason = clean_programme_title(name)
         name = normalize_program_title_award_order(name)
 
         cleaned = {

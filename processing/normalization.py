@@ -65,6 +65,28 @@ AWARD_CANONICAL_CASE = {
     "hnc": "HNC",
 }
 
+
+def clean_programme_title(title: str) -> tuple[str, str]:
+    """
+    Remove only clearly dangling terminal punctuation from a programme title.
+    Complete parentheticals such as (Hons) and (Online) are preserved.
+    """
+    original = " ".join(str(title or "").split()).strip()
+    cleaned = original
+    reasons: list[str] = []
+
+    if cleaned.endswith("(") and cleaned.count("(") > cleaned.count(")"):
+        cleaned = cleaned[:-1].rstrip()
+        reasons.append("dangling trailing parenthesis")
+
+    stripped = re.sub(r"\s*[|\-:\/]+\s*$", "", cleaned).rstrip()
+    if stripped != cleaned:
+        cleaned = stripped
+        reasons.append("dangling trailing separator")
+
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned, "; ".join(reasons)
+
 def canonicalise_program_award(award: str) -> str:
     """
     Preserve the source award meaning while making common degree casing cleaner.

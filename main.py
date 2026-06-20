@@ -66,6 +66,7 @@ from processing.normalization import (
     LEADING_PROGRAM_AWARD_RE,
     AWARD_CANONICAL_CASE,
     canonicalise_program_award,
+    clean_programme_title,
     normalize_program_title_award_order,
 )
 from processing.markdown import (
@@ -79,7 +80,9 @@ from processing.markdown import (
 )
 from processing.preparsers import preparse_program_blocks
 from processing.enrichment import (
+    build_cross_programme_enrichment_plan,
     build_programme_scope_context,
+    canonicalize_enrichment_url,
     classify_field_enrichment_page_type,
     extract_scoped_rules_from_snippets,
     match_scoped_enrichment_rule,
@@ -6501,13 +6504,16 @@ DEPTH_ONE_AWARD_RE = re.compile(
 )
 DEPTH_ONE_GENERIC_TITLE_RE = re.compile(
     r"^(online courses?|undergraduate courses?|postgraduate courses?|all courses?|courses?|"
-    r"course search|degree shows?(?:\s+20\d{2})?|exchange programme|study abroad|"
+    r"expert postgraduate courses?(?:\s+and\s+specialist postgraduate courses?)?|"
+    r"specialist postgraduate courses?|short courses?|professional courses?|"
+    r"course catalogue|course search|degree shows?(?:\s+20\d{2})?|exchange programme|study abroad|"
     r"course overview|live q&a|open days?|events?)$",
     re.IGNORECASE,
 )
 DEPTH_ONE_GENERIC_PATH_RE = re.compile(
     r"/(events?|news|blogs?|open-days?|degree-shows?|courses/(?:online|undergraduate|"
-    r"postgraduate|search)|campuses/exchange-programme|study-abroad|exchange-programme)"
+    r"postgraduate|search|expert-[^/?#]*courses|[^/?#]*courses)|"
+    r"catalogue|course-search|campuses/exchange-programme|study-abroad|exchange-programme)"
     r"(?:/|$|\?)",
     re.IGNORECASE,
 )
@@ -6782,6 +6788,50 @@ def detail_candidate_priority(candidate: CrawlProgrammeCandidate) -> tuple[int, 
         score,
         int(getattr(candidate, "confidence", 0) or 0),
     )
+
+
+def infer_seed_intent(seed_url: str = "", seed_title: str = "") -> str:
+    blob = f"{seed_url} {seed_title}".lower()
+    if "undergraduate" in blob:
+        return "undergraduate"
+    if "postgraduate" in blob or "masters" in blob:
+        return "postgraduate"
+    if "online" in blob or "distance" in blob:
+        return "online"
+    return "broad"
+
+
+def seed_level_preference(
+    candidate: CrawlProgrammeCandidate,
+    seed_intent: str,
+) -> tuple[int, str]:
+    blob = f"{candidate.name or ''} {candidate.level or ''} {candidate.url or ''}".lower()
+    undergraduate = bool(re.search(
+        r"\b(undergraduate|bachelor|foundation|ba|bsc|beng|bba|llb|fda|fdsc)\b",
+        blob,
+    ))
+    postgraduate = bool(re.search(
+        r"\b(postgraduate|master|msc|mba|llm|mres|pgcert|pgdip|phd)\b",
+        blob,
+    ))
+    online = bool(re.search(r"\b(online|distance)\b", blob))
+    certificate = bool(re.search(r"\b(certificate|pgche|short course|cpd)\b", blob))
+
+    if seed_intent == "undergraduate":
+        if undergraduate and not postgraduate:
+            return 60, "preferred_by_seed_level"
+        if postgraduate and not undergraduate:
+            return -80, "downranked_by_seed_level"
+    elif seed_intent == "postgraduate":
+        if postgraduate:
+            return 60, "preferred_by_seed_level"
+        if undergraduate:
+            return -80, "downranked_by_seed_level"
+    elif seed_intent == "online":
+        return (40, "preferred_by_seed_level") if online else (0, "neutral_seed_level")
+    elif seed_intent == "broad" and certificate:
+        return -25, "downranked_niche_certificate_on_broad_seed"
+    return 0, "neutral_seed_level"
 
 
 def select_detail_candidates_for_phase2(
@@ -7356,12 +7406,25 @@ def merge_catalog_row_collections(
 
 def critical_detail_fields_missing(record, extraction_mode: str) -> list[str]:
     data = _model_to_dict(record)
+    level_value = str(
+        data.get("levelOfStudy")
+        if extraction_mode == "catalog"
+        else data.get("level")
+        or ""
+    )
+    undergraduate = bool(
+        re.search(r"\b(bachelor|undergraduate|foundation|other)\b", level_value, re.IGNORECASE)
+    )
     if extraction_mode == "catalog":
         fields = [
             "fees",
             "credits",
-            "ucasEntryRequirements",
+            "duration",
+            "location",
+            "modeOfStudy",
         ]
+        if undergraduate:
+            fields.append("ucasEntryRequirements")
     else:
         fields = [
             "fee_international",
@@ -7374,14 +7437,76 @@ def critical_detail_fields_missing(record, extraction_mode: str) -> list[str]:
             "entry_pte",
             "entry_duolingo",
             "entry_cambridge",
-            "ucasEntryRequirements",
+            "entry_other_english",
             "intake_dates",
             "application_deadline",
+            "financial_aid",
+            "scholarship",
+            "scholarship_details",
         ]
+        if undergraduate:
+            fields.append("ucasEntryRequirements")
     return [
         field for field in fields
         if _is_weak_extracted_value(field, str(data.get(field) or ""))
     ]
+
+
+def essential_fields_for_record(record, extraction_mode: str) -> list[str]:
+    data = _model_to_dict(record)
+    level = str(
+        data.get("levelOfStudy")
+        if extraction_mode == "catalog"
+        else data.get("level")
+        or ""
+    )
+    undergraduate = bool(
+        re.search(r"\b(bachelor|undergraduate|foundation|other)\b", level, re.IGNORECASE)
+    )
+    if extraction_mode == "catalog":
+        fields = [
+            "courseName", "courseUrl", "levelOfStudy", "duration", "fees",
+            "location", "modeOfStudy", "credits", "creditsUnit", "language",
+        ]
+    else:
+        fields = [
+            "name", "url", "level", "location", "mode", "duration",
+            "description", "intake_dates", "fee_domestic", "fee_international",
+            "fee_eu", "fee_per", "currency", "entry_requirements_general",
+            "entry_requirements_international", "entry_ielts", "entry_toefl",
+            "entry_pte", "entry_duolingo", "entry_cambridge", "scholarship",
+            "financial_aid", "application_deadline",
+        ]
+    if undergraduate:
+        fields.append("ucasEntryRequirements")
+    return fields
+
+
+def update_essential_field_diagnostics(
+    diagnostic: CrawlDetailExtractionDiagnostic,
+    record,
+    extraction_mode: str,
+    *,
+    enrichment_attempted_fields: Optional[list[str]] = None,
+):
+    data = _model_to_dict(record)
+    required = essential_fields_for_record(record, extraction_mode)
+    found = [
+        field for field in required
+        if not _is_weak_extracted_value(field, str(data.get(field) or ""))
+    ]
+    missing = [field for field in required if field not in found]
+    diagnostic.essentialFieldsRequired = required
+    diagnostic.essentialFieldsFound = found
+    diagnostic.essentialFieldsMissing = missing
+    diagnostic.essentialFieldsAttemptedViaDetail = list(required)
+    diagnostic.essentialFieldsAttemptedViaEnrichment = list(
+        dict.fromkeys(enrichment_attempted_fields or [])
+    )
+    reason = diagnostic.fieldEnrichmentSkippedReason or "no matching scoped source value found"
+    diagnostic.essentialFieldsUnresolvedReason = {
+        field: reason for field in missing
+    }
 
 
 def build_detail_field_sources(record, source_url: str, extraction_mode: str) -> dict:
@@ -7572,18 +7697,30 @@ def apply_scoped_enrichment_rules(
     }
 
 
-def build_scoped_enrichment_system_prompt(target_context: dict, page_type: str) -> str:
-    return f"""Extract scoped university field-enrichment rules from only the provided relevant snippets.
+def build_scoped_enrichment_system_prompt(
+    target_context: Optional[dict],
+    page_type: str,
+    *,
+    target_fields: Optional[list[str]] = None,
+    programme_contexts: Optional[list[dict]] = None,
+) -> str:
+    contexts = programme_contexts or ([target_context] if target_context else [])
+    return f"""You are extracting reusable scoped rules from one shared university page.
 
 Return strict JSON only:
 {{"rules":[{{"fieldName":"","value":"","scope":{{"programmeName":"","level":"","subject":"","campus":"","mode":"","feeStatus":"","academicYear":"","appliesUnlessOtherwiseStated":false}},"isUniversal":false,"confidence":0,"needsReview":false,"sourceTextSnippet":""}}]}}
 
-Target programme context: {json.dumps(target_context, ensure_ascii=False)}
+Requested target fields: {json.dumps(target_fields or [], ensure_ascii=False)}
+Programme contexts that may use this page: {json.dumps(contexts, ensure_ascii=False)}
 Source page type: {page_type}
 
 Rules:
+- Extract all relevant fee, entry, English, international, UCAS, intake, deadline,
+  scholarship/funding, and credit rules requested by this batch.
 - Do not guess, average, normalize, or invent fees or requirements.
 - Do not use unrelated rows or collapse different rows into one generic rule.
+- Preserve programme-specific rows separately.
+- Preserve level-specific, fee-status, mode, campus, country, and academic-year rows separately.
 - Do not cross undergraduate/postgraduate, subject, programme, campus, mode, or fee-status scopes.
 - Home/UK fees never fill international fees and international fees never fill home/UK fees.
 - Online values never apply to on-campus programmes unless explicitly shared.
@@ -7602,7 +7739,9 @@ Rules:
 async def run_scoped_enrichment_model_extraction(
     snippets: list[dict],
     *,
-    target_context: dict,
+    target_context: Optional[dict] = None,
+    target_fields: Optional[list[str]] = None,
+    programme_contexts: Optional[list[dict]] = None,
     source_url: str,
     page_type: str,
 ) -> tuple[list[ScopedEnrichmentRule], dict]:
@@ -7613,7 +7752,12 @@ async def run_scoped_enrichment_model_extraction(
         f"SNIPPET {index + 1}\n{item.get('text', '')}"
         for index, item in enumerate(snippets)
     )
-    system_prompt = build_scoped_enrichment_system_prompt(target_context, page_type)
+    system_prompt = build_scoped_enrichment_system_prompt(
+        target_context,
+        page_type,
+        target_fields=target_fields,
+        programme_contexts=programme_contexts,
+    )
     model_started = time.monotonic()
     async with httpx.AsyncClient(timeout=120.0) as client:
         response = await client.post(
@@ -7653,7 +7797,8 @@ async def run_scoped_enrichment_model_extraction(
             "entry_requirements_general", "entry_requirements_international",
             "entry_ielts", "entry_toefl", "entry_pte", "entry_duolingo",
             "entry_cambridge", "ucasEntryRequirements", "credits",
-            "intake_dates", "application_deadline",
+            "intake_dates", "application_deadline", "financial_aid",
+            "scholarship", "scholarship_details", "entry_other_english",
         }:
             continue
         value = " ".join(str(item.get("value") or "").split()).strip()
@@ -7714,6 +7859,7 @@ async def enrich_detail_record_with_scoped_pages(
         detail_links,
         candidate.resolvedUrl or candidate.url or "",
         limit=max(20, int(request.max_field_enrichment_links_per_programme) * 5),
+        target_fields=missing_fields,
     )
     diagnostic.fieldEnrichmentLinksFound = len(all_enrichment_links)
     selected_links = all_enrichment_links[
@@ -7752,7 +7898,9 @@ async def enrich_detail_record_with_scoped_pages(
 
         page_url = str(link.get("url") or "")
         expected_type = str(link.get("pageType") or "support_enrichment")
-        cache_key = f"{normalise_crawl_url(page_url)}|{expected_type}"
+        canonical = canonicalize_enrichment_url(page_url, expected_type)
+        cache_key = canonical.canonicalUrlWithoutHash
+        page_url = canonical.canonicalUrlWithoutHash
         cached = cache.get(cache_key) if request.use_scoped_enrichment_cache else None
 
         if cached:
@@ -7802,7 +7950,7 @@ async def enrich_detail_record_with_scoped_pages(
                     "snippets": snippets,
                     "rules": deterministic_rules,
                     "renderDiagnostics": render_meta,
-                    "modelRulesByContext": {},
+                    "modelRules": None,
                 }
                 if request.use_scoped_enrichment_cache:
                     cache[cache_key] = page_entry
@@ -7828,21 +7976,20 @@ async def enrich_detail_record_with_scoped_pages(
             max_chars=int(request.max_field_enrichment_chars_per_page),
         )
 
-        context_key = stable_text_hash(json.dumps(programme_context, sort_keys=True))
-        model_rules_by_context = page_entry.setdefault("modelRulesByContext", {})
-        model_rules = model_rules_by_context.get(context_key)
+        model_rules = page_entry.get("modelRules")
         if model_rules is None and not page_rules and relevant_snippets and OPENROUTER_API_KEY:
             try:
                 model_rules, model_timing = await run_scoped_enrichment_model_extraction(
-                    relevant_snippets,
-                    target_context=programme_context,
+                    page_entry.get("snippets") or relevant_snippets,
+                    target_fields=missing_fields,
+                    programme_contexts=[programme_context],
                     source_url=page_url,
                     page_type=page_entry.get("pageType") or expected_type,
                 )
                 diagnostic.fieldEnrichmentModelElapsedMs += int(
                     model_timing.get("modelCallElapsedMs", 0)
                 )
-                model_rules_by_context[context_key] = model_rules
+                page_entry["modelRules"] = model_rules
             except Exception as exc:
                 diagnostic.warnings.append(
                     f"Scoped enrichment model extraction failed for {page_url}: {str(exc)[:160]}"
@@ -7876,18 +8023,414 @@ async def enrich_detail_record_with_scoped_pages(
     return enriched
 
 
+async def execute_unique_enrichment_pages(
+    *,
+    browser_context,
+    plan: dict,
+    request: CrawlRequest,
+    runtime: Optional[CrawlRuntimeBudget],
+    warnings: list[str],
+    cache: Optional[dict] = None,
+) -> dict:
+    """
+    Render and parse every canonical enrichment page at most once per request.
+    """
+    started = time.monotonic()
+    request_cache = cache if cache is not None else {}
+    stats = {
+        "pagesRendered": 0,
+        "pagesFromCache": 0,
+        "pagesFailed": 0,
+        "pagesTimedOut": 0,
+        "rulesExtracted": 0,
+        "totalRenderElapsedMs": 0,
+        "totalModelElapsedMs": 0,
+        "totalElapsedMs": 0,
+    }
+
+    pages = list((plan.get("pages") or {}).values())
+    programme_count = max(1, len(plan.get("programmes") or []))
+    shared_programme_budget_ms = (
+        int(request.max_field_enrichment_runtime_ms_per_programme)
+        * programme_count
+    )
+    for page_index, page in enumerate(pages):
+        cache_key = str(page.get("cacheKey") or "")
+        cached = request_cache.get(cache_key)
+        if cached:
+            current_metadata = {
+                key: list(page.get(key) or [])
+                for key in [
+                    "originalUrlsSeen",
+                    "anchorsSeen",
+                    "targetFieldsSeen",
+                    "linkedByProgrammes",
+                    "linkedProgrammeNames",
+                    "pageTypeHints",
+                ]
+            }
+            page.update(cached)
+            for key, values in current_metadata.items():
+                page[key] = list(dict.fromkeys(list(page.get(key) or []) + values))
+            page["fromCache"] = True
+            stats["pagesFromCache"] += 1
+            continue
+
+        if page_index >= int(request.max_total_field_enrichment_pages):
+            page["status"] = "skipped_budget"
+            page["error"] = "max_total_field_enrichment_pages cap reached"
+            continue
+        if int((time.monotonic() - started) * 1000) >= shared_programme_budget_ms:
+            page["status"] = "skipped_budget"
+            page["error"] = "shared per-programme enrichment runtime budget exhausted"
+            continue
+        if runtime and runtime.detail_budget_exhausted():
+            page["status"] = "skipped_budget"
+            page["error"] = "detail/runtime budget exhausted before shared enrichment"
+            continue
+
+        page_url = str(page.get("canonicalUrlWithoutHash") or "")
+        page_type = str(page.get("sourcePageType") or "support_enrichment")
+        render_started = time.monotonic()
+        try:
+            render_coro = render_programme_detail_page_for_markdown(
+                context=browser_context,
+                url=page_url,
+                warnings=warnings,
+                expand_accordions=bool(request.expand_enrichment_accordions),
+            )
+            if runtime:
+                render_result = await asyncio.wait_for(
+                    render_coro,
+                    timeout=runtime_stage_timeout_seconds(runtime, "detail"),
+                )
+            else:
+                render_result = await render_coro
+            if len(render_result) == 4:
+                html, _status, render_ms, page_warnings = render_result
+                render_meta = {}
+            else:
+                html, _status, render_ms, page_warnings, render_meta = render_result
+            warnings.extend(page_warnings or [])
+            if not html or len(html) < 20:
+                raise RuntimeError("shared enrichment page rendered empty HTML")
+            render_elapsed = max(
+                int(render_ms or 0),
+                int((time.monotonic() - render_started) * 1000),
+            )
+            page["timings"]["renderElapsedMs"] = render_elapsed
+            page["timings"]["expansionElapsedMs"] = int(
+                render_meta.get("accordionExpansionElapsedMs", 0) or 0
+            )
+            page["rendered"] = True
+            page["expanded"] = bool(
+                render_meta.get("accordionsExpanded")
+                or render_meta.get("tabsExpanded")
+                or render_meta.get("modalsExpanded")
+            )
+            stats["pagesRendered"] += 1
+            stats["totalRenderElapsedMs"] += render_elapsed
+
+            text = detail_text_from_html(
+                html,
+                limit=int(request.max_field_enrichment_chars_per_page),
+            )
+            actual_type = classify_field_enrichment_page_type(
+                f"{render_meta.get('pageTitle', '')} {text[:4000]}",
+                page_url,
+            )
+            if actual_type == "reject":
+                page["status"] = "no_relevant_rules_for_requested_fields"
+                page["error"] = "rendered page was not a supported enrichment source"
+                request_cache[cache_key] = dict(page)
+                continue
+            page["sourcePageType"] = actual_type
+
+            compact_started = time.monotonic()
+            snippets = split_enrichment_snippets(
+                text,
+                max_chars=int(request.max_field_enrichment_chars_per_page),
+            )
+            page["markdownCharsBeforeCompaction"] = len(text)
+            page["markdownCharsAfterCompaction"] = sum(
+                len(str(snippet.get("text") or "")) for snippet in snippets
+            )
+            page["timings"]["compactionElapsedMs"] = int(
+                (time.monotonic() - compact_started) * 1000
+            )
+
+            deterministic_rules = extract_scoped_rules_from_snippets(
+                snippets,
+                source_url=page_url,
+                source_page_type=actual_type,
+            )
+            model_rules: list[ScopedEnrichmentRule] = []
+            model_parse_failed = False
+            target_fields = list(page.get("targetFieldsSeen") or [])
+            covered = {rule.fieldName for rule in deterministic_rules}
+            if covered & {"fees", "fee_domestic", "fee_international", "fee_eu"}:
+                covered.add("fees")
+            should_model_parse = bool(
+                OPENROUTER_API_KEY
+                and snippets
+                and (not deterministic_rules or bool(set(target_fields) - covered))
+            )
+            if should_model_parse:
+                contexts = [
+                    item.get("programmeContext") or {}
+                    for item in plan.get("programmes") or []
+                    if item.get("programmeKey") in set(page.get("linkedByProgrammes") or [])
+                ]
+                try:
+                    model_rules, model_timing = (
+                        await run_scoped_enrichment_model_extraction(
+                            snippets,
+                            target_fields=target_fields,
+                            programme_contexts=contexts,
+                            source_url=page_url,
+                            page_type=actual_type,
+                        )
+                    )
+                    model_elapsed = int(model_timing.get("modelCallElapsedMs", 0) or 0)
+                    page["timings"]["modelElapsedMs"] = model_elapsed
+                    page["timings"]["parseElapsedMs"] = int(
+                        model_timing.get("parseElapsedMs", 0) or 0
+                    )
+                    stats["totalModelElapsedMs"] += model_elapsed
+                except Exception as exc:
+                    page["diagnostics"]["modelParseError"] = str(exc)[:300]
+                    model_parse_failed = True
+
+            rules = deterministic_rules + model_rules
+            deduped_rules: list[ScopedEnrichmentRule] = []
+            seen_rules: set[tuple[str, str, str]] = set()
+            for rule in rules:
+                key = (
+                    rule.fieldName,
+                    rule.normalizedValue or rule.value,
+                    json.dumps(rule.scope or {}, sort_keys=True),
+                )
+                if key in seen_rules:
+                    continue
+                seen_rules.add(key)
+                deduped_rules.append(rule)
+
+            page["rules"] = deduped_rules
+            page["rulesExtracted"] = len(deduped_rules)
+            page["fieldNamesExtracted"] = sorted({
+                rule.fieldName for rule in deduped_rules
+            })
+            relevant_rules = [
+                rule for rule in deduped_rules
+                if not target_fields or rule.fieldName in set(target_fields)
+                or (
+                    "fees" in target_fields
+                    and rule.fieldName in {"fee_domestic", "fee_international", "fee_eu"}
+                )
+            ]
+            page["usefulForFields"] = sorted({
+                rule.fieldName for rule in relevant_rules
+            })
+            covered_requested_fields = set(page["usefulForFields"])
+            if covered_requested_fields & {
+                "fees", "fee_domestic", "fee_international", "fee_eu"
+            }:
+                covered_requested_fields.add("fees")
+            page["notUsefulForFields"] = sorted(
+                set(target_fields) - covered_requested_fields
+            )
+            if model_parse_failed and not deterministic_rules:
+                page["status"] = "failed_parse"
+                page["error"] = str(
+                    page["diagnostics"].get("modelParseError") or "model parse failed"
+                )
+                stats["pagesFailed"] += 1
+            else:
+                page["status"] = (
+                    "parsed_rules"
+                    if relevant_rules
+                    else "no_relevant_rules_for_requested_fields"
+                )
+            stats["rulesExtracted"] += len(deduped_rules)
+            if page["status"] in {
+                "parsed_rules",
+                "no_relevant_rules_for_requested_fields",
+            }:
+                request_cache[cache_key] = dict(page)
+        except asyncio.TimeoutError:
+            page["status"] = "timed_out"
+            page["error"] = "shared enrichment render timed out"
+            stats["pagesTimedOut"] += 1
+        except Exception as exc:
+            page["status"] = "failed_render"
+            page["error"] = str(exc)[:500]
+            page["diagnostics"]["renderCrash"] = bool(
+                re.search(r"target crashed|page crashed|browser.*closed", str(exc), re.IGNORECASE)
+            )
+            stats["pagesFailed"] += 1
+
+    stats["totalElapsedMs"] = int((time.monotonic() - started) * 1000)
+    return stats
+
+
+def apply_cross_programme_enrichment_plan(
+    *,
+    plan: dict,
+    extraction_mode: str,
+) -> tuple[list[dict], dict]:
+    """
+    Match page-level cached rules independently for every programme context.
+    """
+    started = time.monotonic()
+    pages = plan.get("pages") or {}
+    updated_items: list[dict] = []
+    total_matched = 0
+    total_filled = 0
+
+    for item in plan.get("programmes") or []:
+        diagnostic: CrawlDetailExtractionDiagnostic = item["diagnostic"]
+        record = item["record"]
+        page_rules: list[ScopedEnrichmentRule] = []
+        pages_from_cache = 0
+        pages_fetched = 0
+        pages_failed = 0
+        for page_key in item.get("pageKeys") or []:
+            page = pages.get(page_key) or {}
+            status = str(page.get("status") or "")
+            if page.get("fromCache"):
+                pages_from_cache += 1
+            elif status in {"parsed_rules", "no_relevant_rules_for_requested_fields"}:
+                if item.get("programmeKey") == page.get("primaryProgrammeKey"):
+                    pages_fetched += 1
+                else:
+                    pages_from_cache += 1
+            if status in {"failed_render", "failed_parse", "timed_out"}:
+                pages_failed += 1
+            if (page.get("diagnostics") or {}).get("renderCrash"):
+                diagnostic.renderCrash = True
+                diagnostic.renderCrashReason = str(page.get("error") or "")
+            page_rules.extend(page.get("rules") or [])
+
+        match_started = time.monotonic()
+        enriched, sources, merge_stats = apply_scoped_enrichment_rules(
+            record,
+            page_rules,
+            item.get("programmeContext") or {},
+            extraction_mode,
+        )
+        match_elapsed = int((time.monotonic() - match_started) * 1000)
+        total_matched += int(merge_stats["rulesMatched"])
+        total_filled += int(merge_stats["fieldsFilled"])
+
+        diagnostic.fieldEnrichmentAttempted = bool(item.get("targetFields"))
+        diagnostic.fieldEnrichmentPlanned = bool(item.get("pageKeys"))
+        diagnostic.missingCriticalFields = list(item.get("targetFields") or [])
+        diagnostic.fieldEnrichmentTargetFields = list(item.get("targetFields") or [])
+        diagnostic.fieldEnrichmentLinksFound = len(item.get("selectedLinks") or [])
+        diagnostic.fieldEnrichmentLinksSelected = len(item.get("selectedLinks") or [])
+        diagnostic.fieldEnrichmentLinks = list(item.get("selectedLinks") or [])
+        diagnostic.fieldEnrichmentLinksSkippedBecauseFieldsAlreadyStrong = (
+            len(item.get("links") or [])
+            if not item.get("targetFields")
+            else 0
+        )
+        diagnostic.fieldEnrichmentPagesFetched = pages_fetched
+        diagnostic.fieldEnrichmentPagesFromCache = pages_from_cache
+        diagnostic.fieldEnrichmentPagesFailed = pages_failed
+        diagnostic.fieldEnrichmentRulesExtracted = len(page_rules)
+        diagnostic.fieldEnrichmentRulesMatched = int(merge_stats["rulesMatched"])
+        diagnostic.fieldEnrichmentRulesRejected = int(merge_stats["rulesRejected"])
+        diagnostic.fieldEnrichmentFieldsFilled = int(merge_stats["fieldsFilled"])
+        diagnostic.fieldEnrichmentFieldsSkippedAmbiguous = int(
+            merge_stats["fieldsSkippedAmbiguous"]
+        )
+        diagnostic.fieldEnrichmentElapsedMs += match_elapsed
+        diagnostic.fieldSources.update(sources)
+        for field_name, source in sources.items():
+            source_url = str(source.get("sourceUrl") or "")
+            source_key = canonicalize_enrichment_url(
+                source_url,
+                str(source.get("sourcePageType") or ""),
+            ).canonicalUrlWithoutHash
+            source_page = pages.get(source_key)
+            if not source_page:
+                continue
+            source_page.setdefault("programmesMatched", [])
+            programme_name = str(item.get("programmeName") or "")
+            if programme_name and programme_name not in source_page["programmesMatched"]:
+                source_page["programmesMatched"].append(programme_name)
+            source_page["fieldsFilled"] = int(
+                source_page.get("fieldsFilled", 0)
+            ) + 1
+            source_page["rulesMatched"] = int(
+                source_page.get("rulesMatched", 0)
+            ) + 1
+            source_page.setdefault("fieldsFilledNames", [])
+            if field_name not in source_page["fieldsFilledNames"]:
+                source_page["fieldsFilledNames"].append(field_name)
+        if not item.get("targetFields"):
+            diagnostic.fieldEnrichmentSkippedReason = "critical fields already populated"
+        elif not item.get("pageKeys"):
+            diagnostic.fieldEnrichmentSkippedReason = "no relevant same-domain enrichment links"
+        elif not sources:
+            statuses = {
+                str((pages.get(key) or {}).get("status") or "")
+                for key in item.get("pageKeys") or []
+            }
+            if "skipped_budget" in statuses:
+                diagnostic.fieldEnrichmentSkippedReason = "shared enrichment runtime/page budget exceeded"
+            elif "timed_out" in statuses:
+                diagnostic.fieldEnrichmentSkippedReason = "shared enrichment page timed out"
+            elif statuses & {"failed_render", "failed_parse"}:
+                diagnostic.fieldEnrichmentSkippedReason = "shared enrichment page failed"
+            elif "parsed_rules" in statuses:
+                diagnostic.fieldEnrichmentSkippedReason = "rules exist but no programme scope matched"
+            else:
+                diagnostic.fieldEnrichmentSkippedReason = "no relevant rules for requested fields"
+        update_essential_field_diagnostics(
+            diagnostic,
+            enriched,
+            extraction_mode,
+            enrichment_attempted_fields=list(item.get("targetFields") or []),
+        )
+        item["record"] = enriched
+        updated_items.append(item)
+
+    return updated_items, {
+        "rulesMatched": total_matched,
+        "fieldsFilled": total_filled,
+        "ruleMatchElapsedMs": int((time.monotonic() - started) * 1000),
+    }
+
+
 def build_detail_extraction_tasks(
     candidates: list[CrawlProgrammeCandidate],
     *,
     max_detail_pages: int,
     extraction_mode: str,
+    seed_url: str = "",
+    seed_title: str = "",
 ) -> tuple[list[tuple[CrawlProgrammeCandidate, CrawlDetailExtractionDiagnostic]], list[CrawlDetailExtractionDiagnostic]]:
     """
     Build a queue-shaped task list while keeping skipped candidates diagnosable.
     """
+    seed_intent = infer_seed_intent(seed_url, seed_title)
+    normalized_candidates: list[CrawlProgrammeCandidate] = []
+    title_cleanup: dict[int, tuple[str, str]] = {}
+    for original_candidate in candidates or []:
+        candidate = original_candidate.model_copy(deep=True)
+        cleaned_title, cleanup_reason = clean_programme_title(candidate.name or "")
+        if cleaned_title:
+            candidate.name = cleaned_title
+        title_cleanup[id(candidate)] = (original_candidate.name or "", cleanup_reason)
+        normalized_candidates.append(candidate)
+
     ranked_all = sorted(
-        list(candidates or []),
-        key=detail_candidate_priority,
+        normalized_candidates,
+        key=lambda candidate: (
+            seed_level_preference(candidate, seed_intent)[0],
+            *detail_candidate_priority(candidate),
+        ),
         reverse=True,
     )
     clean_unique: list[CrawlProgrammeCandidate] = []
@@ -7956,7 +8499,19 @@ def build_detail_extraction_tasks(
             consistencyReason=eligibility.consistencyReason,
             status="pending" if selected else "skipped",
             statusDetail="" if selected else "candidate_not_selected",
+            seedIntent=seed_intent,
+            seedLevelPreference=seed_level_preference(candidate, seed_intent)[1],
+            candidateRankingReason=seed_level_preference(candidate, seed_intent)[1],
         )
+        original_title, cleanup_reason = title_cleanup.get(
+            id(candidate),
+            (candidate.name or "", ""),
+        )
+        if cleanup_reason:
+            task.titleCleaned = True
+            task.originalTitle = original_title
+            task.cleanedTitle = candidate.name or ""
+            task.titleCleanupReason = cleanup_reason
         all_tasks.append(task)
         if selected:
             selected_tasks.append((candidate, task))
@@ -8008,6 +8563,7 @@ async def run_capped_detail_extraction(
         candidates,
         max_detail_pages=effective_max_detail_pages,
         extraction_mode=extraction_mode,
+        seed_url=str(request.url),
     )
 
     ready_count = sum(1 for candidate in candidates if candidate_is_ready_for_detail_extraction(candidate))
@@ -8019,7 +8575,7 @@ async def run_capped_detail_extraction(
     extracted_programmes: list[ExtractedProgram] = []
     extracted_catalog_rows: list[CatalogCourseRow] = []
     field_enrichment_cache: dict = {}
-    enrichment_state = {"pagesFetched": 0}
+    pending_enrichment_inputs: list[dict] = []
 
     def finalize_task(diag: CrawlDetailExtractionDiagnostic, started: float):
         diag.taskElapsedMs = int((time.monotonic() - started) * 1000)
@@ -8089,6 +8645,7 @@ async def run_capped_detail_extraction(
             diag.status = "failed"
             diag.statusDetail = "stopped_runtime_budget"
             diag.error = diag.errorMessage = "Detail render stopped because runtime budget was exhausted."
+            diag.taskFailedReason = diag.errorMessage
             summary.failed += 1
             summary.detailPagesFailed += 1
             summary.stoppedByRuntimeBudget = True
@@ -8104,6 +8661,14 @@ async def run_capped_detail_extraction(
             diag.status = "failed"
             diag.statusDetail = "render_failed"
             diag.error = diag.errorMessage = str(e)[:500]
+            diag.taskFailedReason = diag.errorMessage
+            if re.search(
+                r"target crashed|page crashed|browser.*closed|context.*closed",
+                str(e),
+                re.IGNORECASE,
+            ):
+                diag.renderCrash = True
+                diag.renderCrashReason = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
             if request.detail_delay_ms and idx < len(selected_tasks) - 1:
@@ -8202,6 +8767,15 @@ async def run_capped_detail_extraction(
         )
         diag.descriptionDroppedReason = str(
             compaction_diagnostics.get("descriptionDroppedReason") or ""
+        )
+        diag.descriptionCandidateBlocks = list(
+            compaction_diagnostics.get("descriptionCandidateBlocks") or []
+        )
+        diag.descriptionSelectedReason = str(
+            compaction_diagnostics.get("descriptionSelectedReason") or ""
+        )
+        diag.descriptionDownrankedReasons = list(
+            compaction_diagnostics.get("descriptionDownrankedReasons") or []
         )
         summary.totalMarkdownChars += diag.markdownCharsAfterCompaction
 
@@ -8333,7 +8907,17 @@ async def run_capped_detail_extraction(
 
         if records:
             detail_record = records[0]
-            page_title = " ".join(str(render_meta.get("pageTitle") or "").split()).strip()
+            raw_page_title = " ".join(
+                str(render_meta.get("pageTitle") or "").split()
+            ).strip()
+            page_title, page_title_cleanup_reason = clean_programme_title(
+                raw_page_title
+            )
+            if page_title_cleanup_reason:
+                diag.titleCleaned = True
+                diag.originalTitle = raw_page_title
+                diag.cleanedTitle = page_title
+                diag.titleCleanupReason = page_title_cleanup_reason
             if is_generic_detail_result(detail_record, resolved_url):
                 diag.status = "failed"
                 diag.statusDetail = "generic_detail_result"
@@ -8367,27 +8951,44 @@ async def run_capped_detail_extraction(
                     detail_record,
                     source_url=resolved_url,
                 )
+                cleaned_name, cleanup_reason = clean_programme_title(
+                    merged_row.courseName
+                )
+                if cleaned_name:
+                    merged_row.courseName = cleaned_name
+                if cleanup_reason:
+                    diag.titleCleaned = True
+                    diag.originalTitle = diag.originalTitle or detail_record.courseName
+                    diag.cleanedTitle = cleaned_name
+                    diag.titleCleanupReason = cleanup_reason
                 diag.mergeElapsedMs = int((time.monotonic() - merge_started) * 1000)
                 if request.enrich_detail_fields:
-                    try:
-                        merged_row = await enrich_detail_record_with_scoped_pages(
-                            browser_context=context,
-                            record=merged_row,
-                            candidate=candidate_for_merge,
-                            detail_title=page_title,
-                            detail_links=list(render_meta.get("links") or []),
-                            extraction_mode=extraction_mode,
-                            request=request,
-                            runtime=runtime,
-                            cache=field_enrichment_cache,
-                            enrichment_state=enrichment_state,
-                            diagnostic=diag,
-                            warnings=warnings,
-                        )
-                    except Exception as exc:
-                        diag.fieldEnrichmentSkippedReason = (
-                            f"field enrichment failed without failing detail task: {str(exc)[:160]}"
-                        )
+                    target_fields = critical_detail_fields_missing(
+                        merged_row,
+                        extraction_mode,
+                    )
+                    programme_context = build_programme_scope_context(
+                        candidate_name=candidate_for_merge.name or "",
+                        detail_name=page_title or merged_row.courseName,
+                        url=resolved_url,
+                        level=merged_row.levelOfStudy or candidate_for_merge.level,
+                        location=merged_row.location,
+                        mode=merged_row.modeOfStudy,
+                    )
+                    pending_enrichment_inputs.append({
+                        "programmeKey": f"catalog:{len(extracted_catalog_rows)}:{resolved_url}",
+                        "programmeName": merged_row.courseName,
+                        "programmeUrl": resolved_url,
+                        "record": merged_row,
+                        "recordIndex": len(extracted_catalog_rows),
+                        "targetFields": target_fields,
+                        "links": list(render_meta.get("links") or []),
+                        "programmeContext": programme_context,
+                        "diagnostic": diag,
+                    })
+                    diag.fieldSources = build_detail_field_sources(
+                        merged_row, resolved_url, extraction_mode
+                    )
                 else:
                     diag.fieldEnrichmentSkippedReason = "enrich_detail_fields disabled"
                     diag.fieldSources = build_detail_field_sources(
@@ -8402,27 +9003,45 @@ async def run_capped_detail_extraction(
                     detail_record,
                     source_url=resolved_url,
                 )
+                cleaned_name, cleanup_reason = clean_programme_title(
+                    merged_programme.name
+                )
+                if cleaned_name:
+                    merged_programme.name = cleaned_name
+                if cleanup_reason:
+                    diag.titleCleaned = True
+                    diag.originalTitle = diag.originalTitle or detail_record.name
+                    diag.cleanedTitle = cleaned_name
+                    diag.titleCleanupReason = cleanup_reason
                 diag.mergeElapsedMs = int((time.monotonic() - merge_started) * 1000)
                 if request.enrich_detail_fields:
-                    try:
-                        merged_programme = await enrich_detail_record_with_scoped_pages(
-                            browser_context=context,
-                            record=merged_programme,
-                            candidate=candidate_for_merge,
-                            detail_title=page_title,
-                            detail_links=list(render_meta.get("links") or []),
-                            extraction_mode=extraction_mode,
-                            request=request,
-                            runtime=runtime,
-                            cache=field_enrichment_cache,
-                            enrichment_state=enrichment_state,
-                            diagnostic=diag,
-                            warnings=warnings,
-                        )
-                    except Exception as exc:
-                        diag.fieldEnrichmentSkippedReason = (
-                            f"field enrichment failed without failing detail task: {str(exc)[:160]}"
-                        )
+                    target_fields = critical_detail_fields_missing(
+                        merged_programme,
+                        extraction_mode,
+                    )
+                    programme_context = build_programme_scope_context(
+                        candidate_name=candidate_for_merge.name or "",
+                        detail_name=page_title or merged_programme.name,
+                        url=resolved_url,
+                        level=merged_programme.level or candidate_for_merge.level,
+                        location=merged_programme.location,
+                        mode=merged_programme.mode,
+                        broad_subject=merged_programme.broad_subject,
+                    )
+                    pending_enrichment_inputs.append({
+                        "programmeKey": f"audit:{len(extracted_programmes)}:{resolved_url}",
+                        "programmeName": merged_programme.name,
+                        "programmeUrl": resolved_url,
+                        "record": merged_programme,
+                        "recordIndex": len(extracted_programmes),
+                        "targetFields": target_fields,
+                        "links": list(render_meta.get("links") or []),
+                        "programmeContext": programme_context,
+                        "diagnostic": diag,
+                    })
+                    diag.fieldSources = build_detail_field_sources(
+                        merged_programme, resolved_url, extraction_mode
+                    )
                 else:
                     diag.fieldEnrichmentSkippedReason = "enrich_detail_fields disabled"
                     diag.fieldSources = build_detail_field_sources(
@@ -8449,6 +9068,89 @@ async def run_capped_detail_extraction(
                 await asyncio.sleep(int(request.detail_delay_ms) / 1000)
             except Exception:
                 pass
+
+    if request.enrich_detail_fields and pending_enrichment_inputs:
+        enrichment_started = time.monotonic()
+        plan = build_cross_programme_enrichment_plan(
+            pending_enrichment_inputs,
+            max_links_per_programme=int(
+                request.max_field_enrichment_links_per_programme
+            ),
+        )
+        summary.uniqueEnrichmentPagesDiscovered = int(
+            plan.get("uniquePagesDiscovered", 0)
+        )
+        summary.uniqueEnrichmentPagesSelected = sum(
+            1 for page in (plan.get("pages") or {}).values()
+            if page.get("selected")
+        )
+        summary.enrichmentAvoidedDuplicateFetches = int(
+            plan.get("duplicateFetchesAvoided", 0)
+        )
+        execution_stats = await execute_unique_enrichment_pages(
+            browser_context=context,
+            plan=plan,
+            request=request,
+            runtime=runtime,
+            warnings=warnings,
+            cache=field_enrichment_cache,
+        )
+        updated_items, match_stats = apply_cross_programme_enrichment_plan(
+            plan=plan,
+            extraction_mode=extraction_mode,
+        )
+        for item in updated_items:
+            record_index = int(item.get("recordIndex", -1))
+            if extraction_mode == "catalog" and 0 <= record_index < len(extracted_catalog_rows):
+                extracted_catalog_rows[record_index] = item["record"]
+                item["diagnostic"].parsedResult = item["record"].model_dump()
+            elif extraction_mode == "audit" and 0 <= record_index < len(extracted_programmes):
+                extracted_programmes[record_index] = item["record"]
+                item["diagnostic"].parsedResult = item["record"].model_dump()
+
+        summary.uniqueEnrichmentPagesRendered = int(execution_stats["pagesRendered"])
+        summary.uniqueEnrichmentPagesFromCache = int(execution_stats["pagesFromCache"])
+        summary.uniqueEnrichmentPagesFailed = int(execution_stats["pagesFailed"])
+        summary.uniqueEnrichmentPagesTimedOut = int(execution_stats["pagesTimedOut"])
+        summary.uniqueEnrichmentRulesExtracted = int(execution_stats["rulesExtracted"])
+        summary.uniqueEnrichmentRulesMatched = int(match_stats["rulesMatched"])
+        summary.uniqueEnrichmentFieldsFilled = int(match_stats["fieldsFilled"])
+        summary.enrichmentTotalUniqueRenderElapsedMs = int(
+            execution_stats["totalRenderElapsedMs"]
+        )
+        summary.enrichmentTotalUniqueModelElapsedMs = int(
+            execution_stats["totalModelElapsedMs"]
+        )
+        summary.enrichmentTotalRuleMatchElapsedMs = int(
+            match_stats["ruleMatchElapsedMs"]
+        )
+        summary.enrichmentTotalElapsedMs = int(
+            (time.monotonic() - enrichment_started) * 1000
+        )
+        summary.uniqueEnrichmentPages = [
+            {
+                key: value
+                for key, value in page.items()
+                if key != "rules"
+            }
+            for page in (plan.get("pages") or {}).values()
+        ]
+    else:
+        records = (
+            extracted_catalog_rows
+            if extraction_mode == "catalog"
+            else extracted_programmes
+        )
+        successful_diagnostics = [
+            diagnostic for diagnostic in diagnostics
+            if diagnostic.status == "succeeded"
+        ]
+        for record, diagnostic in zip(records, successful_diagnostics):
+            update_essential_field_diagnostics(
+                diagnostic,
+                record,
+                extraction_mode,
+            )
 
     summary.detailTotalTaskElapsedMs = sum(task.taskElapsedMs for task in diagnostics)
     summary.detailTotalRenderElapsedMs = sum(task.renderElapsedMs for task in diagnostics)
