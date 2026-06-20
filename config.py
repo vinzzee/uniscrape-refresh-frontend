@@ -6,6 +6,14 @@ import os
 # ---------------------------------------------------------------------------
 
 SHARED_PASSWORD      = os.environ.get("SHARED_PASSWORD", "")
+GOOGLE_CLIENT_ID     = os.environ.get("GOOGLE_CLIENT_ID", "")
+ADMIN_EMAILS         = set(
+    e.strip().lower() for e in os.environ.get(
+        "ADMIN_EMAILS", "itsvineth05@gmail.com,vineth@ceylonknowledge.com"
+    ).split(",") if e.strip()
+)
+SESSION_SECRET       = os.environ.get("SESSION_SECRET", "")
+SESSION_DAYS         = 7
 OPENROUTER_API_KEY   = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL     = os.environ.get("OPENROUTER_MODEL") or "deepseek/deepseek-chat-v3-0324:free"
 OPENROUTER_URL       = "https://openrouter.ai/api/v1/chat/completions"

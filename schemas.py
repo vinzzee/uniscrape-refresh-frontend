@@ -85,6 +85,32 @@ class VerifyAccessResponse(BaseModel):
     ok: bool = True
     valid: bool = True
 
+class GoogleSignInRequest(BaseModel):
+    id_token: str
+
+class SetNameRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+
+class AuthStatusResponse(BaseModel):
+    status: str
+    email: str = ""
+    name: str = ""
+    is_admin: bool = False
+    session_token: str = ""
+
+class PendingUserOut(BaseModel):
+    email: str
+    requested_at: str
+
+class ApprovedUserOut(BaseModel):
+    email: str
+    name: str
+    approved_at: str
+    is_admin: bool = False
+
+class ApprovalActionRequest(BaseModel):
+    email: str
+
 class ExtractedProgram(BaseModel):
     name: str = ""
     url: str = ""

@@ -11,15 +11,23 @@ import time
 import unicodedata
 
 import httpx
+import jwt as pyjwt
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from urllib.parse import parse_qsl, unquote, urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from config import (
     SHARED_PASSWORD,
+    GOOGLE_CLIENT_ID,
+    ADMIN_EMAILS,
+    SESSION_SECRET,
+    SESSION_DAYS,
     OPENROUTER_API_KEY,
     OPENROUTER_MODEL,
     OPENROUTER_URL,
@@ -112,6 +120,12 @@ from schemas import (
     ExtractRequest,
     VerifyAccessRequest,
     VerifyAccessResponse,
+    GoogleSignInRequest,
+    SetNameRequest,
+    AuthStatusResponse,
+    PendingUserOut,
+    ApprovedUserOut,
+    ApprovalActionRequest,
     ExtractedProgram,
     CatalogCourseRow,
     ExtractResponse,
@@ -865,6 +879,16 @@ IRRELEVANT_ROUTE_RE = re.compile(
 _playwright = None
 _browser    = None
 
+# ---------------------------------------------------------------------------
+# User store - IN MEMORY ONLY. Resets on every Railway redeploy/restart.
+# Admin emails always work regardless of restarts (checked directly against
+# ADMIN_EMAILS, never stored). Non-admin approvals are lost on redeploy and
+# must be re-approved. This is a deliberate short-term tradeoff - upgrade to
+# a persistent store (SQLite/Postgres) once the broader database work begins.
+# ---------------------------------------------------------------------------
+_approved_users: dict[str, dict] = {}
+_pending_users: dict[str, dict] = {}
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _playwright, _browser
@@ -923,6 +947,83 @@ def require_valid_access_code(
 
 def verify_access_code_from_request(request: VerifyAccessRequest) -> str:
     return request.accessCode or request.password or ""
+
+
+def create_session_token(email: str, name: str, is_admin: bool) -> str:
+    payload = {
+        "email": email,
+        "name": name,
+        "is_admin": is_admin,
+        "exp": datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS),
+    }
+    return pyjwt.encode(payload, SESSION_SECRET, algorithm="HS256")
+
+
+def decode_session_token(token: str) -> Optional[dict]:
+    if not token:
+        return None
+    try:
+        return pyjwt.decode(token, SESSION_SECRET, algorithms=["HS256"])
+    except Exception:
+        return None
+
+
+def verify_google_id_token(token_str: str) -> Optional[dict]:
+    """Return the decoded Google payload, or None if invalid/unverified."""
+    try:
+        req = google_requests.Request()
+        payload = google_id_token.verify_oauth2_token(
+            token_str,
+            req,
+            GOOGLE_CLIENT_ID,
+        )
+        if not payload.get("email_verified"):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+async def resolve_request_identity(
+    authorization: str = "",
+    password: str = "",
+) -> dict:
+    """
+    Resolve a Bearer session first, then fall back to SHARED_PASSWORD.
+
+    This helper is intentionally not wired into /extract or /crawl yet.
+    """
+    token = ""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+
+    if token:
+        payload = decode_session_token(token)
+        if payload:
+            return {
+                "email": payload.get("email", ""),
+                "name": payload.get("name", ""),
+                "is_admin": bool(payload.get("is_admin", False)),
+                "auth_method": "google",
+            }
+
+    if SHARED_PASSWORD and password == SHARED_PASSWORD:
+        return {
+            "email": "",
+            "name": "Unknown (password auth)",
+            "is_admin": False,
+            "auth_method": "password",
+        }
+
+    raise HTTPException(
+        status_code=401,
+        detail=(
+            "Not authenticated. Sign in with Google or provide a valid "
+            "password."
+        ),
+    )
+
+
 class CrawlRuntimeBudget:
     def __init__(
         self,
@@ -9930,6 +10031,200 @@ async def verify_access(request: VerifyAccessRequest):
     )
 
     return VerifyAccessResponse(ok=True, valid=True)
+
+
+@app.post("/auth/google", response_model=AuthStatusResponse)
+async def auth_google(request: GoogleSignInRequest):
+    """
+    Verify a Google ID token and return the user's current access state.
+    """
+    payload = verify_google_id_token(request.id_token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Invalid Google token.")
+
+    email = (payload.get("email") or "").lower().strip()
+    if not email:
+        raise HTTPException(
+            status_code=401,
+            detail="Google token had no verified email.",
+        )
+
+    is_admin = email in ADMIN_EMAILS
+
+    if is_admin:
+        existing = _approved_users.get(email)
+        name = existing["name"] if existing else ""
+        if not name:
+            return AuthStatusResponse(
+                status="needs_name",
+                email=email,
+                is_admin=True,
+            )
+        token = create_session_token(email, name, True)
+        return AuthStatusResponse(
+            status="approved",
+            email=email,
+            name=name,
+            is_admin=True,
+            session_token=token,
+        )
+
+    if email in _approved_users:
+        name = _approved_users[email]["name"]
+        token = create_session_token(email, name, False)
+        return AuthStatusResponse(
+            status="approved",
+            email=email,
+            name=name,
+            is_admin=False,
+            session_token=token,
+        )
+
+    if email not in _pending_users:
+        _pending_users[email] = {
+            "email": email,
+            "requested_at": datetime.now(timezone.utc).isoformat(),
+        }
+    return AuthStatusResponse(
+        status="pending",
+        email=email,
+        is_admin=False,
+    )
+
+
+@app.post("/auth/set-name", response_model=AuthStatusResponse)
+async def auth_set_name(
+    request: SetNameRequest,
+    authorization: str = Header(default=""),
+):
+    """
+    Compatibility route; the frontend must use /auth/set-name-with-token.
+    """
+    raise HTTPException(
+        status_code=400,
+        detail="Use /auth/set-name-with-token instead.",
+    )
+
+
+@app.post("/auth/set-name-with-token", response_model=AuthStatusResponse)
+async def auth_set_name_with_token(
+    request: GoogleSignInRequest,
+    name: str = "",
+):
+    """
+    Verify the Google token again and store the chosen display name.
+    """
+    payload = verify_google_id_token(request.id_token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Invalid Google token.")
+
+    email = (payload.get("email") or "").lower().strip()
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Name is required.")
+    if len(clean_name) > 80:
+        clean_name = clean_name[:80]
+
+    is_admin = email in ADMIN_EMAILS
+
+    if not is_admin and email not in _approved_users:
+        raise HTTPException(status_code=403, detail="Not approved yet.")
+
+    _approved_users[email] = {
+        "name": clean_name,
+        "email": email,
+        "approved_at": _approved_users.get(email, {}).get(
+            "approved_at",
+            datetime.now(timezone.utc).isoformat(),
+        ),
+        "is_admin": is_admin,
+    }
+    _pending_users.pop(email, None)
+
+    token = create_session_token(email, clean_name, is_admin)
+    return AuthStatusResponse(
+        status="approved",
+        email=email,
+        name=clean_name,
+        is_admin=is_admin,
+        session_token=token,
+    )
+
+
+@app.get("/auth/status", response_model=AuthStatusResponse)
+async def auth_status(authorization: str = Header(default="")):
+    """Check whether a stored session token is still valid."""
+    token = ""
+    if authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    payload = decode_session_token(token)
+    if not payload:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or invalid.",
+        )
+    return AuthStatusResponse(
+        status="approved",
+        email=payload.get("email", ""),
+        name=payload.get("name", ""),
+        is_admin=bool(payload.get("is_admin", False)),
+        session_token=token,
+    )
+
+
+def _require_admin(authorization: str) -> dict:
+    token = ""
+    if authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    payload = decode_session_token(token)
+    if not payload or not payload.get("is_admin"):
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return payload
+
+
+@app.get("/admin/pending", response_model=List[PendingUserOut])
+async def admin_list_pending(authorization: str = Header(default="")):
+    _require_admin(authorization)
+    return [PendingUserOut(**value) for value in _pending_users.values()]
+
+
+@app.get("/admin/approved", response_model=List[ApprovedUserOut])
+async def admin_list_approved(authorization: str = Header(default="")):
+    _require_admin(authorization)
+    return [ApprovedUserOut(**value) for value in _approved_users.values()]
+
+
+@app.post("/admin/approve")
+async def admin_approve(
+    request: ApprovalActionRequest,
+    authorization: str = Header(default=""),
+):
+    _require_admin(authorization)
+    email = request.email.lower().strip()
+    if email not in _pending_users:
+        raise HTTPException(
+            status_code=404,
+            detail="No pending request for this email.",
+        )
+    _pending_users.pop(email)
+    _approved_users[email] = {
+        "name": "",
+        "email": email,
+        "approved_at": datetime.now(timezone.utc).isoformat(),
+        "is_admin": False,
+    }
+    return {"status": "approved", "email": email}
+
+
+@app.post("/admin/reject")
+async def admin_reject(
+    request: ApprovalActionRequest,
+    authorization: str = Header(default=""),
+):
+    _require_admin(authorization)
+    email = request.email.lower().strip()
+    _pending_users.pop(email, None)
+    return {"status": "rejected", "email": email}
 
 
 @app.post("/extract", response_model=ExtractResponse)
