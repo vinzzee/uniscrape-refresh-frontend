@@ -74,6 +74,7 @@ from processing.markdown import (
     strip_detail_page_listing_context,
     detect_page_type,
     build_detail_markdown_from_html,
+    build_detail_markdown_with_diagnostics,
 )
 from processing.preparsers import preparse_program_blocks
 from processing.compaction import (
@@ -6339,45 +6340,115 @@ def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate)
     """
     Return True if candidate is safe enough for Phase 2 detail-page rendering.
     """
+    return not detail_candidate_skip_reason(candidate)
+
+
+def detail_candidate_skip_reason(candidate: CrawlProgrammeCandidate) -> str:
+    """
+    Explain why a candidate is not safe enough for depth-1 detail extraction.
+
+    Selection remains downstream of the existing candidate classifier. This
+    function only interprets its kind, route, confidence, and quality flags.
+    """
     if not candidate:
-        return False
+        return "missing candidate"
 
     candidate_kind = getattr(candidate, "candidateKind", "") or ""
+    route_kind = getattr(candidate, "routeKind", "") or ""
     quality_flags = list(getattr(candidate, "qualityFlags", []) or [])
-
-    if candidate_kind not in {"programme_detail", "programme_record_api"}:
-        return False
-
-    blocking_flags = {
-        "missing_url",
-        "api_record_no_url",
-        "subject_url_leak",
-        "support_url_leak",
-        "media_url_leak",
-        "news_url_leak",
-        "irrelevant_url_leak",
-        "redirect_like_url_without_resolved_target",
-        "quality_check_failed",
-    }
-
-    if any(flag in blocking_flags for flag in quality_flags):
-        return False
-
-    if any(str(flag).startswith("unexpected_candidateKind") for flag in quality_flags):
-        return False
-
-    if any(str(flag).startswith("suspicious_routeKind") for flag in quality_flags):
-        return False
-
-    if getattr(candidate, "urlKind", "") == "api_record_no_url":
-        return False
-
+    confidence = int(getattr(candidate, "confidence", 0) or 0)
+    url_kind = getattr(candidate, "urlKind", "") or ""
     url = getattr(candidate, "resolvedUrl", "") or getattr(candidate, "url", "")
 
-    if not url:
-        return False
+    allowed_kinds = {"programme_detail", "programme_record_api"}
+    allowed_routes = {"course_detail", "api_programme_record"}
 
-    return True
+    if candidate_kind not in allowed_kinds:
+        readable_kind = candidate_kind or "unknown"
+        return f"candidate classification is {readable_kind}, not a programme detail/record"
+
+    if route_kind and route_kind not in allowed_routes:
+        return f"route classification is {route_kind}, not a programme detail route"
+
+    if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
+        return (
+            f"candidate confidence {confidence} is below "
+            f"{PROGRAMME_CANDIDATE_MIN_CONFIDENCE}"
+        )
+
+    blocking_flags = {
+        "missing_url": "candidate has no detail URL",
+        "api_record_no_url": "programme API record has no visitable URL",
+        "subject_url_leak": "subject listing/source page",
+        "support_url_leak": "support/fees/requirements page",
+        "media_url_leak": "media/image/banner asset",
+        "news_url_leak": "news/events/blog page",
+        "irrelevant_url_leak": "irrelevant/legal/generic page",
+        "redirect_like_url_without_resolved_target": "unresolved redirect wrapper",
+        "quality_check_failed": "candidate quality check failed",
+    }
+    for flag in quality_flags:
+        if flag in blocking_flags:
+            return blocking_flags[flag]
+        if str(flag).startswith("unexpected_candidateKind"):
+            return f"unexpected candidate kind flag: {flag}"
+        if str(flag).startswith("suspicious_routeKind"):
+            return f"suspicious route classification: {flag}"
+
+    if url_kind == "api_record_no_url":
+        return "programme API record has no visitable URL"
+
+    if not url:
+        return "candidate has no detail URL"
+
+    if is_probable_homepage_url(url):
+        return "homepage/root URL"
+
+    return ""
+
+
+def detail_candidate_priority(candidate: CrawlProgrammeCandidate) -> tuple[int, int]:
+    candidate_kind = getattr(candidate, "candidateKind", "") or ""
+    url_kind = getattr(candidate, "urlKind", "") or ""
+    url = (
+        getattr(candidate, "resolvedUrl", "")
+        or getattr(candidate, "url", "")
+        or ""
+    ).lower()
+    score = 0
+
+    if candidate_kind == "programme_detail":
+        score += 50
+    if candidate_kind == "programme_record_api":
+        score += 35
+    if url_kind == "direct":
+        score += 20
+    if url_kind == "redirect_wrapper":
+        score += 10
+    if "/courses/" in url or "/course/" in url:
+        score += 20
+    if explicit_programme_detail_route_reason(candidate.name or "", url):
+        score += 20
+
+    raw = getattr(candidate, "raw", {}) or {}
+    parent_context_programme_bearing = bool(
+        isinstance(raw, dict)
+        and (
+            raw.get("programmeContext")
+            or raw.get("parentContextProgrammeBearing")
+            or is_programme_listing_context(str(raw.get("parentContext") or ""))
+        )
+    )
+    if opaque_cms_programme_detail_match_reason(
+        candidate.name or "",
+        url,
+        parent_context_programme_bearing=parent_context_programme_bearing,
+    ):
+        score += 20
+    if "/programmes/" in url or "/programs/" in url:
+        score += 15
+
+    return (score, int(getattr(candidate, "confidence", 0) or 0))
 
 
 def select_detail_candidates_for_phase2(
@@ -6392,53 +6463,7 @@ def select_detail_candidates_for_phase2(
         if candidate_is_ready_for_detail_extraction(c)
     ]
 
-    def priority(c: CrawlProgrammeCandidate) -> tuple[int, int]:
-        candidate_kind = getattr(c, "candidateKind", "") or ""
-        url_kind = getattr(c, "urlKind", "") or ""
-        url = (getattr(c, "resolvedUrl", "") or getattr(c, "url", "") or "").lower()
-
-        score = 0
-
-        if candidate_kind == "programme_detail":
-            score += 50
-
-        if candidate_kind == "programme_record_api":
-            score += 35
-
-        if url_kind == "direct":
-            score += 20
-
-        if url_kind == "redirect_wrapper":
-            score += 10
-
-        if "/courses/" in url or "/course/" in url:
-            score += 20
-
-        if explicit_programme_detail_route_reason(c.name or "", url):
-            score += 20
-
-        raw = getattr(c, "raw", {}) or {}
-        parent_context_programme_bearing = bool(
-            isinstance(raw, dict)
-            and (
-                raw.get("programmeContext")
-                or raw.get("parentContextProgrammeBearing")
-                or is_programme_listing_context(str(raw.get("parentContext") or ""))
-            )
-        )
-        if opaque_cms_programme_detail_match_reason(
-            c.name or "",
-            url,
-            parent_context_programme_bearing=parent_context_programme_bearing,
-        ):
-            score += 20
-
-        if "/programmes/" in url or "/programs/" in url:
-            score += 15
-
-        return (score, int(getattr(c, "confidence", 0) or 0))
-
-    ready.sort(key=priority, reverse=True)
+    ready.sort(key=detail_candidate_priority, reverse=True)
     return ready[:max_detail_pages]
 
 
@@ -6499,13 +6524,6 @@ async def render_programme_detail_page_for_markdown(
             page_warnings.append(f"Auto-scroll skipped/failed: {str(e)[:100]}")
 
         try:
-            await click_load_more_buttons(page, max_clicks=3, warnings=page_warnings)
-        except NameError:
-            pass
-        except Exception as e:
-            page_warnings.append(f"Load-more skipped/failed: {str(e)[:100]}")
-
-        try:
             try:
                 await expand_details_and_tabs(
                     page,
@@ -6529,7 +6547,26 @@ async def render_programme_detail_page_for_markdown(
         except Exception:
             pass
 
-        html = await page.content()
+        html = ""
+        for selector in ["main", "[role='main']", "article"]:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count():
+                    candidate_html = await locator.inner_html(timeout=2500)
+                    if candidate_html and len(candidate_html) >= 1200:
+                        html = f"<main>{candidate_html}</main>"
+                        page_warnings.append(
+                            f"Used rendered primary content region ({selector}) for detail extraction."
+                        )
+                        break
+            except Exception:
+                continue
+
+        if not html:
+            html = await page.content()
+            page_warnings.append(
+                "No sufficiently rich primary content region was found; used full rendered HTML."
+            )
         render_ms = int((time.time() - start) * 1000)
 
         return html, status_code, render_ms, page_warnings
@@ -6598,27 +6635,335 @@ Important:
     return programmes[:1], model_used, extraction_warnings
 
 
+async def extract_single_catalog_row_from_detail_markdown(
+    markdown: str,
+    url: str,
+    candidate: CrawlProgrammeCandidate,
+) -> tuple[list[CatalogCourseRow], str, list[str]]:
+    """
+    Extract at most one catalog row from one programme detail page.
+    """
+    if not markdown or len(markdown) < 100:
+        return [], "", ["Detail markdown too short for reliable catalog extraction."]
+
+    rows, model_used, diagnostics = await run_catalog_model_extraction(
+        markdown=markdown,
+        source_url=url,
+        page_type="detail",
+    )
+    warnings = list(diagnostics.get("parserWarnings") or [])
+
+    if len(rows) > 1:
+        candidate_url_key = normalise_candidate_url(
+            candidate.resolvedUrl or candidate.url or url,
+            candidate.sourceUrl or url,
+        )
+        candidate_name_key = normalise_candidate_name(candidate.name or "")
+
+        def row_score(row: CatalogCourseRow) -> int:
+            score = 0
+            row_url_key = normalise_candidate_url(row.courseUrl or "", url)
+            row_name_key = normalise_candidate_name(row.courseName or "")
+            if candidate_url_key and row_url_key == candidate_url_key:
+                score += 100
+            if candidate_name_key and row_name_key == candidate_name_key:
+                score += 80
+            elif candidate_name_key and row_name_key and (
+                candidate_name_key in row_name_key or row_name_key in candidate_name_key
+            ):
+                score += 40
+            score += sum(
+                1
+                for value in [
+                    row.duration,
+                    row.fees,
+                    row.location,
+                    row.language,
+                    row.modeOfStudy,
+                    row.credits,
+                ]
+                if str(value or "").strip()
+            )
+            return score
+
+        rows = [max(rows, key=row_score)]
+        warnings.append(
+            "Detail-page catalog model returned multiple rows; kept the best candidate match."
+        )
+
+    return rows[:1], model_used, warnings
+
+
+def _model_to_dict(value) -> dict:
+    if value is None:
+        return {}
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "dict"):
+        return value.dict()
+    if isinstance(value, dict):
+        return dict(value)
+    return {}
+
+
+def _is_weak_extracted_value(field_name: str, value: str) -> bool:
+    text = " ".join(str(value or "").split()).strip()
+    lower = text.lower()
+    if lower in {"", "unknown", "n/a", "na", "none", "not listed", "not specified", "-"}:
+        return True
+    if field_name in {"name", "courseName"}:
+        generic_names = {
+            "course",
+            "programme",
+            "program",
+            "view course",
+            "view programme",
+            "view program",
+            "find out more",
+            "learn more",
+        }
+        return lower in generic_names or len(text) < 5
+    if field_name in {"description", "entry_requirements_general", "entry_requirements_international"}:
+        return len(text) < 30
+    if field_name in {"fees", "duration", "location", "language", "modeOfStudy"}:
+        return len(text) < 2
+    return False
+
+
+def merge_audit_programme(
+    base: ExtractedProgram,
+    detail: Optional[ExtractedProgram],
+    *,
+    source_url: str = "",
+) -> ExtractedProgram:
+    """
+    Keep listing/candidate data as the base and fill weak fields from detail data.
+    """
+    base_data = _model_to_dict(base)
+    detail_data = _model_to_dict(detail)
+    merged = dict(base_data)
+
+    for field_name in ExtractedProgram.model_fields:
+        existing = str(merged.get(field_name) or "")
+        richer = str(detail_data.get(field_name) or "")
+        if not richer:
+            continue
+        if _is_weak_extracted_value(field_name, existing):
+            merged[field_name] = richer
+
+    if source_url:
+        merged["url"] = str(base_data.get("url") or source_url)
+
+    return ExtractedProgram(**merged)
+
+
+def catalog_row_from_candidate(candidate: CrawlProgrammeCandidate) -> CatalogCourseRow:
+    source_url = candidate.resolvedUrl or candidate.url or ""
+    return CatalogCourseRow(
+        courseName=candidate.name or "",
+        courseUrl=source_url,
+        levelOfStudy=normalize_catalog_level_of_study(
+            candidate.level or "",
+            candidate.name or "",
+        ),
+    )
+
+
+def audit_programme_from_candidate(candidate: CrawlProgrammeCandidate) -> ExtractedProgram:
+    return ExtractedProgram(
+        name=candidate.name or "",
+        url=candidate.resolvedUrl or candidate.url or "",
+        level=candidate.level or "",
+    )
+
+
+def merge_catalog_row(
+    base: CatalogCourseRow,
+    detail: Optional[CatalogCourseRow],
+    *,
+    source_url: str = "",
+) -> CatalogCourseRow:
+    """
+    Fill weak listing values from detail data without replacing strong values.
+    """
+    base_data = _model_to_dict(base)
+    detail_data = _model_to_dict(detail)
+    merged = dict(base_data)
+
+    for field_name in CatalogCourseRow.model_fields:
+        if field_name == "courseUrl":
+            continue
+        existing = str(merged.get(field_name) or "")
+        richer = str(detail_data.get(field_name) or "")
+        if not richer:
+            continue
+        if _is_weak_extracted_value(field_name, existing):
+            merged[field_name] = richer
+
+    merged["courseUrl"] = str(base_data.get("courseUrl") or source_url or detail_data.get("courseUrl") or "")
+    return CatalogCourseRow(**merged)
+
+
+def _records_match(base, detail) -> bool:
+    base_data = _model_to_dict(base)
+    detail_data = _model_to_dict(detail)
+    base_url = base_data.get("url") or base_data.get("courseUrl") or ""
+    detail_url = detail_data.get("url") or detail_data.get("courseUrl") or ""
+    if base_url and detail_url:
+        try:
+            if normalise_candidate_url(base_url, base_url) == normalise_candidate_url(detail_url, detail_url):
+                return True
+            base_path = _normalise_url_path(base_url).rstrip("/")
+            detail_path = _normalise_url_path(detail_url).rstrip("/")
+            if base_path and detail_path and base_path == detail_path:
+                return True
+        except Exception:
+            pass
+
+    base_name = normalise_candidate_name(
+        base_data.get("name") or base_data.get("courseName") or ""
+    )
+    detail_name = normalise_candidate_name(
+        detail_data.get("name") or detail_data.get("courseName") or ""
+    )
+    return bool(
+        base_name
+        and detail_name
+        and (
+            base_name == detail_name
+            or base_name in detail_name
+            or detail_name in base_name
+        )
+    )
+
+
+def merge_audit_programme_collections(
+    base_programmes: list[ExtractedProgram],
+    detail_programmes: list[ExtractedProgram],
+) -> list[ExtractedProgram]:
+    merged = list(base_programmes or [])
+    for detail in detail_programmes or []:
+        match_index = next(
+            (index for index, base in enumerate(merged) if _records_match(base, detail)),
+            None,
+        )
+        if match_index is None:
+            merged.append(detail)
+        else:
+            merged[match_index] = merge_audit_programme(
+                merged[match_index],
+                detail,
+                source_url=getattr(merged[match_index], "url", "") or getattr(detail, "url", ""),
+            )
+    return merged
+
+
+def merge_catalog_row_collections(
+    base_rows: list[CatalogCourseRow],
+    detail_rows: list[CatalogCourseRow],
+) -> list[CatalogCourseRow]:
+    merged = list(base_rows or [])
+    for detail in detail_rows or []:
+        match_index = next(
+            (index for index, base in enumerate(merged) if _records_match(base, detail)),
+            None,
+        )
+        if match_index is None:
+            merged.append(detail)
+        else:
+            merged[match_index] = merge_catalog_row(
+                merged[match_index],
+                detail,
+                source_url=merged[match_index].courseUrl or detail.courseUrl,
+            )
+    return merged
+
+
+def build_detail_extraction_tasks(
+    candidates: list[CrawlProgrammeCandidate],
+    *,
+    max_detail_pages: int,
+    extraction_mode: str,
+) -> tuple[list[tuple[CrawlProgrammeCandidate, CrawlDetailExtractionDiagnostic]], list[CrawlDetailExtractionDiagnostic]]:
+    """
+    Build a queue-shaped task list while keeping skipped candidates diagnosable.
+    """
+    ranked = sorted(
+        list(candidates or []),
+        key=detail_candidate_priority,
+        reverse=True,
+    )
+    selected_tasks: list[tuple[CrawlProgrammeCandidate, CrawlDetailExtractionDiagnostic]] = []
+    all_tasks: list[CrawlDetailExtractionDiagnostic] = []
+    selected_count = 0
+
+    for index, candidate in enumerate(ranked):
+        resolved_url = candidate.resolvedUrl or candidate.url or ""
+        skip_reason = detail_candidate_skip_reason(candidate)
+        selected = False
+        if not skip_reason:
+            if selected_count >= max_detail_pages:
+                skip_reason = f"max_detail_pages cap ({max_detail_pages}) reached"
+            else:
+                selected = True
+                selected_count += 1
+
+        task = CrawlDetailExtractionDiagnostic(
+            taskIndex=index,
+            candidateName=candidate.name or "",
+            candidateLevel=candidate.level or "",
+            candidateUrl=candidate.url or "",
+            resolvedUrl=resolved_url,
+            sourceUrl=resolved_url,
+            source=candidate.source or "",
+            candidateKind=candidate.candidateKind or "",
+            routeKind=candidate.routeKind or "",
+            extractionMode=extraction_mode,
+            selected=selected,
+            skipReason=skip_reason,
+            status="pending" if selected else "skipped",
+            statusDetail="" if selected else "candidate_not_selected",
+        )
+        all_tasks.append(task)
+        if selected:
+            selected_tasks.append((candidate, task))
+
+    return selected_tasks, all_tasks
+
+
 async def run_capped_detail_extraction(
     context,
     candidates: list[CrawlProgrammeCandidate],
     request: CrawlRequest,
     warnings: list[str],
     runtime: Optional[CrawlRuntimeBudget] = None,
-) -> tuple[list[ExtractedProgram], CrawlDetailExtractionSummary, list[CrawlDetailExtractionDiagnostic]]:
+) -> tuple[
+    list[ExtractedProgram],
+    list[CatalogCourseRow],
+    CrawlDetailExtractionSummary,
+    list[CrawlDetailExtractionDiagnostic],
+]:
     """
-    Phase 2.0 capped detail-page extraction.
+    Capped, sequential, queue-shaped depth-1 detail extraction.
     """
     if runtime:
         runtime.start_detail_phase()
 
+    extraction_mode = normalize_extraction_mode(
+        getattr(request, "extractionMode", "audit")
+    )
     effective_max_detail_pages = min(
+        25,
         int(request.max_detail_pages),
         int(request.max_model_calls_per_request),
     )
 
     summary = CrawlDetailExtractionSummary(
         enabled=True,
+        depthOneEnabled=True,
+        extractionMode=extraction_mode,
         maxDetailPages=int(request.max_detail_pages),
+        detailCandidatesFound=len(candidates or []),
     )
 
     if effective_max_detail_pages < int(request.max_detail_pages):
@@ -6626,74 +6971,51 @@ async def run_capped_detail_extraction(
             f"Detail extraction capped to {effective_max_detail_pages} model calls by max_model_calls_per_request."
         )
 
-    selected = select_detail_candidates_for_phase2(
-        candidates=candidates,
+    selected_tasks, diagnostics = build_detail_extraction_tasks(
+        candidates,
         max_detail_pages=effective_max_detail_pages,
+        extraction_mode=extraction_mode,
     )
 
-    ready_count = len([
-        c for c in candidates
-        if candidate_is_ready_for_detail_extraction(c)
-    ])
-
+    ready_count = sum(1 for candidate in candidates if candidate_is_ready_for_detail_extraction(candidate))
     summary.readyCandidatesAvailable = ready_count
-    summary.detailPagesSelected = len(selected)
-
-    diagnostics: list[CrawlDetailExtractionDiagnostic] = []
+    summary.detailPagesSelected = len(selected_tasks)
+    summary.detailCandidatesSelected = len(selected_tasks)
+    summary.detailPagesSkipped = sum(1 for task in diagnostics if task.status == "skipped")
+    summary.skipped = summary.detailPagesSkipped
     extracted_programmes: list[ExtractedProgram] = []
+    extracted_catalog_rows: list[CatalogCourseRow] = []
 
-    no_url_candidates = [
-        c for c in candidates
-        if getattr(c, "candidateKind", "") in {"programme_detail", "programme_record_api"}
-        and not (getattr(c, "resolvedUrl", "") or getattr(c, "url", ""))
-    ]
-    remaining_diagnostic_slots = max(0, effective_max_detail_pages - len(selected))
-
-    for candidate in no_url_candidates[:remaining_diagnostic_slots]:
-        diagnostics.append(CrawlDetailExtractionDiagnostic(
-            candidateName=candidate.name or "",
-            candidateUrl=candidate.url or "",
-            resolvedUrl=candidate.resolvedUrl or "",
-            source=candidate.source or "",
-            candidateKind=candidate.candidateKind or "",
-            routeKind=candidate.routeKind or "",
-            status="skipped_no_url",
-            warnings=["Candidate has no URL/resolvedUrl to render."],
-        ))
-        summary.skipped += 1
-
-    if selected and not OPENROUTER_API_KEY:
+    if selected_tasks and not OPENROUTER_API_KEY:
         warnings.append("OPENROUTER_API_KEY is not configured; Phase 2 detail model calls will fail.")
 
-    for idx, candidate in enumerate(selected):
-        candidate_url = candidate.url or ""
-        resolved_url = candidate.resolvedUrl or candidate.url or ""
-
-        diag = CrawlDetailExtractionDiagnostic(
-            candidateName=candidate.name or "",
-            candidateUrl=candidate_url,
-            resolvedUrl=resolved_url,
-            source=candidate.source or "",
-            candidateKind=candidate.candidateKind or "",
-            routeKind=candidate.routeKind or "",
-        )
+    for idx, (candidate, diag) in enumerate(selected_tasks):
+        resolved_url = diag.resolvedUrl
 
         if runtime and runtime.detail_budget_exhausted():
-            diag.status = "skipped_runtime_budget"
+            diag.status = "skipped"
+            diag.statusDetail = "skipped_runtime_budget"
+            diag.skipReason = "detail extraction runtime budget exhausted"
             diag.warnings.append("Skipped because detail extraction runtime budget was exhausted.")
-            diagnostics.append(diag)
             summary.skipped += 1
+            summary.detailPagesSkipped += 1
             summary.modelCallsSkippedBudget += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted."
             continue
 
         if not resolved_url:
-            diag.status = "skipped_no_url"
+            diag.status = "skipped"
+            diag.statusDetail = "skipped_no_url"
+            diag.skipReason = "candidate has no detail URL"
             diag.warnings.append("Candidate has no URL/resolvedUrl to render.")
-            diagnostics.append(diag)
             summary.skipped += 1
+            summary.detailPagesSkipped += 1
             continue
+
+        diag.status = "running"
+        summary.attempted += 1
+        summary.detailPagesVisited += 1
 
         try:
             render_coro = render_programme_detail_page_for_markdown(
@@ -6709,24 +7031,26 @@ async def run_capped_detail_extraction(
             else:
                 html, http_status, render_ms, page_warnings = await render_coro
         except asyncio.TimeoutError:
-            diag.status = "stopped_runtime_budget"
-            diag.error = "Detail render stopped because runtime budget was exhausted."
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "stopped_runtime_budget"
+            diag.error = diag.errorMessage = "Detail render stopped because runtime budget was exhausted."
             summary.failed += 1
+            summary.detailPagesFailed += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted during render."
-            if request.detail_delay_ms and idx < len(selected) - 1:
+            if request.detail_delay_ms and idx < len(selected_tasks) - 1:
                 try:
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
                 except Exception:
                     pass
             continue
         except Exception as e:
-            diag.status = "render_failed"
-            diag.error = str(e)[:500]
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "render_failed"
+            diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
-            if request.detail_delay_ms and idx < len(selected) - 1:
+            summary.detailPagesFailed += 1
+            if request.detail_delay_ms and idx < len(selected_tasks) - 1:
                 try:
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
                 except Exception:
@@ -6735,48 +7059,60 @@ async def run_capped_detail_extraction(
 
         diag.httpStatus = http_status
         diag.renderTimeMs = render_ms
+        diag.sourceUsed = "rendered"
         diag.warnings.extend(page_warnings)
 
-        summary.attempted += 1
         summary.totalDetailRenderTimeMs += render_ms
 
         if not html or len(html) < 100:
-            diag.status = "render_failed"
-            diag.error = "Rendered HTML was empty or too short."
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "render_failed"
+            diag.error = diag.errorMessage = "Rendered HTML was empty or too short."
             summary.failed += 1
+            summary.detailPagesFailed += 1
             continue
 
         try:
-            markdown = build_detail_markdown_from_html(
+            markdown, markdown_diagnostics = build_detail_markdown_with_diagnostics(
                 html=html,
                 url=resolved_url,
             )
         except Exception as e:
-            diag.status = "markdown_failed"
-            diag.error = str(e)[:500]
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "markdown_failed"
+            diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
+            summary.detailPagesFailed += 1
             continue
 
-        diag.markdownChars = len(markdown or "")
-        summary.totalMarkdownChars += diag.markdownChars
+        diag.markdownCharsBeforeCompaction = int(
+            markdown_diagnostics.get("markdownCharsBeforeCompaction", 0)
+        )
+        diag.markdownCharsAfterCompaction = int(
+            markdown_diagnostics.get("markdownCharsAfterCompaction", len(markdown or ""))
+        )
+        diag.markdownChars = diag.markdownCharsAfterCompaction
+        diag.sourceUsed = str(markdown_diagnostics.get("sourceUsed") or "rendered")
+        summary.totalMarkdownChars += diag.markdownCharsAfterCompaction
 
         if getattr(request, "include_detail_markdown_debug", False):
             diag.markdownPreview = (markdown or "")[:2500]
 
         if not markdown or len(markdown) < 100:
-            diag.status = "markdown_failed"
-            diag.error = "Detail markdown was empty or too short."
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "markdown_failed"
+            diag.error = diag.errorMessage = "Detail markdown was empty or too short."
             summary.failed += 1
+            summary.detailPagesFailed += 1
             continue
 
         if runtime and runtime.detail_budget_exhausted():
-            diag.status = "skipped_runtime_budget"
+            diag.status = "skipped"
+            diag.statusDetail = "skipped_runtime_budget"
+            diag.skipReason = "detail runtime budget exhausted after compaction"
             diag.warnings.append("Skipped model call because detail runtime budget was exhausted after rendering/markdown.")
-            diagnostics.append(diag)
             summary.skipped += 1
+            summary.detailPagesSkipped += 1
             summary.modelCallsSkippedBudget += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted after rendering/markdown."
@@ -6784,79 +7120,99 @@ async def run_capped_detail_extraction(
 
         try:
             summary.modelCallsAttempted += 1
-            extraction_coro = extract_single_programme_from_detail_markdown(
-                markdown=markdown,
-                url=resolved_url,
-                candidate=candidate,
-                request=request,
-                warnings=warnings,
-            )
+            if extraction_mode == "catalog":
+                extraction_coro = extract_single_catalog_row_from_detail_markdown(
+                    markdown=markdown,
+                    url=resolved_url,
+                    candidate=candidate,
+                )
+            else:
+                extraction_coro = extract_single_programme_from_detail_markdown(
+                    markdown=markdown,
+                    url=resolved_url,
+                    candidate=candidate,
+                    request=request,
+                    warnings=warnings,
+                )
             if runtime:
-                programmes, model_used, extraction_warnings = await asyncio.wait_for(
+                records, model_used, extraction_warnings = await asyncio.wait_for(
                     extraction_coro,
                     timeout=runtime_stage_timeout_seconds(runtime, "detail"),
                 )
             else:
-                programmes, model_used, extraction_warnings = await extraction_coro
+                records, model_used, extraction_warnings = await extraction_coro
         except asyncio.TimeoutError:
-            diag.status = "stopped_runtime_budget"
-            diag.error = "Model extraction stopped because runtime budget was exhausted."
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "stopped_runtime_budget"
+            diag.error = diag.errorMessage = "Model extraction stopped because runtime budget was exhausted."
             summary.failed += 1
+            summary.detailPagesFailed += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted during model extraction."
             continue
         except ValueError as e:
             error_text = str(e)
             if "OPENROUTER_API_KEY" in error_text or "OpenRouter" in error_text or "Model returned" in error_text:
-                diag.status = "model_failed"
+                diag.statusDetail = "model_failed"
             else:
-                diag.status = "parse_failed"
-            diag.error = str(e)[:500]
-            diagnostics.append(diag)
+                diag.statusDetail = "parse_failed"
+            diag.status = "failed"
+            diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
+            summary.detailPagesFailed += 1
             continue
         except Exception as e:
-            diag.status = "model_failed"
-            diag.error = str(e)[:500]
-            diagnostics.append(diag)
+            diag.status = "failed"
+            diag.statusDetail = "model_failed"
+            diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
+            summary.detailPagesFailed += 1
             continue
 
         diag.modelUsed = model_used
         diag.warnings.extend(extraction_warnings or [])
-        diag.extractedProgrammeCount = len(programmes or [])
+        diag.extractedProgrammeCount = len(records or [])
 
-        if programmes:
-            for program in programmes[:1]:
-                try:
-                    if hasattr(program, "url") and not getattr(program, "url", ""):
-                        setattr(program, "url", resolved_url)
-                except Exception:
-                    pass
+        if records:
+            if extraction_mode == "catalog":
+                detail_row = records[0]
+                merged_row = merge_catalog_row(
+                    catalog_row_from_candidate(candidate),
+                    detail_row,
+                    source_url=resolved_url,
+                )
+                extracted_catalog_rows.append(merged_row)
+                diag.extractedProgrammeName = merged_row.courseName
+                diag.parsedResult = merged_row.model_dump()
+            else:
+                detail_programme = records[0]
+                merged_programme = merge_audit_programme(
+                    audit_programme_from_candidate(candidate),
+                    detail_programme,
+                    source_url=resolved_url,
+                )
+                extracted_programmes.append(merged_programme)
+                diag.extractedProgrammeName = merged_programme.name
+                diag.parsedResult = merged_programme.model_dump()
 
-                extracted_programmes.append(program)
-
-                try:
-                    diag.extractedProgrammeName = getattr(program, "name", "") or ""
-                except Exception:
-                    diag.extractedProgrammeName = ""
-
-            diag.status = "extracted"
+            diag.status = "succeeded"
+            diag.statusDetail = "extracted"
             summary.extracted += 1
+            summary.detailPagesSucceeded += 1
         else:
-            diag.status = "no_programme_found"
+            diag.status = "failed"
+            diag.statusDetail = "no_programme_found"
+            diag.error = diag.errorMessage = "No programme record was parsed from the detail page."
             summary.failed += 1
+            summary.detailPagesFailed += 1
 
-        diagnostics.append(diag)
-
-        if request.detail_delay_ms and idx < len(selected) - 1:
+        if request.detail_delay_ms and idx < len(selected_tasks) - 1:
             try:
                 await asyncio.sleep(int(request.detail_delay_ms) / 1000)
             except Exception:
                 pass
 
-    return extracted_programmes, summary, diagnostics
+    return extracted_programmes, extracted_catalog_rows, summary, diagnostics
 
 
 def is_probable_homepage_url(url: str) -> bool:
@@ -10409,6 +10765,164 @@ async def extract(request: ExtractRequest):
             detail=warning + " Run /extract with debug=true to inspect the markdown.",
         )
 
+    if request.extract_details:
+        base_programmes: list[ExtractedProgram] = []
+        base_catalog_rows: list[CatalogCourseRow] = []
+        base_catalog_debug: dict = {}
+        model_used = OPENROUTER_MODEL
+
+        if OPENROUTER_API_KEY:
+            try:
+                if extraction_mode == "catalog":
+                    (
+                        base_catalog_rows,
+                        model_used,
+                        base_catalog_debug,
+                    ) = await run_catalog_model_extraction(
+                        markdown=markdown,
+                        source_url=url_str,
+                        page_type=page_type,
+                    )
+                else:
+                    (
+                        base_programmes,
+                        model_used,
+                        base_model_warnings,
+                    ) = await run_programme_model_extraction(
+                        markdown=markdown,
+                        source_url=url_str,
+                        page_type=page_type,
+                    )
+                    warnings.extend(base_model_warnings or [])
+            except Exception as exc:
+                warnings.append(
+                    "Seed/listing extraction failed; continuing with independent "
+                    f"detail tasks: {str(exc)[:300]}"
+                )
+        else:
+            warnings.append(
+                "OPENROUTER_API_KEY is not configured; detail tasks will be recorded "
+                "as failed model calls rather than aborting the whole request."
+            )
+
+        depth_response: Optional[CrawlResponse] = None
+        try:
+            depth_response = await crawl(CrawlRequest(
+                url=request.url,
+                password=request.password,
+                debug=True,
+                extractionMode=extraction_mode,
+                discover_sources=True,
+                extract_details=True,
+                max_detail_pages=request.max_detail_pages,
+                max_model_calls_per_request=request.max_detail_pages,
+                include_detail_markdown_debug=request.include_detail_markdown_debug,
+            ))
+        except HTTPException as exc:
+            warnings.append(
+                "Depth-1 discovery/detail processing failed; returning any seed "
+                f"results that succeeded: {str(exc.detail)[:300]}"
+            )
+        except Exception as exc:
+            warnings.append(
+                "Depth-1 discovery/detail processing failed; returning any seed "
+                f"results that succeeded: {str(exc)[:300]}"
+            )
+
+        if depth_response:
+            warnings.extend(depth_response.warnings or [])
+            model_used = depth_response.modelUsed or model_used
+
+        detail_programmes = (
+            list(depth_response.programmes or [])
+            if depth_response and extraction_mode == "audit"
+            else []
+        )
+        detail_catalog_rows = (
+            list(depth_response.catalogRows or [])
+            if depth_response and extraction_mode == "catalog"
+            else []
+        )
+        merged_programmes = merge_audit_programme_collections(
+            base_programmes,
+            detail_programmes,
+        )
+        merged_catalog_rows = merge_catalog_row_collections(
+            base_catalog_rows,
+            detail_catalog_rows,
+        )
+
+        depth_debug = {}
+        if request.debug:
+            depth_summary = (
+                depth_response.debugDetailExtraction.model_dump()
+                if depth_response and depth_response.debugDetailExtraction
+                else {
+                    "enabled": True,
+                    "depthOneEnabled": True,
+                    "extractionMode": extraction_mode,
+                    "maxDetailPages": request.max_detail_pages,
+                    "detailCandidatesFound": 0,
+                    "detailCandidatesSelected": 0,
+                    "detailPagesVisited": 0,
+                    "detailPagesSucceeded": 0,
+                    "detailPagesFailed": 0,
+                    "detailPagesSkipped": 0,
+                }
+            )
+            depth_debug = {
+                "summary": depth_summary,
+                "tasks": [
+                    task.model_dump()
+                    for task in (
+                        depth_response.debugDetailExtractions
+                        if depth_response
+                        else []
+                    )
+                ],
+            }
+            debug_extraction_mode["depthOne"] = depth_debug
+
+        warnings.append(
+            f"Depth-1 detail extraction was explicitly enabled and capped at "
+            f"{request.max_detail_pages} pages."
+        )
+
+        return ExtractResponse(
+            programs=merged_programmes if extraction_mode == "audit" else [],
+            programCount=len(merged_programmes) if extraction_mode == "audit" else 0,
+            extractionMode=extraction_mode,
+            catalogRows=merged_catalog_rows if extraction_mode == "catalog" else [],
+            catalogRowCount=len(merged_catalog_rows) if extraction_mode == "catalog" else 0,
+            markdown=markdown,
+            renderStats=render_data.stats,
+            warnings=warnings,
+            modelUsed=model_used or OPENROUTER_MODEL,
+            source="playwright + capped depth-1 detail extraction",
+            debug=request.debug,
+            pageType=page_type,
+            preparserRan=preparser_ran,
+            markdownCharsBeforePreparser=markdown_chars_before,
+            markdownCharsAfterPreparser=markdown_chars_after,
+            markdownCharsAfterCompaction=markdown_chars_after_compaction,
+            debugMarkdownCompaction=(
+                markdown_compaction_diagnostics if request.debug else {}
+            ),
+            debugPipelineFingerprints=(
+                debug_pipeline_fingerprints if request.debug else {}
+            ),
+            debugExtractionMode=debug_extraction_mode if request.debug else {},
+            debugCatalogExtraction=(
+                {
+                    **base_catalog_debug,
+                    "depthOne": depth_debug,
+                    "mergedRowCount": len(merged_catalog_rows),
+                }
+                if request.debug and extraction_mode == "catalog"
+                else {}
+            ),
+        )
+
     if request.debug:
         return ExtractResponse(
             programs=[],
@@ -10536,7 +11050,11 @@ async def extract(request: ExtractRequest):
     )
 
 
-@app.post("/crawl", response_model=CrawlResponse)
+@app.post(
+    "/crawl",
+    response_model=CrawlResponse,
+    response_model_exclude_unset=True,
+)
 async def crawl(request: CrawlRequest):
     """
     Phase 1 Depth-1 crawl endpoint.
@@ -10552,6 +11070,9 @@ async def crawl(request: CrawlRequest):
     In this phase, request.debug must be true.
     """
     url_str = str(request.url)
+    extraction_mode = normalize_extraction_mode(
+        getattr(request, "extractionMode", "audit")
+    )
 
     require_valid_access_code(
         request.password,
@@ -11089,6 +11610,7 @@ async def crawl(request: CrawlRequest):
         detail_summary = None
         detail_diagnostics: list[CrawlDetailExtractionDiagnostic] = []
         extracted_programmes: list[ExtractedProgram] = []
+        extracted_catalog_rows: list[CatalogCourseRow] = []
 
         if request.extract_details:
             diagnostics.detailExtractionEnabled = True
@@ -11116,14 +11638,23 @@ async def crawl(request: CrawlRequest):
                 )
                 detail_summary = CrawlDetailExtractionSummary(
                     enabled=True,
+                    depthOneEnabled=True,
+                    extractionMode=extraction_mode,
                     maxDetailPages=request.max_detail_pages,
+                    detailCandidatesFound=len(programme_candidates),
                     readyCandidatesAvailable=len(ready_candidates),
                     detailPagesSelected=0,
+                    detailCandidatesSelected=0,
                     stoppedByRuntimeBudget=True,
                     stoppedReason=reason,
                 )
             else:
-                extracted_programmes, detail_summary, detail_diagnostics = await run_capped_detail_extraction(
+                (
+                    extracted_programmes,
+                    extracted_catalog_rows,
+                    detail_summary,
+                    detail_diagnostics,
+                ) = await run_capped_detail_extraction(
                     context=context,
                     candidates=programme_candidates,
                     request=request,
@@ -11141,10 +11672,10 @@ async def crawl(request: CrawlRequest):
                     )
 
             diagnostics.detailPagesSelected = detail_summary.detailPagesSelected
-            diagnostics.detailPagesAttempted = detail_summary.attempted
-            diagnostics.detailPagesExtracted = detail_summary.extracted
-            diagnostics.detailPagesSkipped = detail_summary.skipped
-            diagnostics.detailPagesFailed = detail_summary.failed
+            diagnostics.detailPagesAttempted = detail_summary.detailPagesVisited
+            diagnostics.detailPagesExtracted = detail_summary.detailPagesSucceeded
+            diagnostics.detailPagesSkipped = detail_summary.detailPagesSkipped
+            diagnostics.detailPagesFailed = detail_summary.detailPagesFailed
             diagnostics.detailTotalRenderTimeMs = detail_summary.totalDetailRenderTimeMs
             diagnostics.detailTotalMarkdownChars = detail_summary.totalMarkdownChars
             diagnostics.modelCallsAttempted = detail_summary.modelCallsAttempted
@@ -11359,10 +11890,34 @@ async def crawl(request: CrawlRequest):
                 debug_search_api_replay=response_search_api_replay,
             )
 
+        depth_one_response_fields = {}
+        if request.extract_details:
+            depth_one_response_fields = {
+                "extractionMode": extraction_mode,
+                "catalogRows": (
+                    extracted_catalog_rows
+                    if extraction_mode == "catalog"
+                    else []
+                ),
+                "catalogRowCount": (
+                    len(extracted_catalog_rows)
+                    if extraction_mode == "catalog"
+                    else 0
+                ),
+            }
+
         return CrawlResponse(
             seedUrl=url_str,
-            programmes=extracted_programmes if request.extract_details else [],
-            programmeCount=len(extracted_programmes) if request.extract_details else 0,
+            programmes=(
+                extracted_programmes
+                if request.extract_details and extraction_mode == "audit"
+                else []
+            ),
+            programmeCount=(
+                len(extracted_programmes)
+                if request.extract_details and extraction_mode == "audit"
+                else 0
+            ),
             programmeCandidates=response_programme_candidates,
             discoveredProgrammeCount=len(programme_candidates),
             debugProgrammeCandidateCount=len(programme_candidates),
@@ -11396,6 +11951,7 @@ async def crawl(request: CrawlRequest):
             debugSourcePageCandidates=response_source_page_candidates,
             debugNextSourceCandidates=response_next_source_candidates,
             debugSupportSourceCandidates=response_support_source_candidates,
+            **depth_one_response_fields,
         )
 
     except PlaywrightTimeoutError:

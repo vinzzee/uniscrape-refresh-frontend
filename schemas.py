@@ -76,6 +76,20 @@ class ExtractRequest(BaseModel):
     password: str = ""
     debug: bool = False
     extractionMode: str = "audit"
+    extract_details: bool = Field(
+        default=False,
+        description="If true, discover and extract a capped set of programme detail pages.",
+    )
+    max_detail_pages: int = Field(
+        default=10,
+        ge=1,
+        le=25,
+        description="Maximum number of programme detail pages to visit individually.",
+    )
+    include_detail_markdown_debug: bool = Field(
+        default=False,
+        description="If true, include truncated detail markdown previews in debug diagnostics.",
+    )
 
 class VerifyAccessRequest(BaseModel):
     accessCode: str = ""
@@ -194,6 +208,7 @@ class ExtractResponse(BaseModel):
 class CrawlRequest(BaseModel):
     url: HttpUrl
     password: str = ""
+    extractionMode: str = "audit"
     max_pages: int = Field(
         default=CRAWL_DEFAULT_MAX_PAGES,
         ge=1,
@@ -248,7 +263,7 @@ class CrawlRequest(BaseModel):
         description="If true, run capped Phase 2 detail-page rendering and model extraction for ready programme candidates.",
     )
     max_detail_pages: int = Field(
-        default=5,
+        default=10,
         ge=1,
         le=25,
         description="Maximum number of ready programme detail candidates to render/extract in Phase 2.",
@@ -288,9 +303,9 @@ class CrawlRequest(BaseModel):
         description="Maximum runtime budget for capped Phase 2 detail extraction.",
     )
     max_model_calls_per_request: int = Field(
-        default=3,
+        default=10,
         ge=0,
-        le=10,
+        le=25,
         description="Maximum model calls allowed during one /crawl request.",
     )
     return_partial_on_timeout: bool = Field(
@@ -583,24 +598,44 @@ class CrawlProgrammeCandidateQualitySummary(BaseModel):
     suspiciousUrls: int = 0
     examplesNeedingReview: List[dict] = Field(default_factory=list)
 class CrawlDetailExtractionDiagnostic(BaseModel):
+    taskIndex: int = 0
     candidateName: str = ""
+    candidateLevel: str = ""
     candidateUrl: str = ""
     resolvedUrl: str = ""
+    sourceUrl: str = ""
     source: str = ""
+    sourceUsed: str = ""
     candidateKind: str = ""
     routeKind: str = ""
-    status: str = ""  # extracted | skipped_no_url | skipped_runtime_budget | stopped_runtime_budget | render_failed | markdown_failed | model_failed | parse_failed | no_programme_found
+    extractionMode: str = "audit"
+    selected: bool = False
+    skipReason: str = ""
+    status: str = ""  # pending | running | succeeded | failed | skipped
+    statusDetail: str = ""
     httpStatus: int = 0
     renderTimeMs: int = 0
+    markdownCharsBeforeCompaction: int = 0
+    markdownCharsAfterCompaction: int = 0
     markdownChars: int = 0
     markdownPreview: str = ""
     modelUsed: str = ""
     extractedProgrammeCount: int = 0
     extractedProgrammeName: str = ""
+    parsedResult: dict = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
     error: str = ""
+    errorMessage: str = ""
 class CrawlDetailExtractionSummary(BaseModel):
     enabled: bool = False
+    depthOneEnabled: bool = False
+    extractionMode: str = "audit"
+    detailCandidatesFound: int = 0
+    detailCandidatesSelected: int = 0
+    detailPagesVisited: int = 0
+    detailPagesSucceeded: int = 0
+    detailPagesFailed: int = 0
+    detailPagesSkipped: int = 0
     attempted: int = 0
     extracted: int = 0
     skipped: int = 0
@@ -639,8 +674,11 @@ class CrawlSearchApiReplayDiagnostic(BaseModel):
     reason: str = ""
 class CrawlResponse(BaseModel):
     seedUrl: str = ""
+    extractionMode: str = "audit"
     programmes: List[ExtractedProgram] = Field(default_factory=list)
     programmeCount: int = 0
+    catalogRows: List[CatalogCourseRow] = Field(default_factory=list)
+    catalogRowCount: int = 0
     programmeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
     discoveredProgrammeCount: int = 0
     debugProgrammeCandidateCount: int = 0

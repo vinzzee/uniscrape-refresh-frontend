@@ -1,4 +1,5 @@
 import re
+import html as html_lib
 
 from config import MAX_EXTRACTION_MARKDOWN_CHARS
 from processing.compaction import compact_markdown_for_extraction
@@ -387,8 +388,74 @@ def build_detail_markdown_from_html(html: str, url: str) -> str:
     """
     Convert rendered programme detail page HTML into markdown for model extraction.
     """
+    markdown, _diagnostics = build_detail_markdown_with_diagnostics(html, url)
+    return markdown
+
+
+def detail_text_from_html(html: str, limit: int = 240_000) -> str:
+    """
+    Preserve useful detail-page block structure while removing common chrome/noise.
+
+    This intentionally stays dependency-free. The rendered detail fetcher already
+    prefers the page's main region, and this provides a second conservative cleanup
+    before page-type-aware compaction.
+    """
+    if not html:
+        return ""
+
+    cleaned = str(html)
+    cleaned = re.sub(
+        r"<(script|style|noscript|svg|canvas|template)[^>]*>[\s\S]*?</\1>",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"<(nav|footer)[^>]*>[\s\S]*?</\1>",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"<[^>]+(?:class|id)=[\"'][^\"']*(?:cookie|newsletter|social|share|chat-widget|"
+        r"livechat|breadcrumb|mega-menu|site-nav|site-header|site-footer|related-news|"
+        r"related-events)[^\"']*[\"'][^>]*>[\s\S]*?</[^>]+>",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+
+    for level in range(1, 7):
+        cleaned = re.sub(
+            rf"<h{level}[^>]*>([\s\S]*?)</h{level}>",
+            lambda match: "\n" + ("#" * min(level + 1, 6)) + " " + match.group(1) + "\n",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+
+    cleaned = re.sub(r"<li[^>]*>", "\n- ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"</?(p|div|section|article|main|aside|ul|ol|dl|dt|dd|table|thead|tbody|"
+        r"tfoot|tr|blockquote|details|summary)[^>]*>",
+        "\n",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned[:limit]
+
+
+def build_detail_markdown_with_diagnostics(html: str, url: str) -> tuple[str, dict]:
+    """
+    Build compact detail markdown and expose before/after counts for task diagnostics.
+    """
     markdown = ""
-    text = text_from_html(
+    text = detail_text_from_html(
         html,
         limit=max(MAX_EXTRACTION_MARKDOWN_CHARS * 3, 160_000),
     )
@@ -396,7 +463,9 @@ def build_detail_markdown_from_html(html: str, url: str) -> str:
     try:
         render_response = RenderResponse(
             url=url,
-            html=html or "",
+            # The structured detail text above is already derived from this HTML.
+            # Avoid appending a second collapsed copy of the same page content.
+            html="",
             text=text,
             links=[],
             programLinks=[],
@@ -438,9 +507,16 @@ def build_detail_markdown_from_html(html: str, url: str) -> str:
         markdown = markdown_before_preparser
 
     markdown = (markdown or "").strip()
-    markdown, _compaction_diagnostics = compact_markdown_for_extraction(
+    markdown_before_compaction = markdown
+    markdown, compaction_diagnostics = compact_markdown_for_extraction(
         markdown,
         max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
     )
 
-    return markdown
+    return markdown, {
+        "pageType": page_type,
+        "sourceUsed": "rendered",
+        "markdownCharsBeforeCompaction": len(markdown_before_compaction),
+        "markdownCharsAfterCompaction": len(markdown),
+        "compaction": compaction_diagnostics,
+    }
