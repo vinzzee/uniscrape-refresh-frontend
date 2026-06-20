@@ -99,6 +99,9 @@ from processing.compaction import (
     score_markdown_compaction_section,
     trim_markdown_section_for_budget,
     compact_markdown_for_extraction,
+    compact_detail_markdown_for_extraction,
+    detect_programme_description_section,
+    build_preserved_description_markdown,
 )
 from processing.page_type import (
     _normalise_url_path,
@@ -119,6 +122,7 @@ from parsers.audit_parser import (
     recover_programme_objects_from_jsonish_text,
     extracted_program_field_names,
     validate_extracted_programs,
+    enforce_verbatim_programme_descriptions,
 )
 from schemas import (
     RenderRequest,
@@ -1855,33 +1859,21 @@ Use "English" only if English-medium teaching is explicitly stated or clearly im
 Otherwise use "".
 
 "description"
-Extract only the official programme-specific description.
+Extract the official programme-specific description verbatim from the website.
 
-Include content about:
-- what the programme covers,
-- academic focus,
-- learning outcomes,
-- curriculum overview,
-- skills developed,
-- career outcomes,
-- specialisations,
-- course structure overview,
-- research focus,
-- professional focus.
-
-Exclude:
-- navigation text,
-- footer text,
-- social media text,
-- cookie notices,
-- generic university slogans,
-- generic admissions advice,
-- unrelated portfolio advice,
-- "apply now" calls to action,
-- contact details,
-- addresses,
-- privacy/legal text,
-- unrelated page sections.
+- Do not summarize, paraphrase, rewrite, shorten, or merge source sections.
+- Preserve the source wording, paragraph/list structure, and original order.
+- Prefer, in order: Overview, Course overview, Programme overview, About this
+  course, About the course, Course description, Programme description,
+  Introduction, or the first meaningful course-specific intro block near the
+  programme title.
+- If the content contains "Preserved Programme Overview / Description", copy
+  only the wording between the VERBATIM PROGRAMME DESCRIPTION markers.
+- Do not use module lists, fees, entry requirements, careers, assessment,
+  application instructions, or generic university marketing when an actual
+  overview/about/description block exists.
+- Do not combine unrelated sections into a newly written description.
+- If no clear programme description or course-specific intro exists, use "".
 
 Format description using only simple HTML:
 - Use <p>...</p> for paragraphs.
@@ -1891,7 +1883,7 @@ Format description using only simple HTML:
 - Do not use any other HTML tags.
 - Do not add markdown.
 - Do not leave unclosed HTML tags.
-- If no genuine programme-specific description is present, use "".
+- The HTML formatting may change, but the source wording must not.
 
 "intake_dates"
 Extract all start dates, intake months, start months, semesters, or entry points stated. Examples: "January / May / September", "September 2026", "Fall / Spring", "Semester 1 / Semester 2".
@@ -2080,7 +2072,13 @@ EXTRACTION RULES:
 - If scope is ambiguous, use "" rather than guessing.
 - If a field is not explicitly stated, return "".
 - Return every genuine academic programme found in the provided content. Do not arbitrarily truncate the programme list. If the content contains 9 genuine programme links, return 9 programme objects. If it contains 40 genuine programme cards, return 40 programme objects. Only skip duplicated or non-academic items such as navigation links, events, staff pages, blog posts, social media links, or generic admissions pages.
-- For the "description" field, use only programme-specific academic description text. Do not use generic university marketing text, navigation text, footer text, or social/promotional text as the description. Exclude phrases and sections such as "Follow us on Instagram", "Find us on Facebook", "Connect with us on LinkedIn", "Apply now", "Contact admissions", "Why study with us", "Explore our campus", "Join our community", cookie notices, privacy text, and generic slogans unless the text clearly describes the exact programme being extracted.
+- For the "description" field, extract source wording verbatim. Never summarize,
+  paraphrase, rewrite, shorten, or merge unrelated sections. Use only the
+  programme overview/about/description/introduction block or the first
+  meaningful course-specific intro near the title. Do not use generic
+  university marketing, navigation, footer, social/promotional text, module
+  lists, fees, entry requirements, careers, assessment, or application
+  instructions when a genuine overview exists.
 
 FINAL RESPONSE REQUIREMENT:
 Return a valid JSON array only.
@@ -2503,6 +2501,16 @@ async def run_programme_model_extraction(
         raw_programs,
         max_programmes=max_programmes,
     )
+    programmes, rejected_descriptions = enforce_verbatim_programme_descriptions(
+        programmes,
+        markdown,
+        page_type=page_type,
+    )
+    if rejected_descriptions:
+        extraction_warnings.append(
+            f"Removed {rejected_descriptions} audit description(s) because the wording "
+            "was not a verbatim extract from the supplied website content."
+        )
 
     return programmes, OPENROUTER_MODEL, extraction_warnings
 
@@ -6979,6 +6987,8 @@ You are extracting structured programme data from ONE programme detail page.
 Important:
 - This markdown should represent a single programme page.
 - Extract only the main programme represented by this page.
+- For description, extract the preserved programme overview verbatim. Do not
+  summarize, paraphrase, rewrite, shorten, or merge it with other sections.
 - Do not invent data.
 - If a field is not present, use an empty string, empty list, or null according to the existing schema.
 - Prefer international applicant information where available.
@@ -8135,10 +8145,17 @@ async def run_capped_detail_extraction(
             continue
 
         try:
-            markdown, markdown_diagnostics = build_detail_markdown_with_diagnostics(
-                html=html,
-                url=resolved_url,
-            )
+            try:
+                markdown, markdown_diagnostics = build_detail_markdown_with_diagnostics(
+                    html=html,
+                    url=resolved_url,
+                    preserve_description=extraction_mode == "audit",
+                )
+            except TypeError:
+                markdown, markdown_diagnostics = build_detail_markdown_with_diagnostics(
+                    html=html,
+                    url=resolved_url,
+                )
         except Exception as e:
             diag.status = "failed"
             diag.statusDetail = "markdown_failed"
@@ -8164,6 +8181,27 @@ async def run_capped_detail_extraction(
         )
         diag.markdownCompactionElapsedMs = int(
             markdown_diagnostics.get("markdownCompactionElapsedMs", 0)
+        )
+        compaction_diagnostics = dict(
+            markdown_diagnostics.get("compaction") or {}
+        )
+        for field_name in [
+            "descriptionSectionDetected",
+            "descriptionPreserved",
+            "descriptionFallbackUsed",
+        ]:
+            setattr(diag, field_name, bool(compaction_diagnostics.get(field_name, False)))
+        diag.descriptionSectionHeading = str(
+            compaction_diagnostics.get("descriptionSectionHeading") or ""
+        )
+        diag.descriptionSectionCharsBefore = int(
+            compaction_diagnostics.get("descriptionSectionCharsBefore", 0) or 0
+        )
+        diag.descriptionSectionCharsAfter = int(
+            compaction_diagnostics.get("descriptionSectionCharsAfter", 0) or 0
+        )
+        diag.descriptionDroppedReason = str(
+            compaction_diagnostics.get("descriptionDroppedReason") or ""
         )
         summary.totalMarkdownChars += diag.markdownCharsAfterCompaction
 
@@ -11887,10 +11925,32 @@ async def extract(request: ExtractRequest):
     markdown_chars_before = len(markdown_before_preparser or "")
     markdown_chars_after = len(markdown or "")
     preparsed_markdown = markdown
-    markdown, markdown_compaction_diagnostics = compact_markdown_for_extraction(
-        markdown,
-        max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
-    )
+    if extraction_mode == "audit" and page_type == "detail" and rendered_html:
+        structured_detail_text = detail_text_from_html(
+            rendered_html,
+            limit=max(MAX_EXTRACTION_MARKDOWN_CHARS * 3, 160_000),
+        )
+        description_detection = detect_programme_description_section(
+            structured_detail_text
+        )
+        preserved_description = build_preserved_description_markdown(
+            description_detection.get("body", "")
+        )
+        if preserved_description:
+            markdown = f"{preserved_description}\n\n{markdown}".strip()
+    if extraction_mode == "audit" and page_type == "detail":
+        markdown, markdown_compaction_diagnostics = (
+            compact_detail_markdown_for_extraction(
+                markdown,
+                max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
+                preserve_description=True,
+            )
+        )
+    else:
+        markdown, markdown_compaction_diagnostics = compact_markdown_for_extraction(
+            markdown,
+            max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
+        )
     markdown_chars_after_compaction = len(markdown or "")
     model_prompt_hash = ""
     if request.debug:

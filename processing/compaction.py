@@ -1,3 +1,4 @@
+import html as html_lib
 import re
 
 from config import MAX_EXTRACTION_MARKDOWN_CHARS
@@ -89,6 +90,350 @@ MARKDOWN_COMPACTION_DEGREE_RE = re.compile(
     re.IGNORECASE,
 )
 
+VERBATIM_DESCRIPTION_HEADING = "Preserved Programme Overview / Description"
+VERBATIM_DESCRIPTION_BEGIN = "<!-- BEGIN VERBATIM PROGRAMME DESCRIPTION -->"
+VERBATIM_DESCRIPTION_END = "<!-- END VERBATIM PROGRAMME DESCRIPTION -->"
+
+DESCRIPTION_PREFERRED_HEADINGS = [
+    "overview",
+    "course overview",
+    "programme overview",
+    "program overview",
+    "about this course",
+    "about the course",
+    "about this programme",
+    "about this program",
+    "course description",
+    "programme description",
+    "program description",
+    "introduction",
+]
+
+DESCRIPTION_BLOCKED_HEADINGS = [
+    "modules",
+    "module",
+    "fees",
+    "fees and funding",
+    "tuition fees",
+    "entry requirements",
+    "admission requirements",
+    "admissions",
+    "careers",
+    "career opportunities",
+    "assessment",
+    "how to apply",
+    "application",
+    "scholarships",
+    "funding",
+    "student support",
+    "accommodation",
+    "student life",
+    "related courses",
+    "events",
+    "news",
+]
+
+DESCRIPTION_FALLBACK_PHRASE_RE = re.compile(
+    r"\b(on this course|this course|this programme|this program|you will learn|"
+    r"you['’]ll learn|develop your|designed to|gain\b|explore\b|study\b)",
+    re.IGNORECASE,
+)
+
+
+def normalize_description_heading(value: str) -> str:
+    text = re.sub(r"^#{1,6}\s+", "", str(value or "").strip())
+    text = re.sub(r"[^a-z0-9\s]+", " ", text.lower())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def markdown_section_body(text: str) -> str:
+    lines = str(text or "").splitlines()
+    if lines and re.match(r"^#{1,6}\s+", lines[0].strip()):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def _description_body_is_meaningful(
+    body: str,
+    *,
+    min_chars: int = 80,
+    min_words: int = 15,
+) -> bool:
+    visible = re.sub(r"<!--.*?-->", " ", str(body or ""), flags=re.DOTALL)
+    visible = re.sub(r"\[[^\]]+\]\([^)]+\)", " text ", visible)
+    visible = re.sub(r"^[#>*+\-\d.\s]+", "", visible, flags=re.MULTILINE)
+    words = re.findall(r"\b[\w'’\-]+\b", visible, flags=re.UNICODE)
+    return len(visible.strip()) >= min_chars and len(words) >= min_words
+
+
+def _fallback_intro_body(body: str) -> str:
+    """
+    Keep the first source-order prose cluster and skip compact key-fact rows.
+    """
+    selected: list[str] = []
+    for block in markdown_blocks_for_compaction(body):
+        stripped = block.strip()
+        if not stripped:
+            continue
+        if re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", stripped):
+            continue
+        if re.match(
+            r"^\s*(duration|location|campus|start date|intake|study mode|"
+            r"fees?|tuition|entry requirements|apply)\s*:",
+            stripped,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        if len(re.findall(r"\b[\w'’\-]+\b", stripped, flags=re.UNICODE)) < 8:
+            continue
+        selected.append(stripped)
+        if len(selected) >= 5:
+            break
+    return "\n\n".join(selected).strip()
+
+
+def detect_programme_description_section(markdown: str) -> dict:
+    """
+    Select one source-authored programme overview without generating new prose.
+    """
+    sections = split_markdown_into_compaction_sections(markdown)
+    diagnostics = {
+        "descriptionSectionDetected": False,
+        "descriptionSectionHeading": "",
+        "descriptionSectionCharsBefore": 0,
+        "descriptionFallbackUsed": False,
+        "descriptionDroppedReason": "",
+        "sectionIndex": -1,
+        "body": "",
+    }
+    existing_preserved_body = extract_preserved_description_markdown(markdown)
+    if existing_preserved_body:
+        existing_section = next(
+            (
+                section for section in sections
+                if VERBATIM_DESCRIPTION_BEGIN in (section.get("text") or "")
+            ),
+            {},
+        )
+        diagnostics.update({
+            "descriptionSectionDetected": True,
+            "descriptionSectionHeading": VERBATIM_DESCRIPTION_HEADING,
+            "descriptionSectionCharsBefore": len(existing_preserved_body),
+            "sectionIndex": int(existing_section.get("index", -1)),
+            "body": existing_preserved_body,
+        })
+        return diagnostics
+
+    preferred_rank = {
+        heading: index for index, heading in enumerate(DESCRIPTION_PREFERRED_HEADINGS)
+    }
+    explicit_candidates: list[tuple[int, int, dict, str]] = []
+    for section in sections:
+        heading = normalize_description_heading(section.get("title", ""))
+        if heading not in preferred_rank:
+            continue
+        body = markdown_section_body(section.get("text", ""))
+        if not _description_body_is_meaningful(
+            body,
+            min_chars=40,
+            min_words=7,
+        ):
+            continue
+        explicit_candidates.append(
+            (
+                preferred_rank[heading],
+                int(section.get("index", 0)),
+                section,
+                body,
+            )
+        )
+
+    if explicit_candidates:
+        _rank, _index, section, body = sorted(explicit_candidates)[0]
+        diagnostics.update({
+            "descriptionSectionDetected": True,
+            "descriptionSectionHeading": str(section.get("title") or "").strip(),
+            "descriptionSectionCharsBefore": len(body),
+            "sectionIndex": int(section.get("index", -1)),
+            "body": body,
+        })
+        return diagnostics
+
+    for section in sections[:12]:
+        heading = normalize_description_heading(section.get("title", ""))
+        if not heading or heading in {
+            "university program data",
+            "primary rendered page content",
+            "primary rendered html text",
+        }:
+            continue
+        if any(
+            heading == blocked or heading.startswith(f"{blocked} ")
+            for blocked in DESCRIPTION_BLOCKED_HEADINGS
+        ):
+            continue
+
+        body = _fallback_intro_body(markdown_section_body(section.get("text", "")))
+        if not _description_body_is_meaningful(
+            body,
+            min_chars=60,
+            min_words=10,
+        ):
+            continue
+
+        title_looks_programme_specific = bool(
+            MARKDOWN_COMPACTION_DEGREE_RE.search(section.get("title", ""))
+        )
+        if not title_looks_programme_specific and not DESCRIPTION_FALLBACK_PHRASE_RE.search(body):
+            continue
+
+        diagnostics.update({
+            "descriptionSectionDetected": True,
+            "descriptionSectionHeading": str(section.get("title") or "").strip(),
+            "descriptionSectionCharsBefore": len(body),
+            "descriptionFallbackUsed": True,
+            "sectionIndex": int(section.get("index", -1)),
+            "body": body,
+        })
+        return diagnostics
+
+    diagnostics["descriptionDroppedReason"] = (
+        "no clear programme overview/about/description or course-specific intro block found"
+    )
+    return diagnostics
+
+
+def build_preserved_description_markdown(body: str) -> str:
+    source_body = str(body or "").strip()
+    if not source_body:
+        return ""
+    return (
+        f"## {VERBATIM_DESCRIPTION_HEADING}\n\n"
+        f"{VERBATIM_DESCRIPTION_BEGIN}\n\n"
+        f"{source_body}\n\n"
+        f"{VERBATIM_DESCRIPTION_END}"
+    )
+
+
+def extract_preserved_description_markdown(markdown: str) -> str:
+    text = str(markdown or "")
+    start = text.find(VERBATIM_DESCRIPTION_BEGIN)
+    if start < 0:
+        return ""
+    start += len(VERBATIM_DESCRIPTION_BEGIN)
+    end = text.find(VERBATIM_DESCRIPTION_END, start)
+    if end < 0:
+        return ""
+    return text[start:end].strip()
+
+
+def _markdown_inline_to_source_text(value: str) -> str:
+    text = str(value or "")
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text)
+    text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", text)
+    text = re.sub(r"(?<!_)_([^_]+)_(?!_)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return " ".join(html_lib.unescape(text).split()).strip()
+
+
+def description_markdown_to_simple_html(markdown: str) -> str:
+    """
+    Convert source markdown structure to the audit parser's existing simple HTML.
+    No source wording is generated, summarized, or paraphrased.
+    """
+    output: list[str] = []
+    blocks = markdown_blocks_for_compaction(markdown)
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+
+        unordered = [
+            re.sub(r"^\s*[-*+]\s+", "", line).strip()
+            for line in lines
+            if re.match(r"^\s*[-*+]\s+", line)
+        ]
+        if unordered and len(unordered) == len(lines):
+            items = "".join(
+                f"<li>{html_lib.escape(_markdown_inline_to_source_text(item))}</li>"
+                for item in unordered
+                if _markdown_inline_to_source_text(item)
+            )
+            if items:
+                output.append(f"<ul>{items}</ul>")
+            continue
+
+        ordered = [
+            re.sub(r"^\s*\d+[.)]\s+", "", line).strip()
+            for line in lines
+            if re.match(r"^\s*\d+[.)]\s+", line)
+        ]
+        if ordered and len(ordered) == len(lines):
+            items = "".join(
+                f"<li>{html_lib.escape(_markdown_inline_to_source_text(item))}</li>"
+                for item in ordered
+                if _markdown_inline_to_source_text(item)
+            )
+            if items:
+                output.append(f"<ol>{items}</ol>")
+            continue
+
+        paragraph = _markdown_inline_to_source_text(
+            " ".join(re.sub(r"^>\s*", "", line) for line in lines)
+        )
+        if paragraph:
+            output.append(f"<p>{html_lib.escape(paragraph)}</p>")
+
+    return "\n".join(output)
+
+
+def extract_preserved_description_html(markdown: str) -> str:
+    return description_markdown_to_simple_html(
+        extract_preserved_description_markdown(markdown)
+    )
+
+
+def _trim_preserved_description_section(text: str, budget: int) -> tuple[str, bool]:
+    if len(text) <= budget:
+        return text, False
+
+    body = extract_preserved_description_markdown(text)
+    if not body:
+        return text[:budget].rstrip(), True
+
+    prefix = (
+        f"## {VERBATIM_DESCRIPTION_HEADING}\n\n"
+        f"{VERBATIM_DESCRIPTION_BEGIN}\n\n"
+    )
+    truncation_marker = (
+        "\n\n<!-- Description truncated only because of the extraction character budget. -->"
+    )
+    suffix = f"\n\n{VERBATIM_DESCRIPTION_END}"
+    available = budget - len(prefix) - len(truncation_marker) - len(suffix)
+    if available <= 0:
+        return "", True
+
+    selected: list[str] = []
+    used = 0
+    for block in markdown_blocks_for_compaction(body):
+        addition = len(block) + (2 if selected else 0)
+        if used + addition <= available:
+            selected.append(block)
+            used += addition
+            continue
+        if not selected:
+            selected.append(block[:available].rstrip())
+        break
+
+    trimmed_body = "\n\n".join(selected).strip()
+    return (
+        prefix + trimmed_body + truncation_marker + suffix
+    ).strip(), True
+
+
 def normalize_markdown_section_for_dedupe(text: str) -> str:
     cleaned = str(text or "").lower()
     cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.DOTALL)
@@ -158,6 +503,8 @@ def markdown_blocks_for_compaction(text: str) -> list[str]:
 
 def split_oversized_markdown_section(section: dict, max_section_chars: int = 12000) -> list[dict]:
     text = section.get("text", "") or ""
+    if VERBATIM_DESCRIPTION_BEGIN in text:
+        return [section]
     if len(text) <= max_section_chars:
         return [section]
 
@@ -252,6 +599,10 @@ def score_markdown_compaction_section(text: str, title: str = "", index: int = 0
     score = 0
     hints: list[str] = []
 
+    if VERBATIM_DESCRIPTION_BEGIN.lower() in blob:
+        score += 200
+        hints.append("verbatim programme description")
+
     for phrase, weight, hint in MARKDOWN_COMPACTION_POSITIVE_SIGNALS:
         if phrase in blob:
             score += weight
@@ -295,6 +646,8 @@ def trim_markdown_section_for_budget(section: dict, budget: int) -> tuple[str, b
     text = section.get("text", "") or ""
     if len(text) <= budget:
         return text, False
+    if VERBATIM_DESCRIPTION_BEGIN in text:
+        return _trim_preserved_description_section(text, budget)
 
     title = section.get("title") or extract_markdown_section_title(text)
     marker = "<!-- Section trimmed for extraction budget -->\n"
@@ -436,6 +789,8 @@ def compact_markdown_for_extraction(markdown: str, max_chars: int = MAX_EXTRACTI
     for section in enriched:
         required = section["index"] == 0
         title_l = (section.get("title") or "").lower()
+        if VERBATIM_DESCRIPTION_BEGIN in (section.get("text") or ""):
+            required = True
         if section["index"] <= 1 and any(x in title_l for x in ["university program data", "primary rendered page content"]):
             required = True
         section["required"] = required
@@ -532,6 +887,7 @@ def compact_markdown_for_extraction(markdown: str, max_chars: int = MAX_EXTRACTI
 def compact_detail_markdown_for_extraction(
     markdown: str,
     max_chars: int = 12000,
+    preserve_description: bool = False,
 ) -> tuple[str, dict]:
     """
     Detail-page compaction that runs even below the global extraction ceiling.
@@ -543,6 +899,15 @@ def compact_detail_markdown_for_extraction(
     raw = str(markdown or "")
     target = max(2000, min(int(max_chars or 12000), MAX_EXTRACTION_MARKDOWN_CHARS))
     sections = split_markdown_into_compaction_sections(raw)
+    description_diagnostics = detect_programme_description_section(raw) if preserve_description else {
+        "descriptionSectionDetected": False,
+        "descriptionSectionHeading": "",
+        "descriptionSectionCharsBefore": 0,
+        "descriptionFallbackUsed": False,
+        "descriptionDroppedReason": "description preservation not requested",
+        "sectionIndex": -1,
+        "body": "",
+    }
     kept: list[dict] = []
     dropped: list[dict] = []
     seen: set[str] = set()
@@ -607,6 +972,15 @@ def compact_detail_markdown_for_extraction(
 
         enriched = dict(section)
         enriched.update({"score": score, "reasonHints": hints})
+        if (
+            preserve_description
+            and description_diagnostics.get("descriptionSectionDetected")
+            and not description_diagnostics.get("descriptionFallbackUsed")
+            and int(section.get("index", -1))
+            == int(description_diagnostics.get("sectionIndex", -2))
+            and VERBATIM_DESCRIPTION_BEGIN not in text
+        ):
+            continue
         if drop_reason:
             enriched["dropReason"] = drop_reason
             dropped.append(enriched)
@@ -616,11 +990,17 @@ def compact_detail_markdown_for_extraction(
     filtered = "\n\n".join(section.get("text", "") for section in kept).strip()
     if not filtered:
         filtered = raw
+    preserved_description = build_preserved_description_markdown(
+        description_diagnostics.get("body", "")
+    )
+    if preserved_description and VERBATIM_DESCRIPTION_BEGIN not in filtered:
+        filtered = f"{preserved_description}\n\n{filtered}".strip()
 
     compacted, budget_diagnostics = compact_markdown_for_extraction(
         filtered,
         max_chars=target,
     )
+    preserved_after = extract_preserved_description_markdown(compacted)
     diagnostics = dict(budget_diagnostics)
     diagnostics.update({
         "detailFocused": True,
@@ -635,5 +1015,25 @@ def compact_detail_markdown_for_extraction(
             for reason in sorted({item.get("dropReason") for item in dropped if item.get("dropReason")})
         },
         "wasCompacted": len(compacted) < len(raw),
+        "descriptionSectionDetected": bool(
+            description_diagnostics.get("descriptionSectionDetected")
+        ),
+        "descriptionSectionHeading": str(
+            description_diagnostics.get("descriptionSectionHeading") or ""
+        ),
+        "descriptionSectionCharsBefore": int(
+            description_diagnostics.get("descriptionSectionCharsBefore") or 0
+        ),
+        "descriptionSectionCharsAfter": len(preserved_after),
+        "descriptionPreserved": bool(preserved_after),
+        "descriptionFallbackUsed": bool(
+            description_diagnostics.get("descriptionFallbackUsed")
+        ),
+        "descriptionDroppedReason": (
+            ""
+            if preserved_after
+            else str(description_diagnostics.get("descriptionDroppedReason") or "")
+            or "description block could not fit within extraction character budget"
+        ),
     })
     return compacted, diagnostics

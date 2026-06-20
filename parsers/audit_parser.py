@@ -1,6 +1,9 @@
 import json
+import html as html_lib
+import re
 from typing import Optional
 
+from processing.compaction import extract_preserved_description_html
 from processing.normalization import normalize_program_title_award_order
 from parsers.json_recovery import extract_balanced_json_objects_from_text
 from schemas import ExtractedProgram
@@ -92,3 +95,49 @@ def validate_extracted_programs(
             break
 
     return validated
+
+
+def _normalized_visible_description(value: str) -> str:
+    text = html_lib.unescape(str(value or ""))
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"[*_`#>]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def enforce_verbatim_programme_descriptions(
+    programmes: list[ExtractedProgram],
+    markdown: str,
+    page_type: str = "unknown",
+) -> tuple[list[ExtractedProgram], int]:
+    """
+    Prevent audit descriptions from becoming model-written prose.
+
+    Detail pages use the deterministic source block preserved during compaction.
+    Other page types retain a model-selected description only when its visible
+    wording is an exact normalized substring of the supplied website content.
+    """
+    preserved_html = extract_preserved_description_html(markdown)
+    rejected = 0
+
+    if page_type == "detail":
+        for programme in programmes:
+            previous = str(programme.description or "")
+            programme.description = preserved_html
+            if previous and not preserved_html:
+                rejected += 1
+        return programmes, rejected
+
+    normalized_source = _normalized_visible_description(markdown)
+    for programme in programmes:
+        description = str(programme.description or "").strip()
+        if not description:
+            continue
+        normalized_description = _normalized_visible_description(description)
+        if not normalized_description or normalized_description not in normalized_source:
+            programme.description = ""
+            rejected += 1
+
+    return programmes, rejected

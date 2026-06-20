@@ -78,7 +78,12 @@ _install_import_stubs()
 
 import main
 from processing.markdown import build_detail_markdown_with_diagnostics
-from processing.compaction import compact_detail_markdown_for_extraction
+from processing.compaction import (
+    VERBATIM_DESCRIPTION_BEGIN,
+    compact_detail_markdown_for_extraction,
+    extract_preserved_description_html,
+)
+from parsers.audit_parser import enforce_verbatim_programme_descriptions
 from processing.enrichment import (
     build_programme_scope_context,
     classify_field_enrichment_page_type,
@@ -442,6 +447,164 @@ class DepthOneFoundationTests(unittest.TestCase):
         ]:
             self.assertIn(expected, compacted)
         self.assertGreater(diagnostics["prefilterDroppedSections"], 0)
+
+    def test_audit_description_preserves_explicit_overview_verbatim(self):
+        markdown = """
+        # University program data
+
+        Source: https://example.edu/courses/architecture
+
+        # Primary rendered page content
+
+        ## Architecture BA(Hons)
+
+        ### Course overview
+
+        Design buildings that respond to people, place and climate.
+
+        You will explore materials, spatial practice and sustainable construction.
+
+        - Work in dedicated studios
+        - Develop a professional portfolio
+
+        ### Modules
+
+        Year 1: Design Studio, History, Technology.
+
+        ### Entry requirements
+
+        112 UCAS points.
+        """
+        compacted, diagnostics = compact_detail_markdown_for_extraction(
+            markdown,
+            max_chars=5000,
+            preserve_description=True,
+        )
+
+        self.assertIn(VERBATIM_DESCRIPTION_BEGIN, compacted)
+        self.assertTrue(diagnostics["descriptionSectionDetected"])
+        self.assertEqual(diagnostics["descriptionSectionHeading"], "Course overview")
+        self.assertTrue(diagnostics["descriptionPreserved"])
+        self.assertFalse(diagnostics["descriptionFallbackUsed"])
+
+        description = extract_preserved_description_html(compacted)
+        self.assertEqual(
+            description,
+            "<p>Design buildings that respond to people, place and climate.</p>\n"
+            "<p>You will explore materials, spatial practice and sustainable construction.</p>\n"
+            "<ul><li>Work in dedicated studios</li>"
+            "<li>Develop a professional portfolio</li></ul>",
+        )
+        self.assertNotIn("Design Studio, History, Technology", description)
+        self.assertNotIn("112 UCAS points", description)
+
+    def test_audit_description_uses_first_course_specific_intro_as_fallback(self):
+        markdown = """
+        # University program data
+
+        Source: https://example.edu/courses/data-science
+
+        # Primary rendered page content
+
+        ## Data Science MSc
+
+        This course combines statistical reasoning, machine learning and applied computing.
+
+        You will learn to build responsible data products for real organisations.
+
+        ### Modules
+
+        Machine Learning, Data Engineering, Dissertation.
+        """
+        compacted, diagnostics = compact_detail_markdown_for_extraction(
+            markdown,
+            max_chars=4000,
+            preserve_description=True,
+        )
+
+        self.assertTrue(diagnostics["descriptionSectionDetected"])
+        self.assertTrue(diagnostics["descriptionFallbackUsed"])
+        self.assertEqual(diagnostics["descriptionSectionHeading"], "Data Science MSc")
+        self.assertEqual(
+            extract_preserved_description_html(compacted),
+            "<p>This course combines statistical reasoning, machine learning and applied computing.</p>\n"
+            "<p>You will learn to build responsible data products for real organisations.</p>",
+        )
+
+    def test_audit_parser_replaces_model_summary_with_preserved_source_text(self):
+        markdown = f"""
+        ## Preserved Programme Overview / Description
+
+        {VERBATIM_DESCRIPTION_BEGIN}
+
+        The programme develops critical approaches to visual communication.
+
+        - Test ideas through live briefs
+        - Build an independent practice
+
+        <!-- END VERBATIM PROGRAMME DESCRIPTION -->
+        """
+        programmes = [
+            ExtractedProgram(
+                name="Graphic Design BA(Hons)",
+                description="<p>A concise course about becoming a graphic designer.</p>",
+            )
+        ]
+        enforced, rejected = enforce_verbatim_programme_descriptions(
+            programmes,
+            markdown,
+            page_type="detail",
+        )
+
+        self.assertEqual(rejected, 0)
+        self.assertEqual(
+            enforced[0].description,
+            "<p>The programme develops critical approaches to visual communication.</p>\n"
+            "<ul><li>Test ideas through live briefs</li>"
+            "<li>Build an independent practice</li></ul>",
+        )
+
+    def test_audit_parser_blanks_non_verbatim_listing_description(self):
+        programmes = [
+            ExtractedProgram(
+                name="History BA",
+                description="<p>A rewritten summary of the course.</p>",
+            )
+        ]
+        enforced, rejected = enforce_verbatim_programme_descriptions(
+            programmes,
+            "History BA explores archives and public memory.",
+            page_type="listing",
+        )
+        self.assertEqual(enforced[0].description, "")
+        self.assertEqual(rejected, 1)
+
+    def test_audit_parser_leaves_description_blank_when_detail_has_no_source_block(self):
+        programmes = [
+            ExtractedProgram(
+                name="History BA",
+                description="<p>Model-written prose that was not selected from the page.</p>",
+            )
+        ]
+        enforced, rejected = enforce_verbatim_programme_descriptions(
+            programmes,
+            "# History BA\n\n## Fees\n\nGBP 9,250 per year.",
+            page_type="detail",
+        )
+        self.assertEqual(enforced[0].description, "")
+        self.assertEqual(rejected, 1)
+
+    def test_audit_prompt_requires_verbatim_description_extraction(self):
+        prompt = main.build_extraction_system_prompt("https://example.edu/course")
+        description_start = prompt.index(
+            '"description"\nExtract the official programme-specific description'
+        )
+        description_rules = prompt[
+            description_start:prompt.index('"intake_dates"', description_start)
+        ].lower()
+        self.assertIn("extract the official programme-specific description verbatim", description_rules)
+        self.assertIn("do not summarize", description_rules)
+        self.assertIn('use ""', description_rules)
 
     def test_enrichment_page_classification(self):
         self.assertEqual(

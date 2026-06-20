@@ -453,7 +453,11 @@ def detail_text_from_html(html: str, limit: int = 240_000) -> str:
     return cleaned[:limit]
 
 
-def build_detail_markdown_with_diagnostics(html: str, url: str) -> tuple[str, dict]:
+def build_detail_markdown_with_diagnostics(
+    html: str,
+    url: str,
+    preserve_description: bool = False,
+) -> tuple[str, dict]:
     """
     Build compact detail markdown and expose before/after counts for task diagnostics.
     """
@@ -522,6 +526,7 @@ def build_detail_markdown_with_diagnostics(html: str, url: str) -> tuple[str, di
     markdown, compaction_diagnostics = compact_detail_markdown_for_extraction(
         markdown,
         max_chars=min(14000, MAX_EXTRACTION_MARKDOWN_CHARS),
+        preserve_description=preserve_description,
     )
     markdown_compaction_elapsed_ms = int((time.monotonic() - compaction_started) * 1000)
 

@@ -668,6 +668,13 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     markdownCharsAfterCompaction: int = 0
     markdownChars: int = 0
     markdownPreview: str = ""
+    descriptionSectionDetected: bool = False
+    descriptionSectionHeading: str = ""
+    descriptionSectionCharsBefore: int = 0
+    descriptionSectionCharsAfter: int = 0
+    descriptionPreserved: bool = False
+    descriptionFallbackUsed: bool = False
+    descriptionDroppedReason: str = ""
     modelUsed: str = ""
     extractedProgrammeCount: int = 0
     extractedProgrammeName: str = ""
