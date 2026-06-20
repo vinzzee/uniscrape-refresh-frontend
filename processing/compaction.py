@@ -527,3 +527,113 @@ def compact_markdown_for_extraction(markdown: str, max_chars: int = MAX_EXTRACTI
     })
 
     return output, diagnostics
+
+
+def compact_detail_markdown_for_extraction(
+    markdown: str,
+    max_chars: int = 12000,
+) -> tuple[str, dict]:
+    """
+    Detail-page compaction that runs even below the global extraction ceiling.
+
+    It first removes low-value/noisy sections and repeated CTA blocks, then uses
+    the existing score-aware budgeter. Programme facts and requirement sections
+    retain their original order.
+    """
+    raw = str(markdown or "")
+    target = max(2000, min(int(max_chars or 12000), MAX_EXTRACTION_MARKDOWN_CHARS))
+    sections = split_markdown_into_compaction_sections(raw)
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    seen: set[str] = set()
+
+    hard_noise = re.compile(
+        r"\b(cookie|privacy|terms and conditions|accessibility|newsletter|follow us|"
+        r"social media|open days?|live q&a|degree shows?|student life|accommodation|"
+        r"related news|latest news|chat with us|request (a )?prospectus)\b",
+        re.IGNORECASE,
+    )
+    repeated_cta = re.compile(
+        r"^\s*(apply now|apply|enquire now|contact us|book an open day|download prospectus)\s*$",
+        re.IGNORECASE,
+    )
+
+    for section in sections:
+        text = section.get("text", "") or ""
+        title = section.get("title", "") or ""
+        normalized = normalize_markdown_section_for_dedupe(text)
+        score, hints, is_noise = score_markdown_compaction_section(
+            text,
+            title=title,
+            index=int(section.get("index", 0)),
+        )
+        detail_blob = f"{title}\n{text}".lower()
+        for phrase, weight, hint in [
+            ("cambridge", 8, "Cambridge English"),
+            ("cae", 7, "CAE"),
+            ("cpe", 7, "CPE"),
+            ("about this course", 12, "course overview"),
+            ("about the course", 12, "course overview"),
+            ("application deadline", 12, "application deadline"),
+            ("accreditation", 10, "accreditation"),
+            ("assessment", 5, "assessment"),
+        ]:
+            if phrase in detail_blob:
+                score += weight
+                if hint not in hints:
+                    hints.append(hint)
+        cta_lines = [
+            line for line in text.splitlines()
+            if repeated_cta.match(re.sub(r"^[-*#\s]+", "", line).strip())
+        ]
+        noise_hits = len(hard_noise.findall(f"{title}\n{text}"))
+        duplicate = bool(normalized and len(normalized) > 60 and normalized in seen)
+        if normalized and len(normalized) > 60:
+            seen.add(normalized)
+
+        required = int(section.get("index", 0)) <= 1 or "source:" in text.lower()
+        useful = score >= 7 or bool(MARKDOWN_COMPACTION_DEGREE_RE.search(text))
+        drop_reason = ""
+        if duplicate:
+            drop_reason = "duplicate"
+        elif is_noise and not required:
+            drop_reason = "noise"
+        elif noise_hits >= 2 and not useful and not required:
+            drop_reason = "boilerplate"
+        elif cta_lines and len("\n".join(cta_lines)) >= max(1, len(text) // 2) and not useful:
+            drop_reason = "repeated_cta"
+        elif score < 3 and not required and len(text) < 1200:
+            drop_reason = "low_value"
+
+        enriched = dict(section)
+        enriched.update({"score": score, "reasonHints": hints})
+        if drop_reason:
+            enriched["dropReason"] = drop_reason
+            dropped.append(enriched)
+        else:
+            kept.append(enriched)
+
+    filtered = "\n\n".join(section.get("text", "") for section in kept).strip()
+    if not filtered:
+        filtered = raw
+
+    compacted, budget_diagnostics = compact_markdown_for_extraction(
+        filtered,
+        max_chars=target,
+    )
+    diagnostics = dict(budget_diagnostics)
+    diagnostics.update({
+        "detailFocused": True,
+        "inputChars": len(raw),
+        "filteredChars": len(filtered),
+        "outputChars": len(compacted),
+        "inputSections": len(sections),
+        "prefilterKeptSections": len(kept),
+        "prefilterDroppedSections": len(dropped),
+        "prefilterDroppedReasons": {
+            reason: sum(1 for item in dropped if item.get("dropReason") == reason)
+            for reason in sorted({item.get("dropReason") for item in dropped if item.get("dropReason")})
+        },
+        "wasCompacted": len(compacted) < len(raw),
+    })
+    return compacted, diagnostics

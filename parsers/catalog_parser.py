@@ -153,6 +153,17 @@ def coerce_catalog_rows_from_payload(
                 "learningMode",
                 "learning_mode",
             ),
+            ucasEntryRequirements=catalog_row_field_value(
+                item,
+                "ucasEntryRequirements",
+                "ucas_entry_requirements",
+                "ucasER",
+                "ucas_er",
+                "ucasPoints",
+                "ucas_points",
+                "ucasTariff",
+                "ucas_tariff",
+            ),
         )
         if not any([
             row.courseName,

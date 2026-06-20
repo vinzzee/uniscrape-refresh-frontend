@@ -78,6 +78,14 @@ _install_import_stubs()
 
 import main
 from processing.markdown import build_detail_markdown_with_diagnostics
+from processing.compaction import compact_detail_markdown_for_extraction
+from processing.enrichment import (
+    build_programme_scope_context,
+    classify_field_enrichment_page_type,
+    extract_scoped_rules_from_snippets,
+    match_scoped_enrichment_rule,
+    select_field_enrichment_links,
+)
 from schemas import (
     CatalogCourseRow,
     CrawlProgrammeCandidate,
@@ -85,6 +93,7 @@ from schemas import (
     CrawlResponse,
     ExtractedProgram,
     ExtractRequest,
+    ScopedEnrichmentRule,
 )
 
 
@@ -108,6 +117,13 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertFalse(crawl_request.extract_details)
         self.assertEqual(extract_request.max_detail_pages, 10)
         self.assertEqual(crawl_request.max_detail_pages, 10)
+        self.assertTrue(extract_request.enrich_detail_fields)
+        self.assertEqual(extract_request.max_field_enrichment_links_per_programme, 2)
+        self.assertEqual(extract_request.max_total_field_enrichment_pages, 10)
+        self.assertEqual(extract_request.max_field_enrichment_chars_per_page, 12000)
+        self.assertTrue(extract_request.expand_detail_accordions)
+        self.assertTrue(extract_request.expand_enrichment_accordions)
+        self.assertTrue(extract_request.use_scoped_enrichment_cache)
 
         with self.assertRaises(Exception):
             ExtractRequest(url="https://example.edu", max_detail_pages=26)
@@ -172,6 +188,101 @@ class DepthOneFoundationTests(unittest.TestCase):
             )
         )
 
+    def test_generic_candidate_eligibility_gate(self):
+        generic_cases = [
+            ("Online courses", "https://example.edu/courses/online"),
+            ("Degree Shows 2026", "https://example.edu/degree-shows/2026"),
+            ("Live Q&A", "https://example.edu/events/live-qa"),
+            ("Exchange programme", "https://example.edu/campuses/exchange-programme"),
+        ]
+        for title, url in generic_cases:
+            result = main.is_depth_one_eligible(detail_candidate(title, url))
+            self.assertFalse(result.eligible, title)
+            self.assertTrue(result.skipReason)
+
+        for title, url in [
+            ("Tuition fees", "https://example.edu/courses/fees"),
+            ("Entry requirements", "https://example.edu/courses/entry-requirements"),
+            ("English language requirements", "https://example.edu/courses/english-requirements"),
+        ]:
+            result = main.is_depth_one_eligible(detail_candidate(title, url))
+            self.assertFalse(result.eligible, title)
+            self.assertIn("field enrichment source", result.skipReason)
+
+    def test_ranking_prefers_api_and_real_award_titles(self):
+        generic = detail_candidate(
+            "Online courses",
+            "https://example.edu/courses/online",
+        )
+        foundation = detail_candidate(
+            "Integrated Foundation Year BA/BSc(Hons)",
+            "https://example.edu/courses/integrated-foundation-year",
+        )
+        architecture = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/courses/architecture-ba",
+        )
+        api = CrawlProgrammeCandidate(
+            name="Illustration BA(Hons)",
+            url="https://example.edu/courses/illustration-ba",
+            confidence=90,
+            source="api",
+            candidateKind="programme_record_api",
+            routeKind="api_programme_record",
+            urlKind="direct",
+        )
+        selected, tasks = main.build_detail_extraction_tasks(
+            [generic, foundation, architecture, api],
+            max_detail_pages=3,
+            extraction_mode="catalog",
+        )
+
+        self.assertEqual(selected[0][0].name, "Illustration BA(Hons)")
+        selected_names = [candidate.name for candidate, _task in selected]
+        self.assertIn("Integrated Foundation Year BA/BSc(Hons)", selected_names)
+        self.assertIn("Architecture BA(Hons)", selected_names)
+        generic_task = next(task for task in tasks if task.candidateName == "Online courses")
+        self.assertFalse(generic_task.selected)
+
+    def test_title_url_mismatch_is_reviewed_and_deferred(self):
+        mismatch = detail_candidate(
+            "Business Management Bachelor",
+            "https://example.edu/courses/master-business-management",
+        )
+        clean = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/courses/architecture-ba",
+        )
+        mismatch_result = main.is_depth_one_eligible(mismatch)
+        self.assertTrue(mismatch_result.eligible)
+        self.assertTrue(mismatch_result.needsReview)
+        self.assertIn("title_url_mismatch", mismatch_result.qualityFlags)
+
+        selected, tasks = main.build_detail_extraction_tasks(
+            [mismatch, clean],
+            max_detail_pages=1,
+            extraction_mode="catalog",
+        )
+        self.assertEqual(selected[0][0].name, "Architecture BA(Hons)")
+        mismatch_task = next(
+            task for task in tasks
+            if task.candidateName == "Business Management Bachelor"
+        )
+        self.assertFalse(mismatch_task.selected)
+        self.assertIn("cap", mismatch_task.skipReason)
+
+    def test_detail_title_can_replace_mismatched_listing_title(self):
+        candidate = detail_candidate(
+            "Business Management Bachelor",
+            "https://example.edu/courses/master-data-science",
+        )
+        self.assertTrue(
+            main.detail_title_should_replace_candidate(
+                candidate,
+                "Data Science MSc",
+            )
+        )
+
     def test_catalog_merge_preserves_strong_listing_values(self):
         source_url = "https://example.edu/courses/computer-science"
         base = CatalogCourseRow(
@@ -198,11 +309,55 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(merged.duration, "3 years full-time")
         self.assertEqual(merged.fees, "GBP 18,000 per year")
 
+    def test_catalog_merge_preserves_foundation_level_and_url(self):
+        source_url = "https://example.edu/courses/foundation-art"
+        merged = main.merge_catalog_row(
+            CatalogCourseRow(
+                courseName="Foundation Art and Design",
+                courseUrl=source_url,
+                levelOfStudy="Foundation",
+                location="London",
+            ),
+            CatalogCourseRow(
+                courseName="Foundation Art and Design",
+                courseUrl="",
+                levelOfStudy="Other",
+                location="",
+            ),
+            source_url=source_url,
+        )
+        self.assertEqual(merged.levelOfStudy, "Foundation")
+        self.assertEqual(merged.courseUrl, source_url)
+        self.assertEqual(merged.location, "London")
+        self.assertTrue(
+            main.is_generic_detail_result(
+                CatalogCourseRow(courseName="Online courses"),
+                "https://example.edu/courses/online",
+            )
+        )
+
+    def test_ucas_entry_field_is_single_and_separate_from_credits(self):
+        text = "Entry requirements: 96-112 UCAS points. The programme has 180 ECTS."
+        self.assertEqual(
+            main.extract_ucas_entry_requirement_from_text(text),
+            "96-112 UCAS points",
+        )
+        fields = CatalogCourseRow.model_fields
+        self.assertIn("ucasEntryRequirements", fields)
+        self.assertNotIn("ucasTariff", fields)
+        row = CatalogCourseRow(
+            credits="180",
+            creditsUnit="ECTS",
+            ucasEntryRequirements="96-112 UCAS points",
+        )
+        self.assertEqual(row.credits, "180")
+        self.assertEqual(row.ucasEntryRequirements, "96-112 UCAS points")
+
     def test_max_detail_pages_five_is_respected(self):
         candidates = [
             detail_candidate(
-                f"Programme {index}",
-                f"https://example.edu/courses/programme-{index}",
+                f"Subject {index} BSc",
+                f"https://example.edu/courses/subject-{index}-bsc",
             )
             for index in range(7)
         ]
@@ -255,8 +410,307 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertGreater(diagnostics["markdownCharsBeforeCompaction"], 0)
         self.assertGreater(diagnostics["markdownCharsAfterCompaction"], 0)
 
+    def test_detail_compaction_meaningfully_reduces_boilerplate(self):
+        valuable = """
+        # Architecture BA(Hons)
+        ## Key facts
+        Duration: 3 years full-time
+        Location: Falmouth Campus
+        ## Fees
+        International tuition fee: GBP 19,950 per year
+        ## Entry requirements
+        96-112 UCAS points
+        ## English language requirements
+        IELTS 6.0 overall
+        """
+        noise = "\n\n".join(
+            f"## Open day event {index}\nStudent life accommodation newsletter "
+            "privacy policy follow us social media apply now."
+            for index in range(180)
+        )
+        compacted, diagnostics = compact_detail_markdown_for_extraction(
+            valuable + noise,
+            max_chars=12000,
+        )
+        self.assertLess(len(compacted), len(valuable + noise) * 0.6)
+        for expected in [
+            "Architecture BA(Hons)",
+            "Duration",
+            "International tuition",
+            "UCAS points",
+            "IELTS",
+        ]:
+            self.assertIn(expected, compacted)
+        self.assertGreater(diagnostics["prefilterDroppedSections"], 0)
+
+    def test_enrichment_page_classification(self):
+        self.assertEqual(
+            classify_field_enrichment_page_type(
+                "Tuition fees for international students",
+                "https://example.edu/study/fees",
+            ),
+            "fees_page",
+        )
+        self.assertEqual(
+            classify_field_enrichment_page_type(
+                "Academic entry requirements and UCAS points",
+                "https://example.edu/admissions/entry-requirements",
+            ),
+            "entry_requirements_page",
+        )
+        self.assertEqual(
+            classify_field_enrichment_page_type(
+                "English language requirements IELTS TOEFL",
+                "https://example.edu/international/english-requirements",
+            ),
+            "english_requirements_page",
+        )
+        candidate_kind, route_kind, _reasons = main.classify_route_kind(
+            "English language requirements",
+            "https://example.edu/international/english-requirements",
+        )
+        self.assertNotIn(
+            candidate_kind,
+            {"programme_detail", "programme_record_api"},
+        )
+
+    def test_scoped_enrichment_level_and_subject_matching(self):
+        undergraduate_context = build_programme_scope_context(
+            candidate_name="Computer Science BSc",
+            detail_name="Computer Science BSc",
+            url="https://example.edu/courses/computer-science-bsc",
+            level="Bachelors",
+        )
+        postgraduate_rule = ScopedEnrichmentRule(
+            fieldName="entry_ielts",
+            value="IELTS 6.5 overall",
+            confidence=4,
+            scope={"level": "postgraduate", "appliesUnlessOtherwiseStated": True},
+        )
+        matched, _score, _reason = match_scoped_enrichment_rule(
+            postgraduate_rule,
+            undergraduate_context,
+        )
+        self.assertFalse(matched)
+
+        rules = extract_scoped_rules_from_snippets(
+            [
+                {"text": "Computer Science UCAS 96 points."},
+                {"text": "Engineering UCAS 104 points."},
+                {"text": "All undergraduate courses require IELTS 6.0 overall unless otherwise stated."},
+            ],
+            source_url="https://example.edu/entry",
+            source_page_type="entry_requirements_page",
+        )
+        computer_rule = next(
+            rule for rule in rules
+            if rule.fieldName == "ucasEntryRequirements"
+            and "96" in rule.value
+        )
+        engineering_rule = next(
+            rule for rule in rules
+            if rule.fieldName == "ucasEntryRequirements"
+            and "104" in rule.value
+        )
+        self.assertTrue(
+            match_scoped_enrichment_rule(
+                computer_rule,
+                undergraduate_context,
+            )[0]
+        )
+        self.assertFalse(
+            match_scoped_enrichment_rule(
+                engineering_rule,
+                undergraduate_context,
+            )[0]
+        )
+        ambiguous = ScopedEnrichmentRule(
+            fieldName="entry_cambridge",
+            value="CAE 174",
+            confidence=3,
+            scope={},
+        )
+        self.assertFalse(
+            match_scoped_enrichment_rule(ambiguous, undergraduate_context)[0]
+        )
+        universal = ScopedEnrichmentRule(
+            fieldName="entry_cambridge",
+            value="CAE 169",
+            confidence=4,
+            scope={},
+            isUniversal=True,
+        )
+        self.assertTrue(
+            match_scoped_enrichment_rule(universal, undergraduate_context)[0]
+        )
+
+    def test_fee_scope_does_not_cross_status_or_mode(self):
+        context = build_programme_scope_context(
+            candidate_name="Architecture BA(Hons)",
+            detail_name="Architecture BA(Hons)",
+            url="https://example.edu/courses/architecture-ba",
+            level="Bachelors",
+            location="Falmouth Campus",
+            mode="On-campus",
+        )
+        home_rule = ScopedEnrichmentRule(
+            fieldName="fee_international",
+            value="GBP 9,250",
+            confidence=5,
+            scope={
+                "programmeName": "Architecture BA(Hons)",
+                "programmeNameTokens": ["architecture"],
+                "level": "undergraduate",
+                "feeStatus": "home",
+            },
+        )
+        online_rule = ScopedEnrichmentRule(
+            fieldName="fee_international",
+            value="GBP 12,000",
+            confidence=5,
+            scope={
+                "programmeName": "Architecture BA(Hons)",
+                "programmeNameTokens": ["architecture"],
+                "level": "undergraduate",
+                "feeStatus": "international",
+                "mode": "online",
+            },
+        )
+        self.assertFalse(match_scoped_enrichment_rule(home_rule, context)[0])
+        self.assertFalse(match_scoped_enrichment_rule(online_rule, context)[0])
+
+        matching_rule = ScopedEnrichmentRule(
+            fieldName="fee_international",
+            value="GBP 19,950 per year",
+            confidence=5,
+            scope={
+                "programmeName": "Architecture BA(Hons)",
+                "programmeNameTokens": ["architecture"],
+                "level": "undergraduate",
+                "feeStatus": "international",
+                "mode": "on-campus",
+                "campus": "Falmouth Campus",
+            },
+            sourceUrl="https://example.edu/fees",
+            sourcePageType="fees_page",
+        )
+        illustration_context = build_programme_scope_context(
+            candidate_name="Illustration BA(Hons)",
+            detail_name="Illustration BA(Hons)",
+            url="https://example.edu/courses/illustration-ba",
+            level="Bachelors",
+            location="Falmouth Campus",
+            mode="On-campus",
+        )
+        self.assertTrue(match_scoped_enrichment_rule(matching_rule, context)[0])
+        self.assertFalse(
+            match_scoped_enrichment_rule(matching_rule, illustration_context)[0]
+        )
+        different_year_context = dict(context)
+        different_year_context["academicYear"] = "2026/27"
+        year_specific_rule = matching_rule.model_copy(deep=True)
+        year_specific_rule.scope["academicYear"] = "2025/26"
+        self.assertFalse(
+            match_scoped_enrichment_rule(
+                year_specific_rule,
+                different_year_context,
+            )[0]
+        )
+
+    def test_programme_fee_table_rows_remain_separately_scoped(self):
+        rules = extract_scoped_rules_from_snippets(
+            [{
+                "title": "International tuition fees",
+                "text": (
+                    "| Programme | International fee |\n"
+                    "| Architecture BA(Hons) | GBP 19,950 per year |\n"
+                    "| Illustration BA(Hons) | GBP 18,500 per year |\n"
+                    "| Entrepreneurship MSc | GBP 22,000 per year |"
+                ),
+            }],
+            source_url="https://example.edu/fees",
+            source_page_type="fees_page",
+        )
+        architecture_context = build_programme_scope_context(
+            candidate_name="Architecture BA(Hons)",
+            detail_name="Architecture BA(Hons)",
+            url="https://example.edu/courses/architecture-ba",
+            level="Bachelors",
+        )
+        architecture_matches = [
+            rule for rule in rules
+            if match_scoped_enrichment_rule(rule, architecture_context)[0]
+        ]
+        self.assertEqual(len(architecture_matches), 1)
+        self.assertIn("19,950", architecture_matches[0].value)
+        self.assertNotIn("18,500", architecture_matches[0].value)
+        self.assertNotIn("22,000", architecture_matches[0].value)
+
 
 class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generic_detail_result_is_rejected(self):
+        candidate = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/courses/architecture-ba",
+        )
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=1,
+            max_model_calls_per_request=1,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            return (
+                "<main><h1>Architecture BA(Hons)</h1>"
+                "<p>Programme detail content with duration and requirements.</p></main>",
+                200,
+                5,
+                [],
+                {"pageTitle": "Architecture BA(Hons)", "links": []},
+            )
+
+        def fake_markdown(html, url):
+            markdown = (
+                "# Architecture BA(Hons)\n\nProgramme detail content with "
+                "duration, entry requirements, fees, modules, location and mode."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [CatalogCourseRow(courseName="Online courses")], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=[candidate],
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(rows, [])
+        self.assertEqual(summary.detailPagesFailed, 1)
+        self.assertEqual(tasks[0].statusDetail, "generic_detail_result")
+
     async def test_one_failed_detail_task_does_not_stop_remaining_tasks(self):
         candidates = [
             detail_candidate(
@@ -429,6 +883,249 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.detailPagesSucceeded, 1)
         self.assertEqual(tasks[0].status, "succeeded")
         self.assertEqual(tasks[0].parsedResult["courseUrl"], candidate.url)
+
+    async def test_timing_and_expansion_diagnostics_are_recorded(self):
+        candidate = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/courses/architecture-ba",
+        )
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=1,
+            max_model_calls_per_request=1,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            return (
+                "<main><h1>Architecture BA(Hons)</h1>"
+                "<p>Duration: 3 years. Location: Falmouth Campus.</p>"
+                "<p>Entry requirements: 96 UCAS points. IELTS 6.0.</p></main>",
+                200,
+                25,
+                [],
+                {
+                    "pageTitle": "Architecture BA(Hons)",
+                    "links": [],
+                    "accordionExpansionElapsedMs": 7,
+                    "accordionsFound": 3,
+                    "accordionsExpanded": 2,
+                    "tabsFound": 1,
+                    "tabsExpanded": 1,
+                    "modalsAttempted": 1,
+                    "modalsExpanded": 1,
+                    "expansionErrors": [],
+                },
+            )
+
+        def fake_markdown(html, url):
+            markdown = (
+                "# Architecture BA(Hons)\n\nDuration: 3 years.\n\n"
+                "Entry requirements: 96 UCAS points. IELTS 6.0.\n\n"
+                "Course structure includes studio modules, professional practice, "
+                "and a final independent architecture project."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown) + 500,
+                "markdownCharsAfterCompaction": len(markdown),
+                "htmlCleanupElapsedMs": 2,
+                "markdownConversionElapsedMs": 3,
+                "markdownCompactionElapsedMs": 4,
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            if timing_diagnostics is not None:
+                timing_diagnostics["modelCallElapsedMs"] = 11
+                timing_diagnostics["parseElapsedMs"] = 5
+            return [
+                CatalogCourseRow(
+                    courseName="Architecture BA(Hons)",
+                    duration="3 years",
+                    ucasEntryRequirements="96 UCAS points",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=[candidate],
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(len(rows), 1)
+        task = tasks[0]
+        self.assertTrue(task.taskStartedAt)
+        self.assertGreaterEqual(task.taskElapsedMs, 0)
+        self.assertEqual(task.renderElapsedMs, 25)
+        self.assertEqual(task.accordionExpansionElapsedMs, 7)
+        self.assertEqual(task.markdownCompactionElapsedMs, 4)
+        self.assertEqual(task.modelCallElapsedMs, 11)
+        self.assertEqual(task.parseElapsedMs, 5)
+        self.assertEqual(task.accordionsFound, 3)
+        self.assertEqual(task.accordionsExpanded, 2)
+        self.assertEqual(task.tabsExpanded, 1)
+        self.assertEqual(task.modalsExpanded, 1)
+        self.assertFalse(task.fieldEnrichmentAttempted)
+        self.assertEqual(
+            task.fieldEnrichmentSkippedReason,
+            "enrich_detail_fields disabled",
+        )
+        self.assertEqual(summary.detailTotalRenderElapsedMs, 25)
+        self.assertEqual(summary.detailTotalModelElapsedMs, 11)
+        self.assertEqual(summary.detailTotalParseElapsedMs, 5)
+        self.assertEqual(summary.detailTotalCompactionElapsedMs, 4)
+
+    async def test_scoped_enrichment_cache_fetches_once_and_matches_each_programme(self):
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="audit",
+            extract_details=True,
+            max_field_enrichment_links_per_programme=1,
+            max_total_field_enrichment_pages=2,
+            detail_delay_ms=0,
+        )
+        link = {
+            "text": "English language requirements",
+            "href": "https://example.edu/admissions/english-requirements",
+        }
+        cache = {}
+        state = {"pagesFetched": 0}
+        original_render = main.render_programme_detail_page_for_markdown
+        calls = {"count": 0}
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            calls["count"] += 1
+            return (
+                "<main><h1>English language requirements</h1>"
+                "<h2>Undergraduate</h2>"
+                "<p>All undergraduate courses require IELTS 6.0 overall "
+                "unless otherwise stated.</p>"
+                "<h2>Computer Science</h2>"
+                "<p>Computer Science UCAS 96 points.</p></main>",
+                200,
+                10,
+                [],
+                {
+                    "pageTitle": "English language requirements",
+                    "links": [],
+                    "accordionExpansionElapsedMs": 2,
+                    "accordionsFound": 1,
+                    "accordionsExpanded": 1,
+                },
+            )
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        try:
+            diagnostics = []
+            results = []
+            for title, slug in [
+                ("Computer Science BSc", "computer-science-bsc"),
+                ("Architecture BA(Hons)", "architecture-ba"),
+            ]:
+                candidate = detail_candidate(
+                    title,
+                    f"https://example.edu/courses/{slug}",
+                )
+                diag = main.CrawlDetailExtractionDiagnostic()
+                result = await main.enrich_detail_record_with_scoped_pages(
+                    browser_context=object(),
+                    record=ExtractedProgram(
+                        name=title,
+                        url=candidate.url,
+                        level="Bachelor's",
+                    ),
+                    candidate=candidate,
+                    detail_title=title,
+                    detail_links=[link],
+                    extraction_mode="audit",
+                    request=request,
+                    runtime=None,
+                    cache=cache,
+                    enrichment_state=state,
+                    diagnostic=diag,
+                    warnings=[],
+                )
+                diagnostics.append(diag)
+                results.append(result)
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(results[0].entry_ielts, "IELTS 6.0 overall")
+        self.assertEqual(results[1].entry_ielts, "IELTS 6.0 overall")
+        self.assertIn("96", results[0].ucasEntryRequirements)
+        self.assertEqual(results[1].ucasEntryRequirements, "")
+        self.assertEqual(diagnostics[0].fieldEnrichmentPagesFetched, 1)
+        self.assertEqual(diagnostics[1].fieldEnrichmentPagesFromCache, 1)
+        self.assertEqual(diagnostics[1].fieldEnrichmentRulesMatched, 1)
+
+    async def test_failed_enrichment_page_keeps_detail_result(self):
+        candidate = detail_candidate(
+            "Computer Science BSc",
+            "https://example.edu/courses/computer-science-bsc",
+        )
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="audit",
+            extract_details=True,
+            max_field_enrichment_links_per_programme=1,
+            max_total_field_enrichment_pages=1,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+
+        async def failing_render(context, url, warnings, expand_accordions=True):
+            raise RuntimeError("fixture enrichment render failure")
+
+        main.render_programme_detail_page_for_markdown = failing_render
+        try:
+            diag = main.CrawlDetailExtractionDiagnostic()
+            original = ExtractedProgram(
+                name="Computer Science BSc",
+                url=candidate.url,
+                level="Bachelor's",
+                duration="3 years",
+            )
+            result = await main.enrich_detail_record_with_scoped_pages(
+                browser_context=object(),
+                record=original,
+                candidate=candidate,
+                detail_title=original.name,
+                detail_links=[{
+                    "text": "English language requirements",
+                    "href": "https://example.edu/admissions/english-requirements",
+                }],
+                extraction_mode="audit",
+                request=request,
+                runtime=None,
+                cache={},
+                enrichment_state={"pagesFetched": 0},
+                diagnostic=diag,
+                warnings=[],
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+
+        self.assertEqual(result.name, original.name)
+        self.assertEqual(result.duration, "3 years")
+        self.assertEqual(diag.fieldEnrichmentPagesFailed, 1)
+        self.assertEqual(diag.fieldEnrichmentFieldsFilled, 0)
 
 
 if __name__ == "__main__":

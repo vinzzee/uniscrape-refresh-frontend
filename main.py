@@ -70,6 +70,7 @@ from processing.normalization import (
 )
 from processing.markdown import (
     text_from_html,
+    detail_text_from_html,
     build_extraction_markdown,
     strip_detail_page_listing_context,
     detect_page_type,
@@ -77,6 +78,15 @@ from processing.markdown import (
     build_detail_markdown_with_diagnostics,
 )
 from processing.preparsers import preparse_program_blocks
+from processing.enrichment import (
+    build_programme_scope_context,
+    classify_field_enrichment_page_type,
+    extract_scoped_rules_from_snippets,
+    match_scoped_enrichment_rule,
+    select_field_enrichment_links,
+    select_relevant_enrichment_snippets,
+    split_enrichment_snippets,
+)
 from processing.compaction import (
     MARKDOWN_COMPACTION_POSITIVE_SIGNALS,
     MARKDOWN_COMPACTION_NOISE_SIGNALS,
@@ -144,6 +154,8 @@ from schemas import (
     CrawlSourceDiscoverySummary,
     CrawlDiagnostics,
     CrawlProgrammeCandidateQualitySummary,
+    DepthOneEligibilityResult,
+    ScopedEnrichmentRule,
     CrawlDetailExtractionDiagnostic,
     CrawlDetailExtractionSummary,
     CrawlApiListingCandidateDiagnostic,
@@ -1770,6 +1782,7 @@ REQUIRED JSON OBJECT KEYS IN EXACT ORDER:
 "entry_duolingo"
 "entry_cambridge"
 "entry_other_english"
+"ucasEntryRequirements"
 "entry_gre"
 "entry_gmat"
 "entry_work_experience"
@@ -2002,6 +2015,13 @@ Cambridge English requirement if stated. Use "" if not stated.
 "entry_other_english"
 Other English language requirements or accepted tests not covered above. Use "" if not stated.
 
+"ucasEntryRequirements"
+Capture UCAS tariff points, UCAS point ranges, or UCAS entry points in this one field only.
+Examples: "96 UCAS points", "96-112 points", "112 new UCAS tariff points".
+Do not create or return a separate ucasTariff field.
+Do not confuse UCAS entry requirements with programme credits or ECTS.
+Use "" if not stated.
+
 "entry_gre"
 GRE requirement if stated. Use "Required", "Not required", or the stated score or condition. Use "" if not stated.
 
@@ -2051,6 +2071,13 @@ EXTRACTION RULES:
 - If content contains "Grouped program cards", use those as high-priority listing records.
 - If content contains "Primary rendered page content", treat it as the main source for detail-page extraction.
 - If conflicting values appear, prefer the value closest to the programme title or in the official programme detail section.
+- Extract only from the provided programme page or explicitly relevant snippets.
+- Do not apply undergraduate values to postgraduate programmes or postgraduate values to undergraduate programmes.
+- Do not apply one subject/programme-specific requirement or fee to another subject/programme.
+- Do not apply home/UK fees to international fields or international fees to home/UK fields.
+- Do not apply online-mode fees to on-campus programmes or vice versa.
+- Programme-specific page data is stronger than shared enrichment data.
+- If scope is ambiguous, use "" rather than guessing.
 - If a field is not explicitly stated, return "".
 - Return every genuine academic programme found in the provided content. Do not arbitrarily truncate the programme list. If the content contains 9 genuine programme links, return 9 programme objects. If it contains 40 genuine programme cards, return 40 programme objects. Only skip duplicated or non-academic items such as navigation links, events, staff pages, blog posts, social media links, or generic admissions pages.
 - For the "description" field, use only programme-specific academic description text. Do not use generic university marketing text, navigation text, footer text, or social/promotional text as the description. Exclude phrases and sections such as "Follow us on Instagram", "Find us on Facebook", "Connect with us on LinkedIn", "Apply now", "Contact admissions", "Why study with us", "Explore our campus", "Join our community", cookie notices, privacy text, and generic slogans unless the text clearly describes the exact programme being extracted.
@@ -2072,6 +2099,7 @@ async def call_openrouter(
     page_type: str = "unknown",
     instruction_prefix: str = "",
     max_programmes: Optional[int] = None,
+    timing_diagnostics: Optional[dict] = None,
 ) -> list[dict]:
     """
     Send extraction markdown to OpenRouter and return a parsed program list.
@@ -2093,6 +2121,7 @@ async def call_openrouter(
     if user_prefix:
         user_content = f"{user_prefix}\n\n{user_content}"
 
+    model_started = time.monotonic()
     async with httpx.AsyncClient(timeout=180.0) as client:
         response = await client.post(
             OPENROUTER_URL,
@@ -2119,7 +2148,12 @@ async def call_openrouter(
                 request=response.request,
                 response=response,
             )
+    if timing_diagnostics is not None:
+        timing_diagnostics["modelCallElapsedMs"] = int(
+            (time.monotonic() - model_started) * 1000
+        )
 
+    parse_started = time.monotonic()
     data = response.json()
 
     try:
@@ -2152,6 +2186,10 @@ async def call_openrouter(
     try:
         parsed = json.loads(clean)
         if isinstance(parsed, list):
+            if timing_diagnostics is not None:
+                timing_diagnostics["parseElapsedMs"] = int(
+                    (time.monotonic() - parse_started) * 1000
+                )
             return parsed
     except json.JSONDecodeError:
         pass
@@ -2166,10 +2204,18 @@ async def call_openrouter(
         try:
             parsed = json.loads(json_text)
             if isinstance(parsed, list):
+                if timing_diagnostics is not None:
+                    timing_diagnostics["parseElapsedMs"] = int(
+                        (time.monotonic() - parse_started) * 1000
+                    )
                 return parsed
         except json.JSONDecodeError as exc:
             recovered = recover_programme_objects_from_jsonish_text(raw_text)
             if recovered:
+                if timing_diagnostics is not None:
+                    timing_diagnostics["parseElapsedMs"] = int(
+                        (time.monotonic() - parse_started) * 1000
+                    )
                 return recovered
 
             raise ValueError(
@@ -2179,6 +2225,10 @@ async def call_openrouter(
 
     recovered = recover_programme_objects_from_jsonish_text(raw_text)
     if recovered:
+        if timing_diagnostics is not None:
+            timing_diagnostics["parseElapsedMs"] = int(
+                (time.monotonic() - parse_started) * 1000
+            )
         return recovered
 
     raise ValueError(
@@ -2229,7 +2279,8 @@ Return exactly this object shape:
       "fees": "",
       "location": "",
       "language": "",
-      "modeOfStudy": ""
+      "modeOfStudy": "",
+      "ucasEntryRequirements": ""
     }}
   ]
 }}
@@ -2246,6 +2297,7 @@ CATALOG FIELDS:
 - location: extract campus, city, country, delivery location, or study location if visible. Examples: "London", "Madrid", "Dubai Campus", "Main campus", "Online", "Colombo". If multiple locations are visible, preserve compact text such as "London / Online" or "Madrid and Valencia". Do not infer location from the university name unless it is explicitly visible in the source. Use "" if not listed.
 - language: extract language of delivery/instruction if visible. Examples: "English", "Spanish", "Chinese", "English and Spanish". Do not assume English just because the page is written in English. Do not infer language based on country. Use "" if not listed.
 - modeOfStudy: extract delivery/study mode if visible. Normalize clear values where possible: "On-campus", "Online", "Blended", "Hybrid", "Distance learning", or "Unknown". If the source says "face-to-face", "in person", or similar, normalize to "On-campus" if clear. If the source says "online", normalize to "Online". If the source says "blended" or "hybrid", use the matching wording. Do not confuse delivery mode with study load. Full-time/part-time usually belongs in duration unless the source only provides it as a mode field. If only "Full-time" or "Part-time" appears and no campus/online/blended information appears, it is acceptable to put that visible text in modeOfStudy, but do not invent delivery mode. Use "" if not listed.
+- ucasEntryRequirements: preserve visible UCAS tariff points/ranges in one field only, for example "96 UCAS points" or "96-112 points". Do not create a ucasTariff field and do not confuse UCAS points with credits/ECTS.
 
 LEVEL NORMALIZATION:
 - BA, BSc, BEng, LLB, BBA, Bachelor, Undergraduate -> Bachelors
@@ -2258,6 +2310,9 @@ RULES:
 - Extract only catalog rows, not rich audit programme profiles.
 - Do not include descriptions, intakes, entry requirements, English requirements, scholarships, or application details except scholarship text inseparable from fees.
 - Do not infer missing fees, credits, duration, URLs, location, language, or modeOfStudy. Use "" for missing fields.
+- Do not use unrelated fee/entry/English rows. Do not cross undergraduate/postgraduate, subject, campus, mode, or fee-status scopes.
+- Preserve fee status labels and never apply home/UK fees as international fees or vice versa.
+- If a value is ambiguous, use "".
 - If the page contains multiple courses/programmes, return one row per visible course.
 - If the page is a single course page, return one row.
 - If duplicate rows appear, dedupe by courseName + courseUrl where possible.
@@ -2333,6 +2388,7 @@ async def run_catalog_model_extraction(
         f"Content:\n\n{markdown}"
     )
 
+    model_started = time.monotonic()
     async with httpx.AsyncClient(timeout=180.0) as client:
         response = await client.post(
             OPENROUTER_URL,
@@ -2359,7 +2415,9 @@ async def run_catalog_model_extraction(
                 request=response.request,
                 response=response,
             )
+    model_call_elapsed_ms = int((time.monotonic() - model_started) * 1000)
 
+    parse_started = time.monotonic()
     data = response.json()
     try:
         raw_text = data["choices"][0]["message"]["content"]
@@ -2402,6 +2460,8 @@ async def run_catalog_model_extraction(
         "dedupedRows": deduped,
         "promptType": "catalog",
         "modelUsed": model_used,
+        "modelCallElapsedMs": model_call_elapsed_ms,
+        "parseElapsedMs": int((time.monotonic() - parse_started) * 1000),
     }
     return rows, model_used, diagnostics
 
@@ -2411,6 +2471,7 @@ async def run_programme_model_extraction(
     instruction_prefix: str = "",
     max_programmes: Optional[int] = None,
     page_type: str = "unknown",
+    timing_diagnostics: Optional[dict] = None,
 ) -> tuple[list[ExtractedProgram], str, list[str]]:
     """
     Shared model extraction helper used by /extract and capped /crawl Phase 2.
@@ -2423,6 +2484,7 @@ async def run_programme_model_extraction(
         page_type=page_type,
         instruction_prefix=instruction_prefix,
         max_programmes=max_programmes,
+        timing_diagnostics=timing_diagnostics,
     )
 
     raw_programs, detail_filter_applied = enforce_single_program_for_detail_page(
@@ -2606,7 +2668,13 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
     # No warning if no load-more button exists. That is normal for many pages.
     # If a button exists and every click fails, the page interaction simply continues.
 
-async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = None, preserve_url: bool = True) -> None:
+async def expand_details_and_tabs(
+    page,
+    max_clicks: int = 80,
+    warnings: list = None,
+    preserve_url: bool = True,
+    include_modals: bool = False,
+) -> dict:
     """
     Safely expand accordions, tabs, disclosure panels, and hidden detail sections.
 
@@ -2618,6 +2686,15 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
     """
     if warnings is None:
         warnings = []
+    diagnostics = {
+        "accordionsFound": 0,
+        "accordionsExpanded": 0,
+        "tabsFound": 0,
+        "tabsExpanded": 0,
+        "modalsAttempted": 0,
+        "modalsExpanded": 0,
+        "expansionErrors": [],
+    }
 
     original_url = page.url
 
@@ -2673,10 +2750,16 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
             }
             """
         )
+        try:
+            diagnostics["accordionsFound"] += int(await page.locator("details").count())
+        except Exception:
+            pass
         if opened_details:
+            diagnostics["accordionsExpanded"] += int(opened_details)
             await asyncio.sleep(0.25)
     except Exception:
         warnings.append("Could not expand native details elements.")
+        diagnostics["expansionErrors"].append("Could not expand native details elements.")
 
     clicked = 0
 
@@ -2706,6 +2789,10 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
                         before_url = page.url
                         await control.click(timeout=2000)
                         clicked += 1
+                        if role_name == "tab":
+                            diagnostics["tabsExpanded"] += 1
+                        else:
+                            diagnostics["accordionsExpanded"] += 1
                         await asyncio.sleep(0.25)
 
                         navigated = await restore_if_navigated(
@@ -2713,7 +2800,7 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
                             "Skipped/undid a detail expansion click because it navigated away from the current programme page.",
                         )
                         if navigated:
-                            return
+                            return diagnostics
                     except Exception:
                         pass
             except Exception:
@@ -2724,7 +2811,7 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
     try:
         dom_result = await page.evaluate(
             """
-            async ({ maxClicks }) => {
+            async ({ maxClicks, includeModals }) => {
                 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
                 const usefulWords = [
@@ -2796,7 +2883,7 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
                     'download prospectus'
                 ];
 
-                const selector = [
+                const selectors = [
                     'button[aria-expanded="false"]',
                     '[role="button"][aria-expanded="false"]',
                     '[role="tab"]',
@@ -2818,13 +2905,35 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
                     '.tabbed button',
                     '.tabbed [role="tab"]',
                     'summary'
-                ].join(',');
+                ];
+                if (includeModals) {
+                    selectors.push(
+                        '[aria-haspopup="dialog"]',
+                        '[data-bs-toggle="modal"]',
+                        '[data-toggle="modal"]'
+                    );
+                }
+                const selector = selectors.join(',');
 
                 const candidates = Array.from(document.querySelectorAll(selector));
+                const tabCandidates = candidates.filter(el =>
+                    (el.getAttribute('role') || '').toLowerCase() === 'tab'
+                    || /(^|\\s)tab(\\s|$)/.test((el.className || '').toString().toLowerCase())
+                ).length;
+                const modalCandidates = candidates.filter(el =>
+                    (el.getAttribute('aria-haspopup') || '').toLowerCase() === 'dialog'
+                    || (el.getAttribute('data-bs-toggle') || '').toLowerCase() === 'modal'
+                    || (el.getAttribute('data-toggle') || '').toLowerCase() === 'modal'
+                ).length;
+                const accordionCandidates = Math.max(0, candidates.length - tabCandidates - modalCandidates);
                 const seen = new Set();
                 let clicked = 0;
                 let skippedLinks = 0;
                 let skippedRejected = 0;
+                let modalsAttempted = 0;
+                let modalsExpanded = 0;
+                let tabsExpanded = 0;
+                let accordionsExpanded = 0;
 
                 function visible(el) {
                     const style = window.getComputedStyle(el);
@@ -2896,26 +3005,58 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
                     }
 
                     try {
+                        const isModal = (el.getAttribute('aria-haspopup') || '').toLowerCase() === 'dialog'
+                            || (el.getAttribute('data-bs-toggle') || '').toLowerCase() === 'modal'
+                            || (el.getAttribute('data-toggle') || '').toLowerCase() === 'modal';
+                        const isTab = (el.getAttribute('role') || '').toLowerCase() === 'tab'
+                            || /(^|\\s)tab(\\s|$)/.test((el.className || '').toString().toLowerCase());
+                        if (isModal) modalsAttempted++;
                         el.scrollIntoView({ block: 'center', inline: 'nearest' });
                         await sleep(80);
                         el.click();
                         clicked++;
+                        if (isModal) modalsExpanded++;
+                        else if (isTab) tabsExpanded++;
+                        else accordionsExpanded++;
                         await sleep(180);
                     } catch (e) {
                         // ignore individual failed click
                     }
                 }
 
-                return { clicked, skippedLinks, skippedRejected, candidates: candidates.length };
+                return {
+                    clicked,
+                    skippedLinks,
+                    skippedRejected,
+                    candidates: candidates.length,
+                    accordionCandidates,
+                    tabCandidates,
+                    modalCandidates,
+                    modalsAttempted,
+                    modalsExpanded,
+                    tabsExpanded,
+                    accordionsExpanded
+                };
             }
             """,
-            {"maxClicks": max(0, max_clicks - clicked)}
+            {
+                "maxClicks": max(0, max_clicks - clicked),
+                "includeModals": bool(include_modals),
+            }
         )
 
         if isinstance(dom_result, dict):
-            clicked += int(dom_result.get("clicked") or 0)
+            dom_clicked = int(dom_result.get("clicked") or 0)
+            clicked += dom_clicked
+            diagnostics["accordionsFound"] += int(dom_result.get("accordionCandidates") or 0)
+            diagnostics["tabsFound"] += int(dom_result.get("tabCandidates") or 0)
+            diagnostics["modalsAttempted"] += int(dom_result.get("modalCandidates") or 0)
+            diagnostics["accordionsExpanded"] += int(dom_result.get("accordionsExpanded") or 0)
+            diagnostics["tabsExpanded"] += int(dom_result.get("tabsExpanded") or 0)
+            diagnostics["modalsExpanded"] += int(dom_result.get("modalsExpanded") or 0)
     except Exception as exc:
         warnings.append(f"DOM accordion expansion failed: {str(exc)[:120]}")
+        diagnostics["expansionErrors"].append(f"DOM accordion expansion failed: {str(exc)[:120]}")
 
     if preserve_url:
         try:
@@ -2942,6 +3083,7 @@ async def expand_details_and_tabs(page, max_clicks: int = 80, warnings: list = N
         except PlaywrightTimeoutError:
             pass
         await asyncio.sleep(1)
+    return diagnostics
 
 
 def has_any_keyword(text: str, keywords) -> bool:
@@ -6340,7 +6482,233 @@ def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate)
     """
     Return True if candidate is safe enough for Phase 2 detail-page rendering.
     """
-    return not detail_candidate_skip_reason(candidate)
+    return is_depth_one_eligible(candidate).eligible
+
+
+DEPTH_ONE_AWARD_RE = re.compile(
+    r"\b(BA|BSc|BEng|MEng|BBA|LLB|MA|MSc|MBA|LLM|MRes|MPhil|PhD|DPhil|"
+    r"Foundation Degree|FdA|FdSc|HND|HNC|Diploma|Certificate|"
+    r"Postgraduate Certificate|Postgraduate Diploma)\b",
+    re.IGNORECASE,
+)
+DEPTH_ONE_GENERIC_TITLE_RE = re.compile(
+    r"^(online courses?|undergraduate courses?|postgraduate courses?|all courses?|courses?|"
+    r"course search|degree shows?(?:\s+20\d{2})?|exchange programme|study abroad|"
+    r"course overview|live q&a|open days?|events?)$",
+    re.IGNORECASE,
+)
+DEPTH_ONE_GENERIC_PATH_RE = re.compile(
+    r"/(events?|news|blogs?|open-days?|degree-shows?|courses/(?:online|undergraduate|"
+    r"postgraduate|search)|campuses/exchange-programme|study-abroad|exchange-programme)"
+    r"(?:/|$|\?)",
+    re.IGNORECASE,
+)
+DEPTH_ONE_GENERIC_TEXT_RE = re.compile(
+    r"\b(event|open day|live q&a|degree show|study abroad|exchange programme|"
+    r"course search|all courses|online courses)\b",
+    re.IGNORECASE,
+)
+
+
+def is_generic_programme_title(value: str) -> bool:
+    title = " ".join(str(value or "").split()).strip()
+    canonical = re.sub(r"\s+[|\-–—]\s+.*$", "", title).strip()
+    return bool(
+        not canonical
+        or DEPTH_ONE_GENERIC_TITLE_RE.fullmatch(canonical)
+    )
+
+
+def _candidate_title_tokens(value: str) -> set[str]:
+    ignored = {
+        "the", "and", "with", "for", "from", "course", "programme", "program",
+        "degree", "honours", "hons", "bachelor", "bachelors", "master", "masters",
+        "undergraduate", "postgraduate", "online", "study", "of", "in", "at",
+        "ba", "bsc", "beng", "meng", "bba", "llb", "ma", "msc", "mba", "llm",
+        "mres", "mphil", "phd", "fda", "fdsc", "hnd", "hnc",
+    }
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", str(value or "").lower())
+        if len(token) >= 3 and token not in ignored
+    }
+
+
+def candidate_title_url_consistency(
+    candidate: CrawlProgrammeCandidate,
+) -> tuple[int, list[str], str]:
+    title = candidate.name or ""
+    url = candidate.resolvedUrl or candidate.url or ""
+    lower_title = title.lower()
+    lower_url = unquote(url).lower()
+    title_tokens = _candidate_title_tokens(title)
+    slug_tokens = set(slug_tokens_from_url(url))
+    flags: list[str] = []
+    reasons: list[str] = []
+    score = 50
+
+    bachelor_title = bool(re.search(r"\b(ba|bsc|beng|bba|llb|bachelor|undergraduate|foundation)\b", lower_title))
+    master_title = bool(re.search(r"\b(ma|msc|meng|mba|llm|mres|master|postgraduate)\b", lower_title))
+    bachelor_url = bool(re.search(r"/(undergraduate|bachelor)|[-_/](ba|bsc|beng|bba|llb)(?:[-_/]|$)", lower_url))
+    master_url = bool(re.search(r"/(postgraduate|masters?)|[-_/](ma|msc|meng|mba|llm|mres)(?:[-_/]|$)", lower_url))
+
+    if bachelor_title and master_url and not bachelor_url:
+        score -= 45
+        reasons.append("candidate title indicates undergraduate/bachelor level but URL indicates master/postgraduate")
+    if master_title and bachelor_url and not master_url:
+        score -= 45
+        reasons.append("candidate title indicates master/postgraduate level but URL indicates undergraduate/bachelor")
+
+    if title_tokens and slug_tokens:
+        overlap = title_tokens & slug_tokens
+        ratio = len(overlap) / max(1, min(len(title_tokens), len(slug_tokens)))
+        if ratio >= 0.6:
+            score += 30
+            reasons.append("strong title/URL subject token overlap")
+        elif ratio >= 0.3:
+            score += 12
+            reasons.append("partial title/URL subject token overlap")
+        elif len(title_tokens) >= 2 and len(slug_tokens) >= 2:
+            score -= 30
+            reasons.append("candidate subject tokens are mostly absent from URL slug")
+
+    if DEPTH_ONE_AWARD_RE.search(title):
+        score += 10
+    if is_generic_programme_title(title):
+        score -= 60
+        reasons.append("generic candidate title")
+
+    score = max(0, min(100, score))
+    if score < 45:
+        flags.append("title_url_mismatch")
+    return score, flags, "; ".join(reasons)
+
+
+def is_depth_one_eligible(
+    candidate: CrawlProgrammeCandidate,
+) -> DepthOneEligibilityResult:
+    if not candidate:
+        return DepthOneEligibilityResult(skipReason="missing candidate")
+
+    title = " ".join(str(candidate.name or "").split()).strip()
+    url = candidate.resolvedUrl or candidate.url or ""
+    lower_blob = f"{title} {url}".lower()
+    candidate_kind = candidate.candidateKind or ""
+    route_kind = candidate.routeKind or ""
+    quality_flags = list(candidate.qualityFlags or [])
+    confidence = int(candidate.confidence or 0)
+    score = confidence
+    needs_review = False
+    skip_reason = ""
+    explicit_api = candidate_kind == "programme_record_api"
+    award_title = bool(DEPTH_ONE_AWARD_RE.search(title))
+    enrichment_page_type = classify_field_enrichment_page_type(title, url)
+
+    if candidate_kind not in {"programme_detail", "programme_record_api"}:
+        skip_reason = (
+            f"candidate classification is {candidate_kind or 'unknown'}, "
+            "not a programme detail/record"
+        )
+    elif route_kind and route_kind not in {"course_detail", "api_programme_record"}:
+        skip_reason = f"route classification is {route_kind}, not a programme detail route"
+    elif not url:
+        skip_reason = "candidate has no detail URL"
+    elif is_probable_homepage_url(url):
+        skip_reason = "homepage/root URL"
+    elif DEPTH_ONE_GENERIC_PATH_RE.search(url):
+        skip_reason = "generic/category/event/non-programme URL"
+    elif is_generic_programme_title(title):
+        skip_reason = "generic/category/non-programme title"
+    elif DEPTH_ONE_GENERIC_TEXT_RE.search(title) and not DEPTH_ONE_AWARD_RE.search(title):
+        skip_reason = "event/category title without programme award signal"
+    elif (
+        enrichment_page_type
+        in {
+            "entry_requirements_page",
+            "english_requirements_page",
+            "fees_page",
+            "funding_page",
+            "general_admissions_page",
+        }
+        and not award_title
+    ):
+        skip_reason = f"field enrichment source classified as {enrichment_page_type}"
+
+    blocking_flag_reasons = {
+        "missing_url": "candidate has no detail URL",
+        "api_record_no_url": "programme API record has no visitable URL",
+        "subject_url_leak": "subject listing/source page",
+        "listing_url_leak": "listing/search/category page",
+        "support_url_leak": "support/fees/requirements page",
+        "media_url_leak": "media/image/banner asset",
+        "news_url_leak": "news/events/blog page",
+        "irrelevant_url_leak": "irrelevant/legal/generic page",
+        "redirect_like_url_without_resolved_target": "unresolved redirect wrapper",
+        "quality_check_failed": "candidate quality check failed",
+    }
+    if not skip_reason:
+        for flag in quality_flags:
+            if flag in blocking_flag_reasons:
+                skip_reason = blocking_flag_reasons[flag]
+                break
+            if str(flag).startswith("unexpected_candidateKind"):
+                skip_reason = f"unexpected candidate kind flag: {flag}"
+                break
+            if str(flag).startswith("suspicious_routeKind"):
+                skip_reason = f"suspicious route classification: {flag}"
+                break
+
+    detail_route = bool(
+        explicit_programme_detail_route_reason(title, url)
+        or (route_kind == "course_detail" and not is_search_or_listing_url(url))
+    )
+    subject_specific = len(_candidate_title_tokens(title)) >= 1 and not is_generic_programme_title(title)
+    strong_positive = explicit_api or award_title or (detail_route and subject_specific)
+
+    if not skip_reason and not strong_positive:
+        skip_reason = "candidate lacks a strong individual programme signal"
+
+    consistency_score, consistency_flags, consistency_reason = candidate_title_url_consistency(candidate)
+    for flag in consistency_flags:
+        if flag not in quality_flags:
+            quality_flags.append(flag)
+    if consistency_score < 45:
+        needs_review = True
+        score -= 30
+    elif consistency_score < 60:
+        needs_review = True
+        score -= 10
+    else:
+        score += min(20, consistency_score - 50)
+
+    if explicit_api:
+        score += 35
+    elif candidate.source == "anchor":
+        score += 20
+    elif candidate.source == "text_block":
+        score -= 10
+        needs_review = needs_review or not award_title
+    if award_title:
+        score += 25
+    if not candidate.level:
+        score -= 5
+    if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
+        skip_reason = (
+            f"candidate confidence {confidence} is below "
+            f"{PROGRAMME_CANDIDATE_MIN_CONFIDENCE}"
+        )
+    if "title_url_mismatch" in quality_flags:
+        needs_review = True
+
+    return DepthOneEligibilityResult(
+        eligible=not bool(skip_reason),
+        skipReason=skip_reason,
+        qualityFlags=list(dict.fromkeys(quality_flags))[:30],
+        needsReview=needs_review,
+        eligibilityScore=max(0, min(200, score)),
+        consistencyScore=consistency_score,
+        consistencyReason=consistency_reason,
+    )
 
 
 def detail_candidate_skip_reason(candidate: CrawlProgrammeCandidate) -> str:
@@ -6350,64 +6718,10 @@ def detail_candidate_skip_reason(candidate: CrawlProgrammeCandidate) -> str:
     Selection remains downstream of the existing candidate classifier. This
     function only interprets its kind, route, confidence, and quality flags.
     """
-    if not candidate:
-        return "missing candidate"
-
-    candidate_kind = getattr(candidate, "candidateKind", "") or ""
-    route_kind = getattr(candidate, "routeKind", "") or ""
-    quality_flags = list(getattr(candidate, "qualityFlags", []) or [])
-    confidence = int(getattr(candidate, "confidence", 0) or 0)
-    url_kind = getattr(candidate, "urlKind", "") or ""
-    url = getattr(candidate, "resolvedUrl", "") or getattr(candidate, "url", "")
-
-    allowed_kinds = {"programme_detail", "programme_record_api"}
-    allowed_routes = {"course_detail", "api_programme_record"}
-
-    if candidate_kind not in allowed_kinds:
-        readable_kind = candidate_kind or "unknown"
-        return f"candidate classification is {readable_kind}, not a programme detail/record"
-
-    if route_kind and route_kind not in allowed_routes:
-        return f"route classification is {route_kind}, not a programme detail route"
-
-    if confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE:
-        return (
-            f"candidate confidence {confidence} is below "
-            f"{PROGRAMME_CANDIDATE_MIN_CONFIDENCE}"
-        )
-
-    blocking_flags = {
-        "missing_url": "candidate has no detail URL",
-        "api_record_no_url": "programme API record has no visitable URL",
-        "subject_url_leak": "subject listing/source page",
-        "support_url_leak": "support/fees/requirements page",
-        "media_url_leak": "media/image/banner asset",
-        "news_url_leak": "news/events/blog page",
-        "irrelevant_url_leak": "irrelevant/legal/generic page",
-        "redirect_like_url_without_resolved_target": "unresolved redirect wrapper",
-        "quality_check_failed": "candidate quality check failed",
-    }
-    for flag in quality_flags:
-        if flag in blocking_flags:
-            return blocking_flags[flag]
-        if str(flag).startswith("unexpected_candidateKind"):
-            return f"unexpected candidate kind flag: {flag}"
-        if str(flag).startswith("suspicious_routeKind"):
-            return f"suspicious route classification: {flag}"
-
-    if url_kind == "api_record_no_url":
-        return "programme API record has no visitable URL"
-
-    if not url:
-        return "candidate has no detail URL"
-
-    if is_probable_homepage_url(url):
-        return "homepage/root URL"
-
-    return ""
+    return is_depth_one_eligible(candidate).skipReason
 
 
-def detail_candidate_priority(candidate: CrawlProgrammeCandidate) -> tuple[int, int]:
+def detail_candidate_priority(candidate: CrawlProgrammeCandidate) -> tuple[int, int, int, int]:
     candidate_kind = getattr(candidate, "candidateKind", "") or ""
     url_kind = getattr(candidate, "urlKind", "") or ""
     url = (
@@ -6415,7 +6729,8 @@ def detail_candidate_priority(candidate: CrawlProgrammeCandidate) -> tuple[int, 
         or getattr(candidate, "url", "")
         or ""
     ).lower()
-    score = 0
+    eligibility = is_depth_one_eligible(candidate)
+    score = eligibility.eligibilityScore
 
     if candidate_kind == "programme_detail":
         score += 50
@@ -6448,7 +6763,17 @@ def detail_candidate_priority(candidate: CrawlProgrammeCandidate) -> tuple[int, 
     if "/programmes/" in url or "/programs/" in url:
         score += 15
 
-    return (score, int(getattr(candidate, "confidence", 0) or 0))
+    source_priority = {
+        "api": 3,
+        "anchor": 2,
+        "text_block": 1,
+    }.get((candidate.source or "").lower(), 0)
+    return (
+        0 if eligibility.needsReview else 1,
+        source_priority,
+        score,
+        int(getattr(candidate, "confidence", 0) or 0),
+    )
 
 
 def select_detail_candidates_for_phase2(
@@ -6458,25 +6783,25 @@ def select_detail_candidates_for_phase2(
     """
     Select a capped list of ready programme candidates for detail-page extraction.
     """
-    ready = [
-        c for c in candidates
-        if candidate_is_ready_for_detail_extraction(c)
-    ]
-
-    ready.sort(key=detail_candidate_priority, reverse=True)
-    return ready[:max_detail_pages]
+    selected_tasks, _diagnostics = build_detail_extraction_tasks(
+        candidates,
+        max_detail_pages=max_detail_pages,
+        extraction_mode="audit",
+    )
+    return [candidate for candidate, _task in selected_tasks]
 
 
 async def render_programme_detail_page_for_markdown(
     context,
     url: str,
     warnings: list[str],
-) -> tuple[str, int, int, list[str]]:
+    expand_accordions: bool = True,
+) -> tuple[str, int, int, list[str], dict]:
     """
     Render one programme detail page and return HTML.
 
     Returns:
-        html, http_status, render_time_ms, page_warnings
+        html, http_status, render_time_ms, page_warnings, render diagnostics
     """
     del warnings
 
@@ -6484,6 +6809,16 @@ async def render_programme_detail_page_for_markdown(
     page = None
     status_code = 0
     start = time.time()
+    expansion_diagnostics = {
+        "accordionsFound": 0,
+        "accordionsExpanded": 0,
+        "tabsFound": 0,
+        "tabsExpanded": 0,
+        "modalsAttempted": 0,
+        "modalsExpanded": 0,
+        "expansionErrors": [],
+    }
+    expansion_elapsed_ms = 0
 
     try:
         page = await context.new_page()
@@ -6523,24 +6858,30 @@ async def render_programme_detail_page_for_markdown(
         except Exception as e:
             page_warnings.append(f"Auto-scroll skipped/failed: {str(e)[:100]}")
 
-        try:
+        if expand_accordions:
+            expansion_started = time.monotonic()
             try:
-                await expand_details_and_tabs(
-                    page,
-                    max_clicks=20,
-                    warnings=page_warnings,
-                    preserve_url=True,
-                )
-            except TypeError:
-                await expand_details_and_tabs(
-                    page,
-                    max_clicks=20,
-                    warnings=page_warnings,
-                )
-        except NameError:
-            pass
-        except Exception as e:
-            page_warnings.append(f"Accordion/tab expansion skipped/failed: {str(e)[:100]}")
+                try:
+                    expansion_diagnostics = await expand_details_and_tabs(
+                        page,
+                        max_clicks=20,
+                        warnings=page_warnings,
+                        preserve_url=True,
+                        include_modals=True,
+                    )
+                except TypeError:
+                    expansion_diagnostics = await expand_details_and_tabs(
+                        page,
+                        max_clicks=20,
+                        warnings=page_warnings,
+                    )
+            except NameError:
+                pass
+            except Exception as e:
+                message = f"Accordion/tab expansion skipped/failed: {str(e)[:100]}"
+                page_warnings.append(message)
+                expansion_diagnostics["expansionErrors"].append(message)
+            expansion_elapsed_ms = int((time.monotonic() - expansion_started) * 1000)
 
         try:
             await asyncio.sleep(POST_LOAD_WAIT_MS / 1000)
@@ -6568,8 +6909,39 @@ async def render_programme_detail_page_for_markdown(
                 "No sufficiently rich primary content region was found; used full rendered HTML."
             )
         render_ms = int((time.time() - start) * 1000)
+        page_title = ""
+        try:
+            page_title = " ".join(
+                (await page.locator("h1").first.inner_text(timeout=1500)).split()
+            ).strip()
+        except Exception:
+            try:
+                page_title = " ".join((await page.title()).split()).strip()
+            except Exception:
+                page_title = ""
 
-        return html, status_code, render_ms, page_warnings
+        links = []
+        try:
+            links = await page.eval_on_selector_all(
+                "a[href]",
+                """
+                els => els.map(a => ({
+                    text: (a.innerText || a.textContent || a.getAttribute('aria-label') || '')
+                        .replace(/\\s+/g, ' ').trim().slice(0, 250),
+                    href: a.href || ''
+                })).filter(x => x.href)
+                """
+            )
+        except Exception:
+            links = []
+
+        return html, status_code, render_ms, page_warnings, {
+            **expansion_diagnostics,
+            "accordionExpansionElapsedMs": expansion_elapsed_ms,
+            "pageTitle": page_title,
+            "links": links[:500],
+            "sourceUsed": "rendered",
+        }
 
     finally:
         if page:
@@ -6585,6 +6957,7 @@ async def extract_single_programme_from_detail_markdown(
     candidate: CrawlProgrammeCandidate,
     request: CrawlRequest,
     warnings: list[str],
+    timing_diagnostics: Optional[dict] = None,
 ) -> tuple[list[ExtractedProgram], str, list[str]]:
     """
     Extract one programme record from a programme detail page markdown.
@@ -6629,6 +7002,7 @@ Important:
         instruction_prefix=detail_instruction,
         max_programmes=1,
         page_type=page_type,
+        timing_diagnostics=timing_diagnostics,
     )
     extraction_warnings.extend(model_warnings or [])
 
@@ -6639,6 +7013,7 @@ async def extract_single_catalog_row_from_detail_markdown(
     markdown: str,
     url: str,
     candidate: CrawlProgrammeCandidate,
+    timing_diagnostics: Optional[dict] = None,
 ) -> tuple[list[CatalogCourseRow], str, list[str]]:
     """
     Extract at most one catalog row from one programme detail page.
@@ -6652,6 +7027,11 @@ async def extract_single_catalog_row_from_detail_markdown(
         page_type="detail",
     )
     warnings = list(diagnostics.get("parserWarnings") or [])
+    if timing_diagnostics is not None:
+        timing_diagnostics.update({
+            "modelCallElapsedMs": int(diagnostics.get("modelCallElapsedMs", 0)),
+            "parseElapsedMs": int(diagnostics.get("parseElapsedMs", 0)),
+        })
 
     if len(rows) > 1:
         candidate_url_key = normalise_candidate_url(
@@ -6723,6 +7103,8 @@ def _is_weak_extracted_value(field_name: str, value: str) -> bool:
             "learn more",
         }
         return lower in generic_names or len(text) < 5
+    if field_name in {"level", "levelOfStudy"}:
+        return lower in {"", "other", "unknown", "not specified"}
     if field_name in {"description", "entry_requirements_general", "entry_requirements_international"}:
         return len(text) < 30
     if field_name in {"fees", "duration", "location", "language", "modeOfStudy"}:
@@ -6759,14 +7141,97 @@ def merge_audit_programme(
 
 def catalog_row_from_candidate(candidate: CrawlProgrammeCandidate) -> CatalogCourseRow:
     source_url = candidate.resolvedUrl or candidate.url or ""
+    candidate_level = str(candidate.level or "").strip()
+    level_blob = f"{candidate_level} {candidate.name or ''}".lower()
+    if re.search(r"\b(foundation|foundation degree|foundation year|fda|fdsc)\b", level_blob):
+        normalized_level = "Foundation"
+    elif re.search(r"\b(diploma|certificate|pgdip|pgcert|hnd|hnc)\b", level_blob):
+        normalized_level = "Certificate / Diploma"
+    else:
+        normalized_level = normalize_catalog_level_of_study(
+            candidate_level,
+            candidate.name or "",
+        )
     return CatalogCourseRow(
         courseName=candidate.name or "",
         courseUrl=source_url,
-        levelOfStudy=normalize_catalog_level_of_study(
-            candidate.level or "",
-            candidate.name or "",
-        ),
+        levelOfStudy=normalized_level,
     )
+
+
+def extract_ucas_entry_requirement_from_text(value: str) -> str:
+    patterns = [
+        r"\b\d{2,3}\s*[-–]\s*\d{2,3}\s+(?:new\s+)?UCAS(?:\s+tariff)?\s+points?\b",
+        r"\b\d{2,3}\s+(?:new\s+)?UCAS(?:\s+tariff)?\s+points?\b",
+        r"\bUCAS(?:\s+tariff)?\s+(?:points?\s*)?[:\-]?\s*\d{2,3}(?:\s*[-–]\s*\d{2,3})?\b",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, value or "", re.IGNORECASE)
+        if match:
+            return " ".join(match.group(0).split())
+    return ""
+
+
+def detail_title_should_replace_candidate(
+    candidate: CrawlProgrammeCandidate,
+    detail_title: str,
+) -> bool:
+    title = " ".join(str(detail_title or "").split()).strip()
+    if is_generic_programme_title(title) or len(title) > 220:
+        return False
+    detail_candidate = CrawlProgrammeCandidate(
+        name=title,
+        url=candidate.resolvedUrl or candidate.url or "",
+        resolvedUrl=candidate.resolvedUrl or candidate.url or "",
+        confidence=candidate.confidence,
+        candidateKind="programme_detail",
+        routeKind="course_detail",
+    )
+    detail_score, _flags, _reason = candidate_title_url_consistency(detail_candidate)
+    original_score, original_flags, _original_reason = candidate_title_url_consistency(candidate)
+    candidate_title = " ".join(str(candidate.name or "").split()).strip()
+    candidate_tokens = _candidate_title_tokens(candidate_title)
+    detail_tokens = _candidate_title_tokens(title)
+    detail_adds_award = bool(
+        DEPTH_ONE_AWARD_RE.search(title)
+        and not DEPTH_ONE_AWARD_RE.search(candidate_title)
+    )
+    detail_is_clearer_superset = bool(
+        candidate_tokens
+        and candidate_tokens.issubset(detail_tokens)
+        and normalise_candidate_name(title) != normalise_candidate_name(candidate_title)
+    )
+    return (
+        "title_url_mismatch" in original_flags
+        or is_generic_programme_title(candidate.name or "")
+        or detail_adds_award
+        or detail_is_clearer_superset
+        or detail_score >= original_score + 15
+    )
+
+
+def is_generic_detail_result(record, source_url: str = "") -> bool:
+    data = _model_to_dict(record)
+    name = data.get("name") or data.get("courseName") or ""
+    if is_generic_programme_title(name):
+        return True
+    return bool(
+        DEPTH_ONE_GENERIC_PATH_RE.search(source_url or "")
+        and not DEPTH_ONE_AWARD_RE.search(name)
+    )
+
+
+def filter_generic_depth_one_records(records: list) -> tuple[list, int]:
+    kept = []
+    rejected = 0
+    for record in records or []:
+        data = _model_to_dict(record)
+        source_url = data.get("url") or data.get("courseUrl") or ""
+        if is_generic_detail_result(record, source_url):
+            rejected += 1
+            continue
+        kept.append(record)
+    return kept, rejected
 
 
 def audit_programme_from_candidate(candidate: CrawlProgrammeCandidate) -> ExtractedProgram:
@@ -6879,6 +7344,528 @@ def merge_catalog_row_collections(
     return merged
 
 
+def critical_detail_fields_missing(record, extraction_mode: str) -> list[str]:
+    data = _model_to_dict(record)
+    if extraction_mode == "catalog":
+        fields = [
+            "fees",
+            "credits",
+            "ucasEntryRequirements",
+        ]
+    else:
+        fields = [
+            "fee_international",
+            "fee_domestic",
+            "fee_eu",
+            "entry_requirements_general",
+            "entry_requirements_international",
+            "entry_ielts",
+            "entry_toefl",
+            "entry_pte",
+            "entry_duolingo",
+            "entry_cambridge",
+            "ucasEntryRequirements",
+            "intake_dates",
+            "application_deadline",
+        ]
+    return [
+        field for field in fields
+        if _is_weak_extracted_value(field, str(data.get(field) or ""))
+    ]
+
+
+def build_detail_field_sources(record, source_url: str, extraction_mode: str) -> dict:
+    data = _model_to_dict(record)
+    fields = (
+        list(CatalogCourseRow.model_fields)
+        if extraction_mode == "catalog"
+        else list(ExtractedProgram.model_fields)
+    )
+    return {
+        field: {
+            "sourceType": "programme_detail",
+            "sourceUrl": source_url,
+            "sourcePageType": "programme_detail",
+            "matchedScope": {},
+            "confidence": 5,
+            "matchReason": "value extracted from programme detail page",
+            "sourceTextSnippet": "",
+        }
+        for field in fields
+        if str(data.get(field) or "").strip()
+    }
+
+
+def apply_scoped_enrichment_rules(
+    record,
+    rules: list[ScopedEnrichmentRule],
+    context: dict,
+    extraction_mode: str,
+) -> tuple[object, dict, dict]:
+    data = _model_to_dict(record)
+    allowed_fields = (
+        set(CatalogCourseRow.model_fields)
+        if extraction_mode == "catalog"
+        else set(ExtractedProgram.model_fields)
+    )
+    candidates_by_field: dict[str, list[tuple[int, ScopedEnrichmentRule, str]]] = {}
+    rejected = 0
+    ambiguous = 0
+
+    for rule in rules or []:
+        target_field = rule.fieldName
+        if extraction_mode == "catalog":
+            if target_field in {"fee_international", "fee_domestic", "fee_eu", "fees"}:
+                target_field = "fees"
+            elif target_field == "credits":
+                target_field = "credits"
+            elif target_field != "ucasEntryRequirements":
+                continue
+        elif target_field == "fees":
+            fee_status = str((rule.scope or {}).get("feeStatus") or "").lower()
+            if fee_status == "international":
+                target_field = "fee_international"
+            elif fee_status in {"home", "uk", "domestic", "local"}:
+                target_field = "fee_domestic"
+            elif fee_status == "eu":
+                target_field = "fee_eu"
+            else:
+                rejected += 1
+                ambiguous += 1
+                continue
+
+        if target_field not in allowed_fields:
+            continue
+        if not _is_weak_extracted_value(target_field, str(data.get(target_field) or "")):
+            continue
+
+        matched, score, reason = match_scoped_enrichment_rule(rule, context)
+        if not matched:
+            rejected += 1
+            if "ambiguous" in reason or "needs review" in reason:
+                ambiguous += 1
+            continue
+        candidates_by_field.setdefault(target_field, []).append((score, rule, reason))
+
+    field_sources = {}
+    filled = 0
+    matched_count = 0
+    for field_name, matches in candidates_by_field.items():
+        matches.sort(key=lambda item: item[0], reverse=True)
+        if extraction_mode == "catalog" and field_name == "fees":
+            best_by_status: dict[str, tuple[int, ScopedEnrichmentRule, str]] = {}
+            conflicting_statuses: set[str] = set()
+            for match in matches:
+                score, rule, reason = match
+                status = str((rule.scope or {}).get("feeStatus") or "fee").lower()
+                existing = best_by_status.get(status)
+                if existing is None or score > existing[0]:
+                    best_by_status[status] = match
+                elif score == existing[0] and rule.value != existing[1].value:
+                    conflicting_statuses.add(status)
+            parts = []
+            source_rules = []
+            for status, match in best_by_status.items():
+                if status in conflicting_statuses:
+                    ambiguous += 1
+                    rejected += 1
+                    continue
+                _score, rule, reason = match
+                label = "" if status == "fee" else f"{status.title()}: "
+                parts.append(f"{label}{rule.value}")
+                source_rules.append((rule, reason))
+            if parts:
+                data["fees"] = " / ".join(parts)
+                filled += 1
+                matched_count += len(source_rules)
+                first_rule, first_reason = source_rules[0]
+                field_sources["fees"] = {
+                    "sourceType": "field_enrichment",
+                    "sourceUrl": first_rule.sourceUrl,
+                    "sourcePageType": first_rule.sourcePageType,
+                    "matchedScope": [rule.scope for rule, _reason in source_rules],
+                    "confidence": max(rule.confidence for rule, _reason in source_rules),
+                    "matchReason": "; ".join(reason for _rule, reason in source_rules),
+                    "sourceTextSnippet": "\n".join(
+                        rule.sourceTextSnippet for rule, _reason in source_rules
+                    )[:1500],
+                }
+            continue
+
+        best_score, best_rule, match_reason = matches[0]
+        if len(matches) > 1 and matches[1][0] == best_score and matches[1][1].value != best_rule.value:
+            ambiguous += 1
+            rejected += len(matches)
+            continue
+
+        value = best_rule.value
+        if extraction_mode == "catalog" and field_name == "fees":
+            fee_status = str((best_rule.scope or {}).get("feeStatus") or "").strip()
+            if fee_status:
+                value = f"{fee_status.title()}: {value}"
+        if extraction_mode == "catalog" and field_name == "credits":
+            amount_match = re.search(r"\b(\d{1,3})\b", value)
+            unit_match = re.search(
+                r"\b(ECTS|UK credits?|US credits?|credit hours?)\b",
+                value,
+                re.IGNORECASE,
+            )
+            data["credits"] = amount_match.group(1) if amount_match else value
+            if unit_match and _is_weak_extracted_value("creditsUnit", str(data.get("creditsUnit") or "")):
+                data["creditsUnit"] = unit_match.group(1)
+        elif extraction_mode == "audit" and field_name in {
+            "fee_international",
+            "fee_domestic",
+            "fee_eu",
+        }:
+            amount_match = re.search(
+                r"(?:£|€|\$|GBP|EUR|USD|AUD|CAD)\s?([\d,.]+(?:\s*[-–]\s*[\d,.]+)?)",
+                value,
+                re.IGNORECASE,
+            )
+            data[field_name] = amount_match.group(1) if amount_match else value
+            if _is_weak_extracted_value("currency", str(data.get("currency") or "")):
+                upper = value.upper()
+                if "£" in value or "GBP" in upper:
+                    data["currency"] = "GBP"
+                elif "€" in value or "EUR" in upper:
+                    data["currency"] = "EUR"
+                elif "$" in value or "USD" in upper:
+                    data["currency"] = "USD"
+            if _is_weak_extracted_value("fee_per", str(data.get("fee_per") or "")):
+                lower_value = value.lower()
+                for period in ["per year", "per semester", "per term", "per credit", "total"]:
+                    if period in lower_value:
+                        data["fee_per"] = period
+                        break
+        else:
+            data[field_name] = value
+
+        matched_count += 1
+        filled += 1
+        field_sources[field_name] = {
+            "sourceType": "cache" if "cache" in best_rule.matchReason.lower() else "field_enrichment",
+            "sourceUrl": best_rule.sourceUrl,
+            "sourcePageType": best_rule.sourcePageType,
+            "matchedScope": best_rule.scope,
+            "confidence": best_rule.confidence,
+            "matchReason": match_reason,
+            "sourceTextSnippet": best_rule.sourceTextSnippet,
+        }
+
+    model = CatalogCourseRow(**data) if extraction_mode == "catalog" else ExtractedProgram(**data)
+    return model, field_sources, {
+        "rulesMatched": matched_count,
+        "rulesRejected": rejected,
+        "fieldsFilled": filled,
+        "fieldsSkippedAmbiguous": ambiguous,
+    }
+
+
+def build_scoped_enrichment_system_prompt(target_context: dict, page_type: str) -> str:
+    return f"""Extract scoped university field-enrichment rules from only the provided relevant snippets.
+
+Return strict JSON only:
+{{"rules":[{{"fieldName":"","value":"","scope":{{"programmeName":"","level":"","subject":"","campus":"","mode":"","feeStatus":"","academicYear":"","appliesUnlessOtherwiseStated":false}},"isUniversal":false,"confidence":0,"needsReview":false,"sourceTextSnippet":""}}]}}
+
+Target programme context: {json.dumps(target_context, ensure_ascii=False)}
+Source page type: {page_type}
+
+Rules:
+- Do not guess, average, normalize, or invent fees or requirements.
+- Do not use unrelated rows or collapse different rows into one generic rule.
+- Do not cross undergraduate/postgraduate, subject, programme, campus, mode, or fee-status scopes.
+- Home/UK fees never fill international fees and international fees never fill home/UK fees.
+- Online values never apply to on-campus programmes unless explicitly shared.
+- Preserve currencies, ranges, fee periods, academic years, and fee-status labels.
+- Preserve IELTS, TOEFL, PTE, Duolingo, Cambridge, CAE, and CPE names and scores.
+- UCAS points belong only in fieldName "ucasEntryRequirements"; never output "ucasTariff".
+- UCAS points are not credits/ECTS.
+- Use one rule per programme/table row where the source separates programmes.
+- Set isUniversal=true only when the snippet explicitly applies to all programmes/students.
+- Set appliesUnlessOtherwiseStated=true only when explicitly stated.
+- If scope is ambiguous, set needsReview=true.
+- Use empty strings for missing scope values.
+"""
+
+
+async def run_scoped_enrichment_model_extraction(
+    snippets: list[dict],
+    *,
+    target_context: dict,
+    source_url: str,
+    page_type: str,
+) -> tuple[list[ScopedEnrichmentRule], dict]:
+    if not OPENROUTER_API_KEY or not snippets:
+        return [], {"modelCallElapsedMs": 0, "parseElapsedMs": 0}
+
+    content = "\n\n".join(
+        f"SNIPPET {index + 1}\n{item.get('text', '')}"
+        for index, item in enumerate(snippets)
+    )
+    system_prompt = build_scoped_enrichment_system_prompt(target_context, page_type)
+    model_started = time.monotonic()
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        response = await client.post(
+            OPENROUTER_URL,
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "HTTP-Referer": "https://www.uniscrape.com",
+                "X-Title": "UniScrape",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": OPENROUTER_MODEL,
+                "max_tokens": 5000,
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content},
+                ],
+            },
+        )
+        response.raise_for_status()
+    model_ms = int((time.monotonic() - model_started) * 1000)
+
+    parse_started = time.monotonic()
+    raw_text = response.json()["choices"][0]["message"]["content"]
+    payload = extract_json_payload_from_model_text(raw_text)
+    raw_rules = payload.get("rules", []) if isinstance(payload, dict) else []
+    rules = []
+    for item in raw_rules:
+        if not isinstance(item, dict):
+            continue
+        field_name = str(item.get("fieldName") or "")
+        if field_name == "ucasTariff":
+            field_name = "ucasEntryRequirements"
+        if field_name not in {
+            "fees", "fee_international", "fee_domestic", "fee_eu",
+            "entry_requirements_general", "entry_requirements_international",
+            "entry_ielts", "entry_toefl", "entry_pte", "entry_duolingo",
+            "entry_cambridge", "ucasEntryRequirements", "credits",
+            "intake_dates", "application_deadline",
+        }:
+            continue
+        value = " ".join(str(item.get("value") or "").split()).strip()
+        if not value:
+            continue
+        rules.append(ScopedEnrichmentRule(
+            fieldName=field_name,
+            value=value,
+            normalizedValue=value,
+            sourceUrl=source_url,
+            sourcePageType=page_type,
+            sourceTextSnippet=str(item.get("sourceTextSnippet") or "")[:1500],
+            confidence=max(0, min(5, int(item.get("confidence") or 0))),
+            scope=item.get("scope") if isinstance(item.get("scope"), dict) else {},
+            isUniversal=bool(item.get("isUniversal")),
+            needsReview=bool(item.get("needsReview")),
+        ))
+    return rules, {
+        "modelCallElapsedMs": model_ms,
+        "parseElapsedMs": int((time.monotonic() - parse_started) * 1000),
+    }
+
+
+async def enrich_detail_record_with_scoped_pages(
+    *,
+    browser_context,
+    record,
+    candidate: CrawlProgrammeCandidate,
+    detail_title: str,
+    detail_links: list[dict],
+    extraction_mode: str,
+    request: CrawlRequest,
+    runtime: Optional[CrawlRuntimeBudget],
+    cache: dict,
+    enrichment_state: dict,
+    diagnostic: CrawlDetailExtractionDiagnostic,
+    warnings: list[str],
+):
+    started = time.monotonic()
+    diagnostic.fieldEnrichmentAttempted = True
+    diagnostic.fieldSources = build_detail_field_sources(
+        record,
+        candidate.resolvedUrl or candidate.url or "",
+        extraction_mode,
+    )
+
+    missing_fields = critical_detail_fields_missing(record, extraction_mode)
+    if not missing_fields:
+        diagnostic.fieldEnrichmentSkippedReason = "critical fields already populated"
+        diagnostic.fieldEnrichmentElapsedMs = int((time.monotonic() - started) * 1000)
+        return record
+    if runtime and runtime.detail_budget_exhausted():
+        diagnostic.fieldEnrichmentSkippedReason = "runtime budget low"
+        diagnostic.fieldEnrichmentElapsedMs = int((time.monotonic() - started) * 1000)
+        return record
+
+    all_enrichment_links = select_field_enrichment_links(
+        detail_links,
+        candidate.resolvedUrl or candidate.url or "",
+        limit=max(20, int(request.max_field_enrichment_links_per_programme) * 5),
+    )
+    diagnostic.fieldEnrichmentLinksFound = len(all_enrichment_links)
+    selected_links = all_enrichment_links[
+        :int(request.max_field_enrichment_links_per_programme)
+    ]
+    diagnostic.fieldEnrichmentLinksSelected = len(selected_links)
+    diagnostic.fieldEnrichmentLinks = selected_links
+    if not selected_links:
+        diagnostic.fieldEnrichmentSkippedReason = "no relevant same-domain enrichment links"
+        diagnostic.fieldEnrichmentElapsedMs = int((time.monotonic() - started) * 1000)
+        return record
+
+    programme_context = build_programme_scope_context(
+        candidate_name=candidate.name or "",
+        detail_name=detail_title,
+        url=candidate.resolvedUrl or candidate.url or "",
+        level=(
+            getattr(record, "levelOfStudy", "")
+            if extraction_mode == "catalog"
+            else getattr(record, "level", "")
+        ) or candidate.level,
+        location=getattr(record, "location", ""),
+        mode=(
+            getattr(record, "modeOfStudy", "")
+            if extraction_mode == "catalog"
+            else getattr(record, "mode", "")
+        ),
+        broad_subject=getattr(record, "broad_subject", ""),
+    )
+    collected_rules: list[ScopedEnrichmentRule] = []
+
+    for link in selected_links:
+        if runtime and runtime.detail_budget_exhausted():
+            diagnostic.fieldEnrichmentSkippedReason = "runtime budget exhausted during enrichment"
+            break
+
+        page_url = str(link.get("url") or "")
+        expected_type = str(link.get("pageType") or "support_enrichment")
+        cache_key = f"{normalise_crawl_url(page_url)}|{expected_type}"
+        cached = cache.get(cache_key) if request.use_scoped_enrichment_cache else None
+
+        if cached:
+            diagnostic.fieldEnrichmentPagesFromCache += 1
+            page_entry = cached
+        else:
+            if int(enrichment_state.get("pagesFetched", 0)) >= int(request.max_total_field_enrichment_pages):
+                diagnostic.fieldEnrichmentSkippedReason = "max_total_field_enrichment_pages cap reached"
+                break
+            try:
+                render_result = await render_programme_detail_page_for_markdown(
+                    context=browser_context,
+                    url=page_url,
+                    warnings=warnings,
+                    expand_accordions=bool(request.expand_enrichment_accordions),
+                )
+                html, _status, _render_ms, page_warnings, render_meta = render_result
+                diagnostic.warnings.extend(page_warnings or [])
+                diagnostic.fieldEnrichmentPagesFetched += 1
+                enrichment_state["pagesFetched"] = int(
+                    enrichment_state.get("pagesFetched", 0)
+                ) + 1
+
+                text = detail_text_from_html(
+                    html,
+                    limit=int(request.max_field_enrichment_chars_per_page),
+                )
+                actual_type = classify_field_enrichment_page_type(
+                    f"{render_meta.get('pageTitle', '')} {text[:4000]}",
+                    page_url,
+                )
+                if actual_type == "reject":
+                    diagnostic.fieldEnrichmentPagesFailed += 1
+                    continue
+                snippets = split_enrichment_snippets(
+                    text,
+                    max_chars=int(request.max_field_enrichment_chars_per_page),
+                )
+                deterministic_rules = extract_scoped_rules_from_snippets(
+                    snippets,
+                    source_url=page_url,
+                    source_page_type=actual_type,
+                )
+                page_entry = {
+                    "url": page_url,
+                    "pageType": actual_type,
+                    "snippets": snippets,
+                    "rules": deterministic_rules,
+                    "renderDiagnostics": render_meta,
+                    "modelRulesByContext": {},
+                }
+                if request.use_scoped_enrichment_cache:
+                    cache[cache_key] = page_entry
+            except Exception as exc:
+                diagnostic.fieldEnrichmentPagesFailed += 1
+                diagnostic.warnings.append(
+                    f"Field enrichment page failed: {page_url}: {str(exc)[:160]}"
+                )
+                continue
+
+        page_rules = list(page_entry.get("rules") or [])
+        if cached:
+            cached_rules = []
+            for rule in page_rules:
+                copied = rule.model_copy(deep=True)
+                copied.matchReason = "reused from scoped enrichment cache"
+                cached_rules.append(copied)
+            page_rules = cached_rules
+        relevant_snippets = select_relevant_enrichment_snippets(
+            page_entry.get("snippets") or [],
+            programme_context,
+            page_entry.get("pageType") or expected_type,
+            max_chars=int(request.max_field_enrichment_chars_per_page),
+        )
+
+        context_key = stable_text_hash(json.dumps(programme_context, sort_keys=True))
+        model_rules_by_context = page_entry.setdefault("modelRulesByContext", {})
+        model_rules = model_rules_by_context.get(context_key)
+        if model_rules is None and not page_rules and relevant_snippets and OPENROUTER_API_KEY:
+            try:
+                model_rules, model_timing = await run_scoped_enrichment_model_extraction(
+                    relevant_snippets,
+                    target_context=programme_context,
+                    source_url=page_url,
+                    page_type=page_entry.get("pageType") or expected_type,
+                )
+                diagnostic.fieldEnrichmentModelElapsedMs += int(
+                    model_timing.get("modelCallElapsedMs", 0)
+                )
+                model_rules_by_context[context_key] = model_rules
+            except Exception as exc:
+                diagnostic.warnings.append(
+                    f"Scoped enrichment model extraction failed for {page_url}: {str(exc)[:160]}"
+                )
+                model_rules = []
+        elif model_rules:
+            for rule in model_rules:
+                if "cache" not in rule.matchReason.lower():
+                    rule.matchReason = "reused from scoped enrichment cache"
+
+        collected_rules.extend(page_rules)
+        collected_rules.extend(model_rules or [])
+
+    diagnostic.fieldEnrichmentRulesExtracted = len(collected_rules)
+    enriched, sources, merge_stats = apply_scoped_enrichment_rules(
+        record,
+        collected_rules,
+        programme_context,
+        extraction_mode,
+    )
+    diagnostic.fieldEnrichmentRulesMatched = int(merge_stats["rulesMatched"])
+    diagnostic.fieldEnrichmentRulesRejected = int(merge_stats["rulesRejected"])
+    diagnostic.fieldEnrichmentFieldsFilled = int(merge_stats["fieldsFilled"])
+    diagnostic.fieldEnrichmentFieldsSkippedAmbiguous = int(
+        merge_stats["fieldsSkippedAmbiguous"]
+    )
+    diagnostic.fieldSources.update(sources)
+    if not sources and not diagnostic.fieldEnrichmentSkippedReason:
+        diagnostic.fieldEnrichmentSkippedReason = "no scoped enrichment rule matched"
+    diagnostic.fieldEnrichmentElapsedMs = int((time.monotonic() - started) * 1000)
+    return enriched
+
+
 def build_detail_extraction_tasks(
     candidates: list[CrawlProgrammeCandidate],
     *,
@@ -6888,18 +7875,49 @@ def build_detail_extraction_tasks(
     """
     Build a queue-shaped task list while keeping skipped candidates diagnosable.
     """
-    ranked = sorted(
+    ranked_all = sorted(
         list(candidates or []),
         key=detail_candidate_priority,
         reverse=True,
     )
+    clean_unique: list[CrawlProgrammeCandidate] = []
+    clean_variants: list[CrawlProgrammeCandidate] = []
+    review_unique: list[CrawlProgrammeCandidate] = []
+    review_variants: list[CrawlProgrammeCandidate] = []
+    ineligible: list[CrawlProgrammeCandidate] = []
+    seen_clean_names: set[str] = set()
+    seen_review_names: set[str] = set()
+
+    for candidate in ranked_all:
+        eligibility = is_depth_one_eligible(candidate)
+        if not eligibility.eligible:
+            ineligible.append(candidate)
+            continue
+        name_key = normalise_candidate_name(candidate.name or "")
+        if eligibility.needsReview:
+            if name_key and name_key in seen_review_names:
+                review_variants.append(candidate)
+            else:
+                review_unique.append(candidate)
+                if name_key:
+                    seen_review_names.add(name_key)
+        else:
+            if name_key and name_key in seen_clean_names:
+                clean_variants.append(candidate)
+            else:
+                clean_unique.append(candidate)
+                if name_key:
+                    seen_clean_names.add(name_key)
+
+    ranked = clean_unique + clean_variants + review_unique + review_variants + ineligible
     selected_tasks: list[tuple[CrawlProgrammeCandidate, CrawlDetailExtractionDiagnostic]] = []
     all_tasks: list[CrawlDetailExtractionDiagnostic] = []
     selected_count = 0
 
     for index, candidate in enumerate(ranked):
         resolved_url = candidate.resolvedUrl or candidate.url or ""
-        skip_reason = detail_candidate_skip_reason(candidate)
+        eligibility = is_depth_one_eligible(candidate)
+        skip_reason = eligibility.skipReason
         selected = False
         if not skip_reason:
             if selected_count >= max_detail_pages:
@@ -6921,6 +7939,11 @@ def build_detail_extraction_tasks(
             extractionMode=extraction_mode,
             selected=selected,
             skipReason=skip_reason,
+            qualityFlags=eligibility.qualityFlags,
+            needsReview=eligibility.needsReview,
+            eligibilityScore=eligibility.eligibilityScore,
+            consistencyScore=eligibility.consistencyScore,
+            consistencyReason=eligibility.consistencyReason,
             status="pending" if selected else "skipped",
             statusDetail="" if selected else "candidate_not_selected",
         )
@@ -6985,11 +8008,18 @@ async def run_capped_detail_extraction(
     summary.skipped = summary.detailPagesSkipped
     extracted_programmes: list[ExtractedProgram] = []
     extracted_catalog_rows: list[CatalogCourseRow] = []
+    field_enrichment_cache: dict = {}
+    enrichment_state = {"pagesFetched": 0}
+
+    def finalize_task(diag: CrawlDetailExtractionDiagnostic, started: float):
+        diag.taskElapsedMs = int((time.monotonic() - started) * 1000)
 
     if selected_tasks and not OPENROUTER_API_KEY:
         warnings.append("OPENROUTER_API_KEY is not configured; Phase 2 detail model calls will fail.")
 
     for idx, (candidate, diag) in enumerate(selected_tasks):
+        task_started = time.monotonic()
+        diag.taskStartedAt = datetime.now(timezone.utc).isoformat()
         resolved_url = diag.resolvedUrl
 
         if runtime and runtime.detail_budget_exhausted():
@@ -7002,6 +8032,7 @@ async def run_capped_detail_extraction(
             summary.modelCallsSkippedBudget += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted."
+            finalize_task(diag, task_started)
             continue
 
         if not resolved_url:
@@ -7011,6 +8042,7 @@ async def run_capped_detail_extraction(
             diag.warnings.append("Candidate has no URL/resolvedUrl to render.")
             summary.skipped += 1
             summary.detailPagesSkipped += 1
+            finalize_task(diag, task_started)
             continue
 
         diag.status = "running"
@@ -7018,18 +8050,31 @@ async def run_capped_detail_extraction(
         summary.detailPagesVisited += 1
 
         try:
-            render_coro = render_programme_detail_page_for_markdown(
-                context=context,
-                url=resolved_url,
-                warnings=warnings,
-            )
+            try:
+                render_coro = render_programme_detail_page_for_markdown(
+                    context=context,
+                    url=resolved_url,
+                    warnings=warnings,
+                    expand_accordions=bool(request.expand_detail_accordions),
+                )
+            except TypeError:
+                render_coro = render_programme_detail_page_for_markdown(
+                    context=context,
+                    url=resolved_url,
+                    warnings=warnings,
+                )
             if runtime:
-                html, http_status, render_ms, page_warnings = await asyncio.wait_for(
+                render_result = await asyncio.wait_for(
                     render_coro,
                     timeout=runtime_stage_timeout_seconds(runtime, "detail"),
                 )
             else:
-                html, http_status, render_ms, page_warnings = await render_coro
+                render_result = await render_coro
+            if len(render_result) == 4:
+                html, http_status, render_ms, page_warnings = render_result
+                render_meta = {}
+            else:
+                html, http_status, render_ms, page_warnings, render_meta = render_result
         except asyncio.TimeoutError:
             diag.status = "failed"
             diag.statusDetail = "stopped_runtime_budget"
@@ -7043,6 +8088,7 @@ async def run_capped_detail_extraction(
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
                 except Exception:
                     pass
+            finalize_task(diag, task_started)
             continue
         except Exception as e:
             diag.status = "failed"
@@ -7055,12 +8101,27 @@ async def run_capped_detail_extraction(
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
                 except Exception:
                     pass
+            finalize_task(diag, task_started)
             continue
 
         diag.httpStatus = http_status
         diag.renderTimeMs = render_ms
+        diag.renderElapsedMs = render_ms
         diag.sourceUsed = "rendered"
         diag.warnings.extend(page_warnings)
+        diag.accordionExpansionElapsedMs = int(
+            render_meta.get("accordionExpansionElapsedMs", 0)
+        )
+        for field_name in [
+            "accordionsFound",
+            "accordionsExpanded",
+            "tabsFound",
+            "tabsExpanded",
+            "modalsAttempted",
+            "modalsExpanded",
+        ]:
+            setattr(diag, field_name, int(render_meta.get(field_name, 0) or 0))
+        diag.expansionErrors = list(render_meta.get("expansionErrors") or [])
 
         summary.totalDetailRenderTimeMs += render_ms
 
@@ -7070,6 +8131,7 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = "Rendered HTML was empty or too short."
             summary.failed += 1
             summary.detailPagesFailed += 1
+            finalize_task(diag, task_started)
             continue
 
         try:
@@ -7083,6 +8145,7 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
+            finalize_task(diag, task_started)
             continue
 
         diag.markdownCharsBeforeCompaction = int(
@@ -7093,6 +8156,15 @@ async def run_capped_detail_extraction(
         )
         diag.markdownChars = diag.markdownCharsAfterCompaction
         diag.sourceUsed = str(markdown_diagnostics.get("sourceUsed") or "rendered")
+        diag.htmlCleanupElapsedMs = int(
+            markdown_diagnostics.get("htmlCleanupElapsedMs", 0)
+        )
+        diag.markdownConversionElapsedMs = int(
+            markdown_diagnostics.get("markdownConversionElapsedMs", 0)
+        )
+        diag.markdownCompactionElapsedMs = int(
+            markdown_diagnostics.get("markdownCompactionElapsedMs", 0)
+        )
         summary.totalMarkdownChars += diag.markdownCharsAfterCompaction
 
         if getattr(request, "include_detail_markdown_debug", False):
@@ -7104,6 +8176,7 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = "Detail markdown was empty or too short."
             summary.failed += 1
             summary.detailPagesFailed += 1
+            finalize_task(diag, task_started)
             continue
 
         if runtime and runtime.detail_budget_exhausted():
@@ -7116,24 +8189,45 @@ async def run_capped_detail_extraction(
             summary.modelCallsSkippedBudget += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted after rendering/markdown."
+            finalize_task(diag, task_started)
             continue
 
+        model_timing = {}
+        model_phase_started = time.monotonic()
         try:
             summary.modelCallsAttempted += 1
             if extraction_mode == "catalog":
-                extraction_coro = extract_single_catalog_row_from_detail_markdown(
-                    markdown=markdown,
-                    url=resolved_url,
-                    candidate=candidate,
-                )
+                try:
+                    extraction_coro = extract_single_catalog_row_from_detail_markdown(
+                        markdown=markdown,
+                        url=resolved_url,
+                        candidate=candidate,
+                        timing_diagnostics=model_timing,
+                    )
+                except TypeError:
+                    extraction_coro = extract_single_catalog_row_from_detail_markdown(
+                        markdown=markdown,
+                        url=resolved_url,
+                        candidate=candidate,
+                    )
             else:
-                extraction_coro = extract_single_programme_from_detail_markdown(
-                    markdown=markdown,
-                    url=resolved_url,
-                    candidate=candidate,
-                    request=request,
-                    warnings=warnings,
-                )
+                try:
+                    extraction_coro = extract_single_programme_from_detail_markdown(
+                        markdown=markdown,
+                        url=resolved_url,
+                        candidate=candidate,
+                        request=request,
+                        warnings=warnings,
+                        timing_diagnostics=model_timing,
+                    )
+                except TypeError:
+                    extraction_coro = extract_single_programme_from_detail_markdown(
+                        markdown=markdown,
+                        url=resolved_url,
+                        candidate=candidate,
+                        request=request,
+                        warnings=warnings,
+                    )
             if runtime:
                 records, model_used, extraction_warnings = await asyncio.wait_for(
                     extraction_coro,
@@ -7142,6 +8236,13 @@ async def run_capped_detail_extraction(
             else:
                 records, model_used, extraction_warnings = await extraction_coro
         except asyncio.TimeoutError:
+            diag.modelCallElapsedMs = int(
+                model_timing.get(
+                    "modelCallElapsedMs",
+                    (time.monotonic() - model_phase_started) * 1000,
+                )
+            )
+            diag.parseElapsedMs = int(model_timing.get("parseElapsedMs", 0))
             diag.status = "failed"
             diag.statusDetail = "stopped_runtime_budget"
             diag.error = diag.errorMessage = "Model extraction stopped because runtime budget was exhausted."
@@ -7149,8 +8250,16 @@ async def run_capped_detail_extraction(
             summary.detailPagesFailed += 1
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = "Detail extraction runtime budget exhausted during model extraction."
+            finalize_task(diag, task_started)
             continue
         except ValueError as e:
+            diag.modelCallElapsedMs = int(
+                model_timing.get(
+                    "modelCallElapsedMs",
+                    (time.monotonic() - model_phase_started) * 1000,
+                )
+            )
+            diag.parseElapsedMs = int(model_timing.get("parseElapsedMs", 0))
             error_text = str(e)
             if "OPENROUTER_API_KEY" in error_text or "OpenRouter" in error_text or "Model returned" in error_text:
                 diag.statusDetail = "model_failed"
@@ -7160,37 +8269,127 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
+            finalize_task(diag, task_started)
             continue
         except Exception as e:
+            diag.modelCallElapsedMs = int(
+                model_timing.get(
+                    "modelCallElapsedMs",
+                    (time.monotonic() - model_phase_started) * 1000,
+                )
+            )
+            diag.parseElapsedMs = int(model_timing.get("parseElapsedMs", 0))
             diag.status = "failed"
             diag.statusDetail = "model_failed"
             diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
+            finalize_task(diag, task_started)
             continue
 
         diag.modelUsed = model_used
+        diag.modelCallElapsedMs = int(model_timing.get("modelCallElapsedMs", 0))
+        diag.parseElapsedMs = int(model_timing.get("parseElapsedMs", 0))
         diag.warnings.extend(extraction_warnings or [])
         diag.extractedProgrammeCount = len(records or [])
 
         if records:
+            detail_record = records[0]
+            page_title = " ".join(str(render_meta.get("pageTitle") or "").split()).strip()
+            if is_generic_detail_result(detail_record, resolved_url):
+                diag.status = "failed"
+                diag.statusDetail = "generic_detail_result"
+                diag.error = diag.errorMessage = (
+                    "Detail extraction returned a generic category/non-programme row."
+                )
+                summary.failed += 1
+                summary.detailPagesFailed += 1
+                finalize_task(diag, task_started)
+                continue
+
+            candidate_for_merge = candidate.model_copy(deep=True)
+            if page_title and detail_title_should_replace_candidate(candidate, page_title):
+                candidate_for_merge.name = page_title
+                if extraction_mode == "catalog":
+                    detail_record.courseName = page_title
+                else:
+                    detail_record.name = page_title
+                diag.warnings.append(
+                    "Detail-page H1/title replaced a weaker or mismatched candidate title."
+                )
+
+            ucas_value = extract_ucas_entry_requirement_from_text(markdown)
+            if ucas_value and not getattr(detail_record, "ucasEntryRequirements", ""):
+                detail_record.ucasEntryRequirements = ucas_value
+
+            merge_started = time.monotonic()
             if extraction_mode == "catalog":
-                detail_row = records[0]
                 merged_row = merge_catalog_row(
-                    catalog_row_from_candidate(candidate),
-                    detail_row,
+                    catalog_row_from_candidate(candidate_for_merge),
+                    detail_record,
                     source_url=resolved_url,
                 )
+                diag.mergeElapsedMs = int((time.monotonic() - merge_started) * 1000)
+                if request.enrich_detail_fields:
+                    try:
+                        merged_row = await enrich_detail_record_with_scoped_pages(
+                            browser_context=context,
+                            record=merged_row,
+                            candidate=candidate_for_merge,
+                            detail_title=page_title,
+                            detail_links=list(render_meta.get("links") or []),
+                            extraction_mode=extraction_mode,
+                            request=request,
+                            runtime=runtime,
+                            cache=field_enrichment_cache,
+                            enrichment_state=enrichment_state,
+                            diagnostic=diag,
+                            warnings=warnings,
+                        )
+                    except Exception as exc:
+                        diag.fieldEnrichmentSkippedReason = (
+                            f"field enrichment failed without failing detail task: {str(exc)[:160]}"
+                        )
+                else:
+                    diag.fieldEnrichmentSkippedReason = "enrich_detail_fields disabled"
+                    diag.fieldSources = build_detail_field_sources(
+                        merged_row, resolved_url, extraction_mode
+                    )
                 extracted_catalog_rows.append(merged_row)
                 diag.extractedProgrammeName = merged_row.courseName
                 diag.parsedResult = merged_row.model_dump()
             else:
-                detail_programme = records[0]
                 merged_programme = merge_audit_programme(
-                    audit_programme_from_candidate(candidate),
-                    detail_programme,
+                    audit_programme_from_candidate(candidate_for_merge),
+                    detail_record,
                     source_url=resolved_url,
                 )
+                diag.mergeElapsedMs = int((time.monotonic() - merge_started) * 1000)
+                if request.enrich_detail_fields:
+                    try:
+                        merged_programme = await enrich_detail_record_with_scoped_pages(
+                            browser_context=context,
+                            record=merged_programme,
+                            candidate=candidate_for_merge,
+                            detail_title=page_title,
+                            detail_links=list(render_meta.get("links") or []),
+                            extraction_mode=extraction_mode,
+                            request=request,
+                            runtime=runtime,
+                            cache=field_enrichment_cache,
+                            enrichment_state=enrichment_state,
+                            diagnostic=diag,
+                            warnings=warnings,
+                        )
+                    except Exception as exc:
+                        diag.fieldEnrichmentSkippedReason = (
+                            f"field enrichment failed without failing detail task: {str(exc)[:160]}"
+                        )
+                else:
+                    diag.fieldEnrichmentSkippedReason = "enrich_detail_fields disabled"
+                    diag.fieldSources = build_detail_field_sources(
+                        merged_programme, resolved_url, extraction_mode
+                    )
                 extracted_programmes.append(merged_programme)
                 diag.extractedProgrammeName = merged_programme.name
                 diag.parsedResult = merged_programme.model_dump()
@@ -7206,12 +8405,29 @@ async def run_capped_detail_extraction(
             summary.failed += 1
             summary.detailPagesFailed += 1
 
+        finalize_task(diag, task_started)
         if request.detail_delay_ms and idx < len(selected_tasks) - 1:
             try:
                 await asyncio.sleep(int(request.detail_delay_ms) / 1000)
             except Exception:
                 pass
 
+    summary.detailTotalTaskElapsedMs = sum(task.taskElapsedMs for task in diagnostics)
+    summary.detailTotalRenderElapsedMs = sum(task.renderElapsedMs for task in diagnostics)
+    summary.detailTotalAccordionExpansionElapsedMs = sum(
+        task.accordionExpansionElapsedMs for task in diagnostics
+    )
+    summary.detailTotalModelElapsedMs = sum(task.modelCallElapsedMs for task in diagnostics)
+    summary.detailTotalParseElapsedMs = sum(task.parseElapsedMs for task in diagnostics)
+    summary.detailTotalCompactionElapsedMs = sum(
+        task.markdownCompactionElapsedMs for task in diagnostics
+    )
+    summary.detailTotalFieldEnrichmentElapsedMs = sum(
+        task.fieldEnrichmentElapsedMs for task in diagnostics
+    )
+    summary.detailTotalFieldEnrichmentModelElapsedMs = sum(
+        task.fieldEnrichmentModelElapsedMs for task in diagnostics
+    )
     return extracted_programmes, extracted_catalog_rows, summary, diagnostics
 
 
@@ -10817,6 +12033,13 @@ async def extract(request: ExtractRequest):
                 max_detail_pages=request.max_detail_pages,
                 max_model_calls_per_request=request.max_detail_pages,
                 include_detail_markdown_debug=request.include_detail_markdown_debug,
+                enrich_detail_fields=request.enrich_detail_fields,
+                max_field_enrichment_links_per_programme=request.max_field_enrichment_links_per_programme,
+                max_total_field_enrichment_pages=request.max_total_field_enrichment_pages,
+                max_field_enrichment_chars_per_page=request.max_field_enrichment_chars_per_page,
+                expand_detail_accordions=request.expand_detail_accordions,
+                expand_enrichment_accordions=request.expand_enrichment_accordions,
+                use_scoped_enrichment_cache=request.use_scoped_enrichment_cache,
             ))
         except HTTPException as exc:
             warnings.append(
@@ -10832,6 +12055,21 @@ async def extract(request: ExtractRequest):
         if depth_response:
             warnings.extend(depth_response.warnings or [])
             model_used = depth_response.modelUsed or model_used
+
+        base_programmes, rejected_base_programmes = filter_generic_depth_one_records(
+            base_programmes
+        )
+        base_catalog_rows, rejected_base_catalog_rows = filter_generic_depth_one_records(
+            base_catalog_rows
+        )
+        rejected_generic_base_rows = (
+            rejected_base_programmes + rejected_base_catalog_rows
+        )
+        if rejected_generic_base_rows:
+            warnings.append(
+                f"Rejected {rejected_generic_base_rows} generic category row(s) "
+                "from the seed/listing extraction before depth-1 merge."
+            )
 
         detail_programmes = (
             list(depth_response.programmes or [])
@@ -11678,6 +12916,14 @@ async def crawl(request: CrawlRequest):
             diagnostics.detailPagesFailed = detail_summary.detailPagesFailed
             diagnostics.detailTotalRenderTimeMs = detail_summary.totalDetailRenderTimeMs
             diagnostics.detailTotalMarkdownChars = detail_summary.totalMarkdownChars
+            diagnostics.detailTotalTaskElapsedMs = detail_summary.detailTotalTaskElapsedMs
+            diagnostics.detailTotalRenderElapsedMs = detail_summary.detailTotalRenderElapsedMs
+            diagnostics.detailTotalAccordionExpansionElapsedMs = detail_summary.detailTotalAccordionExpansionElapsedMs
+            diagnostics.detailTotalModelElapsedMs = detail_summary.detailTotalModelElapsedMs
+            diagnostics.detailTotalParseElapsedMs = detail_summary.detailTotalParseElapsedMs
+            diagnostics.detailTotalCompactionElapsedMs = detail_summary.detailTotalCompactionElapsedMs
+            diagnostics.detailTotalFieldEnrichmentElapsedMs = detail_summary.detailTotalFieldEnrichmentElapsedMs
+            diagnostics.detailTotalFieldEnrichmentModelElapsedMs = detail_summary.detailTotalFieldEnrichmentModelElapsedMs
             diagnostics.modelCallsAttempted = detail_summary.modelCallsAttempted
             diagnostics.modelCallsSkippedBudget = detail_summary.modelCallsSkippedBudget
 

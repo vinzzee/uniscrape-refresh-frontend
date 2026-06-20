@@ -2,7 +2,10 @@ import re
 import html as html_lib
 
 from config import MAX_EXTRACTION_MARKDOWN_CHARS
-from processing.compaction import compact_markdown_for_extraction
+from processing.compaction import (
+    compact_markdown_for_extraction,
+    compact_detail_markdown_for_extraction,
+)
 from processing.page_type import (
     _last_url_slug,
     _slug_to_words,
@@ -454,11 +457,17 @@ def build_detail_markdown_with_diagnostics(html: str, url: str) -> tuple[str, di
     """
     Build compact detail markdown and expose before/after counts for task diagnostics.
     """
+    import time
+
+    total_started = time.monotonic()
+    cleanup_started = time.monotonic()
     markdown = ""
     text = detail_text_from_html(
         html,
         limit=max(MAX_EXTRACTION_MARKDOWN_CHARS * 3, 160_000),
     )
+    html_cleanup_elapsed_ms = int((time.monotonic() - cleanup_started) * 1000)
+    conversion_started = time.monotonic()
 
     try:
         render_response = RenderResponse(
@@ -508,10 +517,13 @@ def build_detail_markdown_with_diagnostics(html: str, url: str) -> tuple[str, di
 
     markdown = (markdown or "").strip()
     markdown_before_compaction = markdown
-    markdown, compaction_diagnostics = compact_markdown_for_extraction(
+    markdown_conversion_elapsed_ms = int((time.monotonic() - conversion_started) * 1000)
+    compaction_started = time.monotonic()
+    markdown, compaction_diagnostics = compact_detail_markdown_for_extraction(
         markdown,
-        max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
+        max_chars=min(14000, MAX_EXTRACTION_MARKDOWN_CHARS),
     )
+    markdown_compaction_elapsed_ms = int((time.monotonic() - compaction_started) * 1000)
 
     return markdown, {
         "pageType": page_type,
@@ -519,4 +531,8 @@ def build_detail_markdown_with_diagnostics(html: str, url: str) -> tuple[str, di
         "markdownCharsBeforeCompaction": len(markdown_before_compaction),
         "markdownCharsAfterCompaction": len(markdown),
         "compaction": compaction_diagnostics,
+        "htmlCleanupElapsedMs": html_cleanup_elapsed_ms,
+        "markdownConversionElapsedMs": markdown_conversion_elapsed_ms,
+        "markdownCompactionElapsedMs": markdown_compaction_elapsed_ms,
+        "totalElapsedMs": int((time.monotonic() - total_started) * 1000),
     }

@@ -90,6 +90,13 @@ class ExtractRequest(BaseModel):
         default=False,
         description="If true, include truncated detail markdown previews in debug diagnostics.",
     )
+    enrich_detail_fields: bool = True
+    max_field_enrichment_links_per_programme: int = Field(default=2, ge=0, le=5)
+    max_total_field_enrichment_pages: int = Field(default=10, ge=0, le=20)
+    max_field_enrichment_chars_per_page: int = Field(default=12000, ge=2000, le=20000)
+    expand_detail_accordions: bool = True
+    expand_enrichment_accordions: bool = True
+    use_scoped_enrichment_cache: bool = True
 
 class VerifyAccessRequest(BaseModel):
     accessCode: str = ""
@@ -162,6 +169,7 @@ class ExtractedProgram(BaseModel):
     entry_duolingo: str = ""
     entry_cambridge: str = ""
     entry_other_english: str = ""
+    ucasEntryRequirements: str = ""
     entry_gre: str = ""
     entry_gmat: str = ""
     entry_work_experience: str = ""
@@ -183,6 +191,7 @@ class CatalogCourseRow(BaseModel):
     location: str = ""
     language: str = ""
     modeOfStudy: str = ""
+    ucasEntryRequirements: str = ""
 class ExtractResponse(BaseModel):
     programs: List[ExtractedProgram] = Field(default_factory=list)
     programCount: int = 0
@@ -278,6 +287,13 @@ class CrawlRequest(BaseModel):
         default=False,
         description="If true, include truncated markdown previews for each detail page in debug output.",
     )
+    enrich_detail_fields: bool = True
+    max_field_enrichment_links_per_programme: int = Field(default=2, ge=0, le=5)
+    max_total_field_enrichment_pages: int = Field(default=10, ge=0, le=20)
+    max_field_enrichment_chars_per_page: int = Field(default=12000, ge=2000, le=20000)
+    expand_detail_accordions: bool = True
+    expand_enrichment_accordions: bool = True
+    use_scoped_enrichment_cache: bool = True
     max_runtime_ms: int = Field(
         default=90000,
         ge=15000,
@@ -533,6 +549,14 @@ class CrawlDiagnostics(BaseModel):
     detailPagesFailed: int = 0
     detailTotalRenderTimeMs: int = 0
     detailTotalMarkdownChars: int = 0
+    detailTotalTaskElapsedMs: int = 0
+    detailTotalRenderElapsedMs: int = 0
+    detailTotalAccordionExpansionElapsedMs: int = 0
+    detailTotalModelElapsedMs: int = 0
+    detailTotalParseElapsedMs: int = 0
+    detailTotalCompactionElapsedMs: int = 0
+    detailTotalFieldEnrichmentElapsedMs: int = 0
+    detailTotalFieldEnrichmentModelElapsedMs: int = 0
     runtimeElapsedMs: int = 0
     runtimeRemainingMs: int = 0
     runtimeSoftStopTriggered: bool = False
@@ -597,6 +621,26 @@ class CrawlProgrammeCandidateQualitySummary(BaseModel):
     newsUrlLeaks: int = 0
     suspiciousUrls: int = 0
     examplesNeedingReview: List[dict] = Field(default_factory=list)
+class DepthOneEligibilityResult(BaseModel):
+    eligible: bool = False
+    skipReason: str = ""
+    qualityFlags: List[str] = Field(default_factory=list)
+    needsReview: bool = False
+    eligibilityScore: int = 0
+    consistencyScore: int = 0
+    consistencyReason: str = ""
+class ScopedEnrichmentRule(BaseModel):
+    fieldName: str = ""
+    value: str = ""
+    normalizedValue: str = ""
+    sourceUrl: str = ""
+    sourcePageType: str = ""
+    sourceTextSnippet: str = ""
+    confidence: int = 0
+    scope: dict = Field(default_factory=dict)
+    matchReason: str = ""
+    isUniversal: bool = False
+    needsReview: bool = False
 class CrawlDetailExtractionDiagnostic(BaseModel):
     taskIndex: int = 0
     candidateName: str = ""
@@ -611,6 +655,11 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     extractionMode: str = "audit"
     selected: bool = False
     skipReason: str = ""
+    qualityFlags: List[str] = Field(default_factory=list)
+    needsReview: bool = False
+    eligibilityScore: int = 0
+    consistencyScore: int = 0
+    consistencyReason: str = ""
     status: str = ""  # pending | running | succeeded | failed | skipped
     statusDetail: str = ""
     httpStatus: int = 0
@@ -623,6 +672,39 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     extractedProgrammeCount: int = 0
     extractedProgrammeName: str = ""
     parsedResult: dict = Field(default_factory=dict)
+    taskStartedAt: str = ""
+    taskElapsedMs: int = 0
+    renderElapsedMs: int = 0
+    htmlCleanupElapsedMs: int = 0
+    accordionExpansionElapsedMs: int = 0
+    markdownConversionElapsedMs: int = 0
+    markdownCompactionElapsedMs: int = 0
+    fieldEnrichmentElapsedMs: int = 0
+    fieldEnrichmentModelElapsedMs: int = 0
+    modelCallElapsedMs: int = 0
+    parseElapsedMs: int = 0
+    mergeElapsedMs: int = 0
+    accordionsFound: int = 0
+    accordionsExpanded: int = 0
+    tabsFound: int = 0
+    tabsExpanded: int = 0
+    modalsAttempted: int = 0
+    modalsExpanded: int = 0
+    expansionErrors: List[str] = Field(default_factory=list)
+    fieldEnrichmentAttempted: bool = False
+    fieldEnrichmentSkippedReason: str = ""
+    fieldEnrichmentLinksFound: int = 0
+    fieldEnrichmentLinksSelected: int = 0
+    fieldEnrichmentPagesFetched: int = 0
+    fieldEnrichmentPagesFailed: int = 0
+    fieldEnrichmentPagesFromCache: int = 0
+    fieldEnrichmentRulesExtracted: int = 0
+    fieldEnrichmentRulesMatched: int = 0
+    fieldEnrichmentRulesRejected: int = 0
+    fieldEnrichmentFieldsFilled: int = 0
+    fieldEnrichmentFieldsSkippedAmbiguous: int = 0
+    fieldEnrichmentLinks: List[dict] = Field(default_factory=list)
+    fieldSources: dict = Field(default_factory=dict)
     warnings: List[str] = Field(default_factory=list)
     error: str = ""
     errorMessage: str = ""
@@ -649,6 +731,14 @@ class CrawlDetailExtractionSummary(BaseModel):
     stoppedReason: str = ""
     modelCallsAttempted: int = 0
     modelCallsSkippedBudget: int = 0
+    detailTotalTaskElapsedMs: int = 0
+    detailTotalRenderElapsedMs: int = 0
+    detailTotalAccordionExpansionElapsedMs: int = 0
+    detailTotalModelElapsedMs: int = 0
+    detailTotalParseElapsedMs: int = 0
+    detailTotalCompactionElapsedMs: int = 0
+    detailTotalFieldEnrichmentElapsedMs: int = 0
+    detailTotalFieldEnrichmentModelElapsedMs: int = 0
 class CrawlApiListingCandidateDiagnostic(BaseModel):
     sourceUrl: str = ""
     apiUrl: str = ""
