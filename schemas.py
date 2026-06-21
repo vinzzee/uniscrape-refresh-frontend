@@ -79,13 +79,15 @@ class ExtractRequest(BaseModel):
     extractionMode: str = "audit"
     extract_details: bool = Field(
         default=False,
-        description="If true, discover and extract a capped set of programme detail pages.",
+        description="If true, discover and extract programme detail pages.",
     )
-    max_detail_pages: int = Field(
-        default=10,
-        ge=1,
-        le=25,
-        description="Maximum number of programme detail pages to visit individually.",
+    max_detail_pages: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional programme detail-page cap. Omit, null, or set to 0 "
+            "to attempt every eligible candidate."
+        ),
     )
     include_detail_markdown_debug: bool = Field(
         default=False,
@@ -223,6 +225,7 @@ class ExtractResponse(BaseModel):
     debugPipelineFingerprints: dict = Field(default_factory=dict)
     debugExtractionMode: dict = Field(default_factory=dict)
     debugCatalogExtraction: dict = Field(default_factory=dict)
+    depthOneSummary: Optional[dict] = None
 
 class CrawlRequest(BaseModel):
     url: HttpUrl
@@ -280,13 +283,15 @@ class CrawlRequest(BaseModel):
     )
     extract_details: bool = Field(
         default=False,
-        description="If true, run capped Phase 2 detail-page rendering and model extraction for ready programme candidates.",
+        description="If true, run detail-page rendering and model extraction for ready programme candidates.",
     )
-    max_detail_pages: int = Field(
-        default=10,
-        ge=1,
-        le=25,
-        description="Maximum number of ready programme detail candidates to render/extract in Phase 2.",
+    max_detail_pages: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional ready-candidate cap. Omit, null, or set to 0 for "
+            "an uncapped detail run."
+        ),
     )
     detail_delay_ms: int = Field(
         default=750,
@@ -339,11 +344,13 @@ class CrawlRequest(BaseModel):
         le=180000,
         description="Per-operation timeout ceiling for Phase 2 detail/enrichment work; it does not cap the whole phase.",
     )
-    max_model_calls_per_request: int = Field(
-        default=10,
+    max_model_calls_per_request: Optional[int] = Field(
+        default=None,
         ge=0,
-        le=25,
-        description="Legacy compatibility field. Planned detail pages are governed by max_detail_pages.",
+        description=(
+            "Legacy compatibility field. It does not cap detail extraction; "
+            "max_detail_pages controls an optional candidate cap."
+        ),
     )
     return_partial_on_timeout: bool = Field(
         default=True,
@@ -580,6 +587,10 @@ class CrawlDiagnostics(BaseModel):
     campusVariantCount: int = 0
     finalCandidateCount: int = 0
     detailExtractionEnabled: bool = False
+    detailRunMode: str = "uncapped"
+    detailCapRequested: Optional[int] = None
+    detailCapApplied: Optional[int] = None
+    eligibleDetailCandidateCount: int = 0
     detailReadyCandidatesAvailable: int = 0
     detailPagesPlanned: int = 0
     detailPagesSelected: int = 0
@@ -849,12 +860,16 @@ class CrawlDetailExtractionSummary(BaseModel):
     detailSkippedReasons: dict = Field(default_factory=dict)
     detailCompletionStatus: str = "not_requested"
     depthOneReady: bool = False
+    detailRunMode: str = "uncapped"
+    detailCapRequested: Optional[int] = None
+    detailCapApplied: Optional[int] = None
+    eligibleDetailCandidateCount: int = 0
     nonAwardShortCourseRejectedCount: int = 0
     attempted: int = 0
     extracted: int = 0
     skipped: int = 0
     failed: int = 0
-    maxDetailPages: int = 0
+    maxDetailPages: Optional[int] = None
     readyCandidatesAvailable: int = 0
     detailPagesSelected: int = 0
     totalDetailRenderTimeMs: int = 0
@@ -940,6 +955,10 @@ class CrawlSearchApiReplayDiagnostic(BaseModel):
 class CrawlFrontendDiagnostics(BaseModel):
     candidateCount: int = 0
     finalCandidateCount: int = 0
+    detailRunMode: str = "uncapped"
+    detailCapRequested: Optional[int] = None
+    detailCapApplied: Optional[int] = None
+    eligibleDetailCandidateCount: int = 0
     detailsPlanned: int = 0
     detailsAttempted: int = 0
     detailsSucceeded: int = 0

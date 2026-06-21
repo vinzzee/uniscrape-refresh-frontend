@@ -179,8 +179,11 @@ class AuthMigrationTests(unittest.TestCase):
                 "return_partial_on_timeout": True,
             },
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("Set debug=true", response.json()["detail"])
+        self.assertNotEqual(response.status_code, 400)
+        self.assertNotIn(
+            "Full production depth-1 extraction is not implemented yet",
+            str(response.json()),
+        )
 
     def test_openapi_declares_bearer_security(self):
         schema = main.app.openapi()

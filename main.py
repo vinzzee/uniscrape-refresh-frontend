@@ -1419,6 +1419,12 @@ def build_frontend_diagnostics(
             1 for candidate in candidates
             if candidate.finalCandidateEligible
         ),
+        detailRunMode=diagnostics.detailRunMode,
+        detailCapRequested=diagnostics.detailCapRequested,
+        detailCapApplied=diagnostics.detailCapApplied,
+        eligibleDetailCandidateCount=(
+            diagnostics.eligibleDetailCandidateCount
+        ),
         detailsPlanned=diagnostics.detailPagesPlanned,
         detailsAttempted=diagnostics.detailPagesAttempted,
         detailsSucceeded=diagnostics.detailPagesSucceeded,
@@ -1443,6 +1449,34 @@ def build_frontend_diagnostics(
         partialReason=diagnostics.partialReason,
         warnings=compact_warnings,
     )
+
+
+def build_depth_one_summary_payload(
+    *,
+    summary: Optional[CrawlDetailExtractionSummary] = None,
+    diagnostics: Optional[CrawlDiagnostics] = None,
+) -> dict:
+    """Return the lightweight production summary shared by debug modes."""
+    source = summary or diagnostics
+    if source is None:
+        return {}
+    return {
+        "detailRunMode": source.detailRunMode,
+        "detailCapRequested": source.detailCapRequested,
+        "detailCapApplied": source.detailCapApplied,
+        "eligibleDetailCandidateCount": (
+            source.eligibleDetailCandidateCount
+        ),
+        "detailsPlanned": source.detailPagesPlanned,
+        "detailsAttempted": source.detailPagesAttempted,
+        "detailsSucceeded": source.detailPagesSucceeded,
+        "detailsFailed": source.detailPagesFailed,
+        "detailsSkipped": source.detailPagesSkipped,
+        "detailSkippedReasons": source.detailSkippedReasons,
+        "detailCompletionStatus": source.detailCompletionStatus,
+    }
+
+
 def mark_partial(
     diagnostics: CrawlDiagnostics,
     warnings: list[str],
@@ -1501,7 +1535,7 @@ def build_empty_partial_crawl_response(
         diagnostics=diagnostics,
         warnings=warnings,
         modelUsed=model_used,
-        source="phase-2 crawl partial structured response",
+        source="depth-1 partial structured response",
         debug=True,
         partial=True,
         partialReason=diagnostics.partialReason,
@@ -2916,7 +2950,7 @@ async def run_programme_model_extraction(
     timing_diagnostics: Optional[dict] = None,
 ) -> tuple[list[ExtractedProgram], str, list[str]]:
     """
-    Shared model extraction helper used by /extract and capped /crawl Phase 2.
+    Shared model extraction helper used by /extract and /crawl detail work.
     """
     extraction_warnings: list[str] = []
 
@@ -7400,10 +7434,10 @@ def seed_level_preference(
 
 def select_detail_candidates_for_phase2(
     candidates: list[CrawlProgrammeCandidate],
-    max_detail_pages: int,
+    max_detail_pages: Optional[int],
 ) -> list[CrawlProgrammeCandidate]:
     """
-    Select a capped list of ready programme candidates for detail-page extraction.
+    Select ready programme candidates, optionally applying an explicit cap.
     """
     selected_tasks, _diagnostics = build_detail_extraction_tasks(
         candidates,
@@ -9119,7 +9153,7 @@ def apply_cross_programme_enrichment_plan(
 def build_detail_extraction_tasks(
     candidates: list[CrawlProgrammeCandidate],
     *,
-    max_detail_pages: int,
+    max_detail_pages: Optional[int],
     extraction_mode: str,
     seed_url: str = "",
     seed_title: str = "",
@@ -9197,7 +9231,10 @@ def build_detail_extraction_tasks(
             url_key = normalise_crawl_url(resolved_url) if resolved_url else ""
             if url_key and url_key in selected_urls:
                 skip_reason = "duplicate of an already planned detail page"
-            elif selected_count >= max_detail_pages:
+            elif (
+                max_detail_pages is not None
+                and selected_count >= max_detail_pages
+            ):
                 skip_reason = f"max_detail_pages cap ({max_detail_pages}) reached"
             else:
                 selected = True
@@ -9249,7 +9286,7 @@ def build_detail_extraction_tasks(
     return selected_tasks, all_tasks
 
 
-async def run_capped_detail_extraction(
+async def run_detail_extraction(
     context,
     candidates: list[CrawlProgrammeCandidate],
     request: CrawlRequest,
@@ -9262,7 +9299,10 @@ async def run_capped_detail_extraction(
     list[CrawlDetailExtractionDiagnostic],
 ]:
     """
-    Capped, sequential, queue-shaped depth-1 detail extraction.
+    Sequential, queue-shaped depth-1 detail extraction.
+
+    A positive max_detail_pages value caps the queue. Missing, null, and zero
+    mean uncapped; runtime and per-operation timeouts remain the safety layer.
     """
     if runtime:
         runtime.start_detail_phase()
@@ -9270,16 +9310,24 @@ async def run_capped_detail_extraction(
     extraction_mode = normalize_extraction_mode(
         getattr(request, "extractionMode", "audit")
     )
-    effective_max_detail_pages = min(
-        25,
-        int(request.max_detail_pages),
+    requested_cap = request.max_detail_pages
+    effective_max_detail_pages = (
+        int(requested_cap)
+        if requested_cap is not None and int(requested_cap) > 0
+        else None
+    )
+    detail_run_mode = (
+        "capped" if effective_max_detail_pages is not None else "uncapped"
     )
 
     summary = CrawlDetailExtractionSummary(
         enabled=True,
         depthOneEnabled=True,
         extractionMode=extraction_mode,
-        maxDetailPages=int(request.max_detail_pages),
+        detailRunMode=detail_run_mode,
+        detailCapRequested=requested_cap,
+        detailCapApplied=effective_max_detail_pages,
+        maxDetailPages=effective_max_detail_pages,
         detailCandidatesFound=len(candidates or []),
     )
 
@@ -9304,6 +9352,7 @@ async def run_capped_detail_extraction(
         ).eligible
     )
     summary.readyCandidatesAvailable = ready_count
+    summary.eligibleDetailCandidateCount = ready_count
     summary.detailPagesPlanned = len(selected_tasks)
     summary.detailPagesSelected = len(selected_tasks)
     summary.detailCandidatesSelected = len(selected_tasks)
@@ -9420,9 +9469,26 @@ async def run_capped_detail_extraction(
         raise RuntimeError("detail render failed without an exception")
 
     if selected_tasks and not OPENROUTER_API_KEY:
-        warnings.append("OPENROUTER_API_KEY is not configured; Phase 2 detail model calls will fail.")
+        warnings.append("OPENROUTER_API_KEY is not configured; depth-1 detail model calls will fail.")
 
     for idx, (candidate, diag) in enumerate(selected_tasks):
+        if (
+            effective_max_detail_pages is None
+            and runtime
+            and runtime.should_stop()
+        ):
+            reason = (
+                "runtime limit reached before remaining uncapped detail "
+                "candidates could be attempted"
+            )
+            for _remaining_candidate, remaining_diag in selected_tasks[idx:]:
+                remaining_diag.status = "skipped"
+                remaining_diag.statusDetail = "runtime_limit"
+                remaining_diag.skipReason = reason
+            summary.stoppedByRuntimeBudget = True
+            summary.stoppedReason = reason
+            break
+
         task_started = time.monotonic()
         diag.taskStartedAt = datetime.now(timezone.utc).isoformat()
         resolved_url = diag.resolvedUrl
@@ -10203,6 +10269,11 @@ async def run_capped_detail_extraction(
         except Exception:
             pass
     return extracted_programmes, extracted_catalog_rows, summary, diagnostics
+
+
+async def run_capped_detail_extraction(*args, **kwargs):
+    """Backward-compatible alias; detail extraction is now optionally capped."""
+    return await run_detail_extraction(*args, **kwargs)
 
 
 def is_probable_homepage_url(url: str) -> bool:
@@ -13617,7 +13688,7 @@ async def extract(
 
     Secured with an approved Google/session bearer token.
     Uses the existing /render logic to acquire page data, then builds extraction
-    markdown and calls OpenRouter unless debug=True.
+    markdown and calls OpenRouter. Debug controls diagnostics only.
     """
     url_str = str(request.url)
     requested_extraction_mode = getattr(request, "extractionMode", "audit")
@@ -13628,7 +13699,7 @@ async def extract(
         "usedCatalogMode": extraction_mode == "catalog",
     }
 
-    if not OPENROUTER_API_KEY and not request.debug:
+    if not OPENROUTER_API_KEY:
         raise HTTPException(status_code=503, detail="Server not configured: OPENROUTER_API_KEY not set.")
 
     # Reuse /render as the single source of truth for acquisition.
@@ -13824,12 +13895,11 @@ async def extract(
         try:
             depth_response = await crawl(CrawlRequest(
                 url=request.url,
-                debug=True,
+                debug=request.debug,
                 extractionMode=extraction_mode,
                 discover_sources=True,
                 extract_details=True,
                 max_detail_pages=request.max_detail_pages,
-                max_model_calls_per_request=request.max_detail_pages,
                 include_detail_markdown_debug=request.include_detail_markdown_debug,
                 enrich_detail_fields=request.enrich_detail_fields,
                 include_non_award_short_courses=bool(
@@ -13897,24 +13967,40 @@ async def extract(
             detail_catalog_rows,
         )
 
+        depth_summary = build_depth_one_summary_payload(
+            summary=(
+                depth_response.debugDetailExtraction
+                if depth_response
+                else None
+            ),
+            diagnostics=(
+                depth_response.diagnostics if depth_response else None
+            ),
+        )
+        if not depth_summary:
+            applied_cap = (
+                request.max_detail_pages
+                if request.max_detail_pages
+                and request.max_detail_pages > 0
+                else None
+            )
+            depth_summary = {
+                "detailRunMode": (
+                    "capped" if applied_cap is not None else "uncapped"
+                ),
+                "detailCapRequested": request.max_detail_pages,
+                "detailCapApplied": applied_cap,
+                "eligibleDetailCandidateCount": 0,
+                "detailsPlanned": 0,
+                "detailsAttempted": 0,
+                "detailsSucceeded": 0,
+                "detailsFailed": 0,
+                "detailsSkipped": 0,
+                "detailSkippedReasons": {},
+                "detailCompletionStatus": "failed",
+            }
         depth_debug = {}
         if request.debug:
-            depth_summary = (
-                depth_response.debugDetailExtraction.model_dump()
-                if depth_response and depth_response.debugDetailExtraction
-                else {
-                    "enabled": True,
-                    "depthOneEnabled": True,
-                    "extractionMode": extraction_mode,
-                    "maxDetailPages": request.max_detail_pages,
-                    "detailCandidatesFound": 0,
-                    "detailCandidatesSelected": 0,
-                    "detailPagesVisited": 0,
-                    "detailPagesSucceeded": 0,
-                    "detailPagesFailed": 0,
-                    "detailPagesSkipped": 0,
-                }
-            )
             depth_debug = {
                 "summary": depth_summary,
                 "tasks": [
@@ -13928,10 +14014,15 @@ async def extract(
             }
             debug_extraction_mode["depthOne"] = depth_debug
 
-        warnings.append(
-            f"Depth-1 detail extraction was explicitly enabled and capped at "
-            f"{request.max_detail_pages} pages."
-        )
+        if request.max_detail_pages and request.max_detail_pages > 0:
+            warnings.append(
+                "Depth-1 detail extraction was explicitly enabled with a "
+                f"{request.max_detail_pages}-page cap."
+            )
+        else:
+            warnings.append(
+                "Depth-1 detail extraction was explicitly enabled in uncapped mode."
+            )
 
         return ExtractResponse(
             programs=merged_programmes if extraction_mode == "audit" else [],
@@ -13943,7 +14034,7 @@ async def extract(
             renderStats=render_data.stats,
             warnings=warnings,
             modelUsed=model_used or OPENROUTER_MODEL,
-            source="playwright + capped depth-1 detail extraction",
+            source="playwright + depth-1 detail extraction",
             debug=request.debug,
             pageType=page_type,
             preparserRan=preparser_ran,
@@ -13966,36 +14057,7 @@ async def extract(
                 if request.debug and extraction_mode == "catalog"
                 else {}
             ),
-        )
-
-    if request.debug:
-        return ExtractResponse(
-            programs=[],
-            programCount=0,
-            extractionMode=extraction_mode,
-            catalogRows=[],
-            catalogRowCount=0,
-            markdown=markdown,
-            renderStats=render_data.stats,
-            warnings=warnings,
-            modelUsed=OPENROUTER_MODEL,
-            source="debug - no model call",
-            debug=True,
-            pageType=page_type,
-            preparserRan=preparser_ran,
-            markdownCharsBeforePreparser=markdown_chars_before,
-            markdownCharsAfterPreparser=markdown_chars_after,
-            markdownCharsAfterCompaction=markdown_chars_after_compaction,
-            debugMarkdownCompaction=markdown_compaction_diagnostics,
-            debugPipelineFingerprints=debug_pipeline_fingerprints,
-            debugExtractionMode=debug_extraction_mode,
-            debugCatalogExtraction={
-                "rowCount": 0,
-                "parserWarnings": [],
-                "dedupedRows": 0,
-                "promptType": "catalog" if extraction_mode == "catalog" else "",
-                "skippedModelCall": True,
-            } if extraction_mode == "catalog" else {},
+            depthOneSummary=depth_summary,
         )
 
     model_used = OPENROUTER_MODEL
@@ -14105,31 +14167,15 @@ async def crawl(
     authenticated_user: dict = Depends(require_approved_user),
 ):
     """
-    Phase 1 Depth-1 crawl endpoint.
+    Depth-1 crawl and detail extraction endpoint.
 
-    This phase only performs seed-page link discovery and scoring.
-
-    It does not:
-    - visit detail pages unless extract_details=true
-    - call OpenRouter unless extract_details=true
-    - extract programmes unless extract_details=true
-    - deduplicate programme records
-
-    In this phase, request.debug must be true.
+    Detail pages and model extraction run when extract_details=true.
+    Debug only controls the size of diagnostic output.
     """
     url_str = str(request.url)
     extraction_mode = normalize_extraction_mode(
         getattr(request, "extractionMode", "audit")
     )
-
-    if not request.debug:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Full production depth-1 extraction is not implemented yet. "
-                "Set debug=true and extract_details=true to run capped Phase 2 detail-page extraction diagnostics."
-            ),
-        )
 
     runtime = CrawlRuntimeBudget(
         max_runtime_ms=request.max_runtime_ms,
@@ -14707,7 +14753,7 @@ async def crawl(
                 extracted_catalog_rows,
                 detail_summary,
                 detail_diagnostics,
-            ) = await run_capped_detail_extraction(
+            ) = await run_detail_extraction(
                 context=context,
                 candidates=programme_candidates,
                 request=request,
@@ -14734,9 +14780,17 @@ async def crawl(
                     runtime=runtime,
                     stage="detail_extraction",
                     reason=(
-                        "Depth-1 detail extraction was partial: "
-                        f"attempted {detail_summary.detailPagesAttempted} of "
-                        f"{detail_summary.detailPagesPlanned} planned pages."
+                        (
+                            "Depth-1 detail extraction stopped because the "
+                            f"{detail_summary.stoppedReason}."
+                        )
+                        if detail_summary.stoppedByRuntimeBudget
+                        else (
+                            "Depth-1 detail extraction was partial: "
+                            f"attempted {detail_summary.detailPagesAttempted} "
+                            f"of {detail_summary.detailPagesPlanned} planned "
+                            "pages."
+                        )
                     ),
                 )
             elif (
@@ -14759,6 +14813,12 @@ async def crawl(
                 )
 
             diagnostics.detailPagesPlanned = detail_summary.detailPagesPlanned
+            diagnostics.detailRunMode = detail_summary.detailRunMode
+            diagnostics.detailCapRequested = detail_summary.detailCapRequested
+            diagnostics.detailCapApplied = detail_summary.detailCapApplied
+            diagnostics.eligibleDetailCandidateCount = (
+                detail_summary.eligibleDetailCandidateCount
+            )
             diagnostics.detailPagesSelected = detail_summary.detailPagesSelected
             diagnostics.detailPagesAttempted = detail_summary.detailPagesAttempted
             diagnostics.detailPagesSucceeded = detail_summary.detailPagesSucceeded
@@ -15000,13 +15060,19 @@ async def crawl(
                 )
 
         if request.extract_details:
-            warnings.append(
-                f"Phase 2 detail extraction was capped at {request.max_detail_pages} programme detail pages."
-            )
+            if detail_summary and detail_summary.detailRunMode == "capped":
+                warnings.append(
+                    "Depth-1 detail extraction applied the requested cap of "
+                    f"{detail_summary.detailCapApplied} programme detail pages."
+                )
+            else:
+                warnings.append(
+                    "Depth-1 detail extraction ran in uncapped candidate mode."
+                )
 
             if detail_summary:
                 warnings.append(
-                    f"Phase 2 attempted {detail_summary.attempted} detail pages and extracted {detail_summary.extracted} programme records."
+                    f"Depth-1 attempted {detail_summary.attempted} detail pages and extracted {detail_summary.extracted} programme records."
                 )
 
             if detail_summary and detail_summary.failed > 0:
@@ -15050,12 +15116,16 @@ async def crawl(
         response_source_page_candidates = debug_source_page_candidates[: request.max_source_links]
         response_next_source_candidates = debug_next_source_candidates[:200]
         response_support_source_candidates = debug_support_source_candidates[:200]
-        response_programme_candidates = programme_candidates
-        response_detail_diagnostics = detail_diagnostics
+        response_programme_candidates = (
+            programme_candidates if request.debug else []
+        )
+        response_detail_diagnostics = (
+            detail_diagnostics if request.debug else []
+        )
         response_api_listing_candidates = debug_api_listing_candidates[:100]
         response_search_api_replay = debug_search_api_replay[:100]
 
-        if request.compact_debug_on_partial:
+        if request.debug and request.compact_debug_on_partial:
             (
                 response_rejected_links,
                 response_source_page_candidates,
@@ -15113,35 +15183,59 @@ async def crawl(
             warnings=warnings,
             modelUsed=OPENROUTER_MODEL,
             source=(
-                "phase-2 crawl partial response"
+                "depth-1 partial response"
                 if diagnostics.partialResponse
-                else "phase-1 depth-1 crawl debug link analysis"
+                else "depth-1 crawl and detail extraction"
+                if request.extract_details
+                else "depth-1 candidate discovery"
             ),
-            debug=True,
+            debug=request.debug,
             partial=diagnostics.partialResponse,
             partialReason=diagnostics.partialReason,
             depthOneStatus=frontend_diagnostics.depthOneStatus,
             depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
             depthOneReady=frontend_diagnostics.depthOneReady,
             frontendDiagnostics=frontend_diagnostics,
-            debugFilteredLinks=filtered_links,
-            debugRejectedLinks=response_rejected_links,
-            debugSearchForms=search_forms[:20],
-            debugInputs=search_inputs[:100],
-            debugButtons=search_buttons[:100],
-            debugCapturedApis=api_diagnostics[:25],
-            debugEmbeddedJsonHints=embedded_json_hints[:20],
-            debugProgrammeTextBlocks=programme_text_blocks[:50],
-            debugProgrammeCandidates=response_programme_candidates,
-            debugProgrammeCandidateQuality=candidate_quality_summary,
-            debugDetailExtraction=detail_summary,
+            debugFilteredLinks=filtered_links if request.debug else [],
+            debugRejectedLinks=(
+                response_rejected_links if request.debug else []
+            ),
+            debugSearchForms=search_forms[:20] if request.debug else [],
+            debugInputs=search_inputs[:100] if request.debug else [],
+            debugButtons=search_buttons[:100] if request.debug else [],
+            debugCapturedApis=api_diagnostics[:25] if request.debug else [],
+            debugEmbeddedJsonHints=(
+                embedded_json_hints[:20] if request.debug else []
+            ),
+            debugProgrammeTextBlocks=(
+                programme_text_blocks[:50] if request.debug else []
+            ),
+            debugProgrammeCandidates=(
+                response_programme_candidates if request.debug else []
+            ),
+            debugProgrammeCandidateQuality=(
+                candidate_quality_summary if request.debug else None
+            ),
+            debugDetailExtraction=detail_summary if request.debug else None,
             debugDetailExtractions=response_detail_diagnostics,
-            debugApiListingCandidates=response_api_listing_candidates,
-            debugSearchApiReplay=response_search_api_replay,
-            debugSourceDiscovery=debug_source_discovery,
-            debugSourcePageCandidates=response_source_page_candidates,
-            debugNextSourceCandidates=response_next_source_candidates,
-            debugSupportSourceCandidates=response_support_source_candidates,
+            debugApiListingCandidates=(
+                response_api_listing_candidates if request.debug else []
+            ),
+            debugSearchApiReplay=(
+                response_search_api_replay if request.debug else []
+            ),
+            debugSourceDiscovery=(
+                debug_source_discovery if request.debug else None
+            ),
+            debugSourcePageCandidates=(
+                response_source_page_candidates if request.debug else []
+            ),
+            debugNextSourceCandidates=(
+                response_next_source_candidates if request.debug else []
+            ),
+            debugSupportSourceCandidates=(
+                response_support_source_candidates if request.debug else []
+            ),
             **depth_one_response_fields,
         )
 

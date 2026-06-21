@@ -1,6 +1,7 @@
 import sys
 import types
 import unittest
+import inspect
 
 
 def _install_import_stubs():
@@ -188,7 +189,7 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(len(page["linkedByProgrammes"]), 10)
         self.assertEqual(len(page["anchorsSeen"]), 5)
 
-    def test_request_controls_default_disabled_and_hard_capped(self):
+    def test_request_controls_default_to_uncapped_detail_runs(self):
         extract_request = ExtractRequest(url="https://example.edu")
         crawl_request = CrawlRequest(url="https://example.edu")
 
@@ -196,8 +197,8 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertFalse(crawl_request.extract_details)
         self.assertIsNone(extract_request.password)
         self.assertIsNone(crawl_request.password)
-        self.assertEqual(extract_request.max_detail_pages, 10)
-        self.assertEqual(crawl_request.max_detail_pages, 10)
+        self.assertIsNone(extract_request.max_detail_pages)
+        self.assertIsNone(crawl_request.max_detail_pages)
         self.assertTrue(extract_request.enrich_detail_fields)
         self.assertEqual(extract_request.max_field_enrichment_links_per_programme, 2)
         self.assertEqual(extract_request.max_total_field_enrichment_pages, 10)
@@ -210,10 +211,26 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertTrue(extract_request.expand_enrichment_accordions)
         self.assertTrue(extract_request.use_scoped_enrichment_cache)
 
-        with self.assertRaises(Exception):
-            ExtractRequest(url="https://example.edu", max_detail_pages=26)
-        with self.assertRaises(Exception):
-            CrawlRequest(url="https://example.edu", max_detail_pages=26)
+        self.assertIsNone(
+            ExtractRequest(
+                url="https://example.edu",
+                max_detail_pages=None,
+            ).max_detail_pages
+        )
+        self.assertEqual(
+            CrawlRequest(
+                url="https://example.edu",
+                max_detail_pages=0,
+            ).max_detail_pages,
+            0,
+        )
+        self.assertEqual(
+            CrawlRequest(
+                url="https://example.edu",
+                max_detail_pages=103,
+            ).max_detail_pages,
+            103,
+        )
 
         disabled_response = CrawlResponse(
             seedUrl="https://example.edu",
@@ -457,6 +474,42 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(
             sum("cap (5)" in task.skipReason for task in tasks),
             2,
+        )
+
+    def test_uncapped_detail_selection_plans_all_eligible_candidates(self):
+        candidates = [
+            detail_candidate(
+                f"Subject {index} BSc",
+                f"https://example.edu/courses/subject-{index}-bsc",
+            )
+            for index in range(103)
+        ]
+        selected, tasks = main.build_detail_extraction_tasks(
+            candidates,
+            max_detail_pages=None,
+            extraction_mode="catalog",
+        )
+
+        self.assertEqual(len(selected), 103)
+        self.assertEqual(sum(task.selected for task in tasks), 103)
+        self.assertFalse(
+            any("max_detail_pages cap" in task.skipReason for task in tasks)
+        )
+
+    def test_zero_detail_cap_is_reported_as_uncapped(self):
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extract_details=True,
+            max_detail_pages=0,
+        )
+        self.assertEqual(request.max_detail_pages, 0)
+        self.assertNotIn(
+            "Full production depth-1 extraction is not implemented yet",
+            inspect.getsource(main.crawl),
+        )
+        self.assertNotIn(
+            "debug - no model call",
+            inspect.getsource(main.extract),
         )
 
     def test_detail_markdown_removes_chrome_and_preserves_rich_fields(self):
@@ -1502,6 +1555,71 @@ class DepthOneFoundationTests(unittest.TestCase):
 
 
 class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uncapped_summary_is_reported_without_hidden_default(self):
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extract_details=True,
+            max_detail_pages=None,
+            enrich_detail_fields=False,
+        )
+        _programmes, _rows, summary, tasks = (
+            await main.run_detail_extraction(
+                context=object(),
+                candidates=[],
+                request=request,
+                warnings=[],
+            )
+        )
+
+        self.assertEqual(summary.detailRunMode, "uncapped")
+        self.assertIsNone(summary.detailCapRequested)
+        self.assertIsNone(summary.detailCapApplied)
+        self.assertEqual(summary.eligibleDetailCandidateCount, 0)
+        self.assertEqual(summary.detailPagesPlanned, 0)
+        self.assertEqual(tasks, [])
+
+    async def test_uncapped_runtime_stop_marks_remaining_details_skipped(self):
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extract_details=True,
+            max_detail_pages=None,
+            enrich_detail_fields=False,
+            detail_delay_ms=0,
+        )
+        candidates = [
+            detail_candidate(
+                f"Subject {index} BSc",
+                f"https://example.edu/courses/subject-{index}-bsc",
+            )
+            for index in range(3)
+        ]
+        runtime = main.CrawlRuntimeBudget(
+            max_runtime_ms=15000,
+            soft_timeout_buffer_ms=3000,
+            max_discovery_runtime_ms=10000,
+            max_detail_runtime_ms=5000,
+        )
+        runtime.started_at -= 20
+
+        _programmes, _rows, summary, tasks = (
+            await main.run_detail_extraction(
+                context=object(),
+                candidates=candidates,
+                request=request,
+                warnings=[],
+                runtime=runtime,
+            )
+        )
+
+        self.assertTrue(summary.stoppedByRuntimeBudget)
+        self.assertEqual(summary.detailCompletionStatus, "partial")
+        self.assertEqual(summary.detailPagesPlanned, 3)
+        self.assertEqual(summary.detailPagesAttempted, 0)
+        self.assertEqual(summary.detailPagesSkipped, 3)
+        self.assertTrue(
+            all(task.statusDetail == "runtime_limit" for task in tasks)
+        )
+
     async def test_short_course_detail_result_is_not_emitted(self):
         candidate = detail_candidate(
             "From Beginner to Master: Photoshop",
