@@ -88,6 +88,7 @@ from processing.enrichment import (
     build_cross_programme_enrichment_plan,
     build_programme_scope_context,
     canonicalize_enrichment_url,
+    classify_enrichment_candidate,
     classify_field_enrichment_page_type,
     extract_scoped_rules_from_snippets,
     match_scoped_enrichment_rule,
@@ -832,6 +833,178 @@ class DepthOneFoundationTests(unittest.TestCase):
             {"programme_detail", "programme_record_api"},
         )
 
+    def test_scored_enrichment_classifier_accepts_field_pages_and_rejects_fluff(self):
+        positive_cases = [
+            ("Fees and funding", "https://example.edu/study/fees", "fees_page"),
+            (
+                "International entry requirements",
+                "https://example.edu/international/entry-requirements",
+                "international_entry_requirements_page",
+            ),
+            (
+                "English language requirements",
+                "https://example.edu/admissions/english-language",
+                "english_requirements_page",
+            ),
+            (
+                "Scholarships and bursaries",
+                "https://example.edu/study/scholarships",
+                "funding_page",
+            ),
+        ]
+        for title, url, expected_type in positive_cases:
+            result = classify_enrichment_candidate(text=title, url=url)
+            self.assertTrue(result["accepted"], title)
+            self.assertEqual(result["enrichmentCandidateType"], expected_type)
+            self.assertGreater(result["enrichmentConfidence"], 0)
+
+        for title, url in [
+            ("Accommodation", "https://example.edu/student-life/accommodation"),
+            ("Campus life", "https://example.edu/campus-life"),
+            ("Open day", "https://example.edu/events/open-day"),
+            ("Latest news", "https://example.edu/news/latest"),
+        ]:
+            result = classify_enrichment_candidate(text=title, url=url)
+            self.assertFalse(result["accepted"], title)
+            self.assertTrue(result["enrichmentRejectReason"])
+
+    def test_enrichment_classifier_scans_late_full_page_sections(self):
+        result = classify_enrichment_candidate(
+            text="International information",
+            url="https://example.edu/international/information",
+            page_text=(
+                ("General information for applicants. " * 5000)
+                + " English language requirements IELTS 6.5 TOEFL 90 PTE 62."
+            ),
+            headings=["English language requirements"],
+        )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(
+            result["enrichmentCandidateType"],
+            "english_requirements_page",
+        )
+
+    def test_enrichment_plan_reports_candidate_acceptance_and_rejection(self):
+        plan = build_cross_programme_enrichment_plan([{
+            "programmeKey": "architecture",
+            "programmeName": "Architecture BA(Hons)",
+            "programmeUrl": "https://example.edu/courses/architecture-ba",
+            "targetFields": ["fees"],
+            "links": [
+                {
+                    "text": "Tuition fees",
+                    "href": "https://example.edu/study/tuition-fees",
+                },
+                {
+                    "text": "Accommodation",
+                    "href": "https://example.edu/student-life/accommodation",
+                },
+            ],
+            "programmeContext": {},
+        }])
+        self.assertEqual(plan["enrichmentCandidatesFound"], 2)
+        self.assertEqual(plan["enrichmentCandidatesAccepted"], 1)
+        self.assertEqual(plan["enrichmentCandidatesRejected"], 1)
+        page = next(iter(plan["pages"].values()))
+        self.assertEqual(page["enrichmentCandidateType"], "fees_page")
+        self.assertGreater(page["enrichmentConfidence"], 0)
+        self.assertTrue(page["enrichmentSelectionReasons"])
+
+    def test_non_award_short_course_rejection_and_award_safe_levels(self):
+        title = "From Beginner to Master: After Effects"
+        url = (
+            "https://example.edu/study/short-courses/"
+            "digital-skills-short-courses/beginner-master-after-effects"
+        )
+        rejected, reasons = main.classify_non_award_short_course(title, url)
+        self.assertTrue(rejected)
+        self.assertTrue(reasons)
+        eligibility = main.is_depth_one_eligible(detail_candidate(title, url))
+        self.assertFalse(eligibility.eligible)
+        self.assertIn("non-award short course", eligibility.skipReason)
+        self.assertIn("non_award_short_course", eligibility.qualityFlags)
+        selected, _tasks = main.build_detail_extraction_tasks(
+            [detail_candidate(title, url)],
+            max_detail_pages=1,
+            extraction_mode="catalog",
+            allow_non_award_short_courses=True,
+        )
+        self.assertEqual(len(selected), 1)
+        self.assertNotEqual(main.normalise_level(title), "Master's")
+        self.assertEqual(
+            main.normalize_catalog_level_of_study("", title),
+            "Other",
+        )
+
+        self.assertEqual(
+            main.normalise_level("Master of Business Administration MBA"),
+            "Master's",
+        )
+        self.assertEqual(
+            main.normalise_level("MSc Business Analytics and Consultancy"),
+            "Master's",
+        )
+        self.assertEqual(
+            main.normalise_level(
+                "Postgraduate Certificate in Higher Education"
+            ),
+            "Certificate / Diploma",
+        )
+        self.assertEqual(
+            main.normalize_catalog_level_of_study(
+                "",
+                "Postgraduate Certificate in Higher Education",
+            ),
+            "Other",
+        )
+
+    def test_description_selection_downranks_regulatory_notice_and_cta(self):
+        markdown = """
+        # Architecture BA(Hons)
+
+        ## Overview
+
+        This course is currently prescribed by a professional regulator and is
+        subject to change. From 31 December, find out more by getting in touch
+        with our course advisors.
+
+        ## Course details
+
+        This course develops an independent architectural practice through
+        design studios, material investigation and live public projects. You
+        will explore climate, construction, history and professional practice.
+        """
+        result = main.detect_programme_description_section(markdown)
+        self.assertEqual(result["descriptionSectionHeading"], "Course details")
+        self.assertIn("architectural practice", result["body"])
+        self.assertTrue(result["descriptionDownrankedReasons"])
+
+    def test_runtime_diagnostics_distinguish_reached_after_completion(self):
+        runtime = main.CrawlRuntimeBudget(
+            max_runtime_ms=1,
+            soft_timeout_buffer_ms=1,
+            max_discovery_runtime_ms=1,
+            max_detail_runtime_ms=1000,
+        )
+        runtime.started_at -= 10
+        diagnostics = main.CrawlDiagnostics(
+            detailCompletionStatus="complete",
+            partialResponse=False,
+        )
+        main.update_runtime_diagnostics(diagnostics, runtime)
+        self.assertTrue(diagnostics.runtimeLimitReached)
+        self.assertFalse(diagnostics.runtimeStoppedExecution)
+        self.assertTrue(diagnostics.runtimeReachedAfterCompletion)
+        self.assertFalse(diagnostics.completionWasAffectedByRuntime)
+
+        diagnostics.partialResponse = True
+        diagnostics.partialReason = "Runtime timeout stopped detail extraction."
+        diagnostics.stoppedStage = "detail_extraction"
+        main.update_runtime_diagnostics(diagnostics, runtime)
+        self.assertTrue(diagnostics.runtimeStoppedExecution)
+        self.assertTrue(diagnostics.completionWasAffectedByRuntime)
+        self.assertTrue(diagnostics.runtimeStopReason)
+
     def test_scoped_enrichment_level_and_subject_matching(self):
         undergraduate_context = build_programme_scope_context(
             candidate_name="Computer Science BSc",
@@ -1143,6 +1316,253 @@ class DepthOneFoundationTests(unittest.TestCase):
 
 
 class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_course_detail_result_is_not_emitted(self):
+        candidate = detail_candidate(
+            "From Beginner to Master: Photoshop",
+            "https://example.edu/study/short-courses/"
+            "digital-skills-short-courses/beginner-master-photoshop",
+        )
+        request = CrawlRequest(
+            url="https://example.edu/study/subjects",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=1,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            return (
+                "<main><h1>From Beginner to Master: Photoshop</h1>"
+                "<p>Session One covers tools. Session Two is a workshop.</p>"
+                "<p>Price: £125. This is a course for adults 18+.</p></main>",
+                200,
+                1,
+                [],
+                {"pageTitle": candidate.name, "links": []},
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# From Beginner to Master: Photoshop\n\n"
+                "Session One covers tools. Session Two is a workshop.\n\n"
+                "Price: £125. This is a course for adults 18+."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    levelOfStudy="Masters",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=[candidate],
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(rows, [])
+        self.assertEqual(summary.nonAwardShortCourseRejectedCount, 1)
+        self.assertEqual(tasks[0].status, "skipped")
+        self.assertIn("non-award short course", tasks[0].skipReason)
+
+    async def test_detail_render_crash_retries_once_and_recovers(self):
+        candidate = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/courses/architecture-ba",
+        )
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=1,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+        calls = {"render": 0}
+
+        async def flaky_render(context, url, warnings, expand_accordions=True):
+            calls["render"] += 1
+            if calls["render"] == 1:
+                raise RuntimeError("Page.content: Target crashed")
+            return (
+                "<main><h1>Architecture BA(Hons)</h1>"
+                "<p>Duration: 3 years. Entry requirements and modules are "
+                "provided for this degree programme.</p></main>",
+                200,
+                1,
+                [],
+                {"pageTitle": candidate.name, "links": []},
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Architecture BA(Hons)\n\nDuration: 3 years. "
+                "Entry requirements and modules are provided. Students develop "
+                "design, construction and professional practice knowledge."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    levelOfStudy="Bachelors",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = flaky_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=[candidate],
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(
+            len(rows),
+            1,
+            [(task.status, task.statusDetail, task.errorMessage) for task in tasks],
+        )
+        self.assertEqual(calls["render"], 2)
+        self.assertEqual(summary.detailPageCrashCount, 1)
+        self.assertEqual(summary.detailRetriesAttempted, 1)
+        self.assertEqual(summary.detailRetriesSucceeded, 1)
+        self.assertEqual(summary.detailCompletionStatus, "complete")
+        self.assertEqual(tasks[0].status, "succeeded")
+
+    async def test_one_model_failure_does_not_stop_remaining_details(self):
+        candidates = [
+            detail_candidate(
+                "Broken Model BSc",
+                "https://example.edu/courses/broken-model-bsc",
+            ),
+            detail_candidate(
+                "Working Model BSc",
+                "https://example.edu/courses/working-model-bsc",
+            ),
+            detail_candidate(
+                "Broken JSON BSc",
+                "https://example.edu/courses/broken-json-bsc",
+            ),
+        ]
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=3,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            return (
+                "<main><h1>Course BSc</h1><p>Duration: 3 years. Entry "
+                "requirements, modules and degree information.</p></main>",
+                200,
+                1,
+                [],
+                {"pageTitle": "", "links": []},
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Course BSc\n\nDuration: 3 years. Entry requirements, "
+                "modules and degree information. Students complete taught "
+                "subjects, assessment and an independent final project."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            if "broken-model" in url:
+                raise RuntimeError("OpenRouter 502 upstream failure")
+            if "broken-json" in url:
+                raise ValueError(
+                    "Could not parse catalog JSON response and recovery found no valid rows"
+                )
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    levelOfStudy="Bachelors",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_capped_detail_extraction(
+                    context=object(),
+                    candidates=candidates,
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(
+            len(rows),
+            1,
+            [(task.status, task.statusDetail, task.errorMessage) for task in tasks],
+        )
+        self.assertEqual(summary.detailModelFailureCount, 1)
+        self.assertEqual(summary.detailJsonParseFailureCount, 1)
+        self.assertEqual(summary.detailPagesAttempted, 3)
+        self.assertEqual(summary.detailCompletionStatus, "complete")
+        self.assertEqual([task.status for task in tasks].count("failed"), 2)
+        self.assertEqual([task.status for task in tasks].count("succeeded"), 1)
+
     async def test_healthy_seed_candidates_short_circuit_source_rendering(self):
         candidates = [
             detail_candidate(

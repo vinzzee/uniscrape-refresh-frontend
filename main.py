@@ -84,6 +84,7 @@ from processing.enrichment import (
     build_cross_programme_enrichment_plan,
     build_programme_scope_context,
     canonicalize_enrichment_url,
+    classify_enrichment_candidate,
     classify_field_enrichment_page_type,
     extract_scoped_rules_from_snippets,
     match_scoped_enrichment_rule,
@@ -899,6 +900,55 @@ IRRELEVANT_ROUTE_RE = re.compile(
 
 _playwright = None
 _browser    = None
+_browser_restart_lock = asyncio.Lock()
+
+
+async def recover_detail_browser_context(fallback_context):
+    """
+    Return a fresh browser context after a crash/closed-context failure.
+
+    The browser process is restarted at most when it is actually disconnected.
+    """
+    global _browser
+
+    browser_restarted = False
+    async with _browser_restart_lock:
+        browser = _browser
+        connected = False
+        if browser is not None:
+            try:
+                connected = bool(browser.is_connected())
+            except Exception:
+                connected = True
+
+        if not connected and _playwright is not None:
+            try:
+                _browser = await _playwright.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                    ],
+                )
+                browser = _browser
+                browser_restarted = True
+            except Exception:
+                browser = None
+
+        if browser is not None:
+            try:
+                fresh_context = await browser.new_context(
+                    user_agent=USER_AGENT,
+                    viewport={"width": 1280, "height": 900},
+                    java_script_enabled=True,
+                )
+                return fresh_context, browser_restarted
+            except Exception:
+                pass
+
+    return fallback_context, browser_restarted
 
 # ---------------------------------------------------------------------------
 # User store - IN MEMORY ONLY. Resets on every Railway redeploy/restart.
@@ -1138,6 +1188,32 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
     diagnostics.runtimeRemainingMs = runtime.remaining_ms()
     diagnostics.runtimeSoftStopTriggered = runtime.should_stop_soft()
     diagnostics.runtimeHardStopTriggered = runtime.should_stop()
+    diagnostics.runtimeLimitReached = runtime.should_stop()
+    runtime_reason = " ".join([
+        str(diagnostics.partialReason or ""),
+        str(diagnostics.stoppedStage or ""),
+    ])
+    diagnostics.runtimeStoppedExecution = bool(
+        diagnostics.partialResponse
+        and re.search(
+            r"\bruntime\b|\btime(?:d)? out\b|\btimeout\b",
+            runtime_reason,
+            re.IGNORECASE,
+        )
+    )
+    diagnostics.completionWasAffectedByRuntime = (
+        diagnostics.runtimeStoppedExecution
+    )
+    diagnostics.runtimeReachedAfterCompletion = bool(
+        diagnostics.runtimeLimitReached
+        and diagnostics.detailCompletionStatus == "complete"
+        and not diagnostics.runtimeStoppedExecution
+    )
+    diagnostics.runtimeStopReason = (
+        diagnostics.partialReason
+        if diagnostics.runtimeStoppedExecution
+        else ""
+    )
 
 def mark_partial(
     diagnostics: CrawlDiagnostics,
@@ -1170,7 +1246,10 @@ def build_empty_partial_crawl_response(
         reason=reason,
     )
 
-    final_warning = "Partial response returned due to runtime budget. Use lower caps or future background jobs for full extraction."
+    final_warning = (
+        "Partial response returned with structured diagnostics because the "
+        "requested crawl did not complete."
+    )
     if final_warning not in warnings:
         warnings.append(final_warning)
 
@@ -1185,7 +1264,7 @@ def build_empty_partial_crawl_response(
         diagnostics=diagnostics,
         warnings=warnings,
         modelUsed=model_used,
-        source="phase-2 crawl partial runtime-safe response",
+        source="phase-2 crawl partial structured response",
         debug=True,
         partial=True,
         partialReason=diagnostics.partialReason,
@@ -1448,6 +1527,101 @@ def extract_programs_from_json(data, source_url: str = "") -> List[CapturedProgr
     walk(data)
     return programs
 
+NON_DEGREE_MASTER_MARKETING_RE = re.compile(
+    r"\b(from beginner to master|masterclass|master your|master the basics|"
+    r"beginner to master|professional mastery)\b",
+    re.IGNORECASE,
+)
+POSTGRADUATE_CERTIFICATE_RE = re.compile(
+    r"\b(pgcert|pgdip|postgraduate certificate|postgraduate diploma|"
+    r"graduate certificate|graduate diploma)\b",
+    re.IGNORECASE,
+)
+MASTERS_AWARD_EVIDENCE_RE = re.compile(
+    r"\b(msc|mba|mres|mphil|llm|meng)\b|"
+    r"(?<![a-z])ma(?![a-z])|"
+    r"\bmaster['’]?s degree\b|\bmaster of\b|"
+    r"\bpostgraduate taught\b|\blevel 7\b|"
+    r"\b180\s+(?:uk\s+)?credits?\b",
+    re.IGNORECASE,
+)
+AWARD_BEARING_QUALIFICATION_RE = re.compile(
+    r"\b(ba|bsc|beng|bba|bcomm|llb|bed|barch|msc|mba|mres|mphil|"
+    r"llm|meng|phd|dphil|dba|edd|fda|fdsc|hnd|hnc|pgcert|pgdip)\b|"
+    r"(?<![a-z])ma(?![a-z])|"
+    r"\b(bachelor['’]?s degree|master['’]?s degree|master of|doctorate|"
+    r"foundation degree|certificate in higher education|"
+    r"postgraduate certificate|postgraduate diploma|degree programme)\b",
+    re.IGNORECASE,
+)
+NON_AWARD_SHORT_COURSE_URL_RE = re.compile(
+    r"/(?:study/)?short-courses?(?:/|$)",
+    re.IGNORECASE,
+)
+NON_AWARD_SHORT_COURSE_TITLE_RE = re.compile(
+    r"^(?:from beginner to master:|get started with|go further with|propel your)\b|"
+    r"\b(?:digital skills short course|short course|adult short courses?)\b",
+    re.IGNORECASE,
+)
+NON_AWARD_SHORT_COURSE_CONTENT_RE = re.compile(
+    r"\b(session one|session two|one day|half day|workshop|adult short courses?|"
+    r"course for adults 18\+)\b",
+    re.IGNORECASE,
+)
+SMALL_WORKSHOP_PRICE_RE = re.compile(
+    r"\bprice\s*:\s*(?:£|GBP|€|EUR|\$|USD)\s*\d{1,4}(?:[.,]\d{2})?\b",
+    re.IGNORECASE,
+)
+
+
+def classify_non_award_short_course(
+    title: str = "",
+    url: str = "",
+    content: str = "",
+) -> tuple[bool, list[str]]:
+    """
+    Identify non-award workshops/training without treating real certificates as
+    short courses merely because they are not bachelor's/master's degrees.
+    """
+    title_text = " ".join(str(title or "").split()).strip()
+    url_text = str(url or "")
+    content_text = " ".join(str(content or "").split()).strip()
+    combined = f"{title_text}\n{url_text}\n{content_text}"
+    reasons: list[str] = []
+
+    if NON_AWARD_SHORT_COURSE_URL_RE.search(url_text):
+        reasons.append("short-course URL route")
+    if NON_AWARD_SHORT_COURSE_TITLE_RE.search(title_text):
+        reasons.append("non-award short-course marketing title")
+
+    content_signals = list({
+        match.group(0).lower()
+        for match in NON_AWARD_SHORT_COURSE_CONTENT_RE.finditer(content_text)
+    })
+    if content_signals:
+        reasons.append(
+            "short workshop/session structure: "
+            + ", ".join(sorted(content_signals)[:4])
+        )
+    if SMALL_WORKSHOP_PRICE_RE.search(content_text):
+        reasons.append("small standalone workshop price")
+
+    award_evidence = bool(AWARD_BEARING_QUALIFICATION_RE.search(combined))
+    explicit_route_or_title = bool(
+        NON_AWARD_SHORT_COURSE_URL_RE.search(url_text)
+        or NON_AWARD_SHORT_COURSE_TITLE_RE.search(title_text)
+    )
+    content_only_rejection = bool(
+        len(content_signals) >= 2
+        or (content_signals and SMALL_WORKSHOP_PRICE_RE.search(content_text))
+    )
+    rejected = bool(
+        explicit_route_or_title
+        or (content_only_rejection and not award_evidence)
+    )
+    return rejected, reasons
+
+
 def normalise_level(raw: str) -> str:
     """Map raw level strings to our standard level values."""
     lower = str(raw or "").lower()
@@ -1458,11 +1632,6 @@ def normalise_level(raw: str) -> str:
     has_postgraduate_path = bool(re.search(r"(^|/)postgraduate(/|$)", lower))
 
     doctorate_re = re.compile(r"\b(phd|dphil|dba|doctorate|doctoral)\b|programmeresearch", re.IGNORECASE)
-    strong_postgraduate_re = re.compile(
-        r"\b(msc|mba|mres|mphil|llm|pgdip|pgcert)\b|"
-        r"postgraduate diploma|postgraduate certificate|\bmaster'?s?\b|\bpostgrad(uate)?\b",
-        re.IGNORECASE,
-    )
     uk_undergraduate_honours_re = re.compile(
         r"\b(ma|ba|bsc|bba|llb|beng)\s*(\((hons|honours)\)|honours\b)|"
         r"\bmeng\b",
@@ -1477,11 +1646,11 @@ def normalise_level(raw: str) -> str:
     if doctorate_re.search(lower):
         return "PhD / Doctorate"
 
-    if has_postgraduate_path:
-        return "Master's"
+    if POSTGRADUATE_CERTIFICATE_RE.search(lower):
+        return "Certificate / Diploma"
 
     if has_undergraduate_path:
-        if strong_postgraduate_re.search(lower):
+        if MASTERS_AWARD_EVIDENCE_RE.search(lower):
             return "Master's"
         if uk_undergraduate_honours_re.search(lower) or bachelor_re.search(lower):
             return "Bachelor's"
@@ -1489,7 +1658,20 @@ def normalise_level(raw: str) -> str:
     if bachelor_re.search(lower):
         return "Bachelor's"
 
-    if strong_postgraduate_re.search(lower) or re.search(r"\bma\b|\bmeng\b", lower):
+    explicit_level = lower.strip(" .:/_-")
+    if (
+        explicit_level in {"master", "masters", "master's", "masters degree"}
+        or MASTERS_AWARD_EVIDENCE_RE.search(lower)
+    ) and not (
+        NON_DEGREE_MASTER_MARKETING_RE.search(lower)
+        and not MASTERS_AWARD_EVIDENCE_RE.search(lower)
+    ):
+        return "Master's"
+
+    if has_postgraduate_path and re.search(
+        r"\b(degree|programme|program|course)\b",
+        lower,
+    ) and MASTERS_AWARD_EVIDENCE_RE.search(lower):
         return "Master's"
 
     if re.search(r"\bfoundation\b|\baccess\b", lower):
@@ -1831,7 +2013,12 @@ Use exactly one of:
 
 Level classification:
 - Use "Bachelor's" for BA, BA (Hons), BSc, BSc (Hons), BEng, BBA, BComm, LLB, BEd, BArch, undergraduate honours degrees, and bachelor degrees.
-- Use "Master's" for MSc, MA, MBA, MEng, MRes, MPhil, LLM, PgDip, PgCert, Postgraduate Diploma, Postgraduate Certificate, Graduate Certificate, Graduate Diploma, and master degrees.
+- Use "Master's" for award-bearing MSc, MA, MBA, MEng, MRes, MPhil,
+  LLM, Master's Degree, and postgraduate taught degree programmes.
+- Use "Certificate / Diploma" for PgDip, PgCert, Postgraduate Diploma,
+  Postgraduate Certificate, Graduate Certificate, and Graduate Diploma.
+- Never infer Master's level from marketing phrases such as "beginner to
+  master", "masterclass", or "master your skills".
 - Use "PhD / Doctorate" for PhD, DPhil, DBA, EdD, MD, Professional Doctorate, and doctoral programmes.
 - Use "Foundation" for Foundation Year, Foundation Degree, Access Course, and Pathway Programme.
 - Use "Certificate / Diploma" for HND, HNC, Associate Degree, Diploma, Certificate, and short professional certificates not clearly postgraduate.
@@ -2311,7 +2498,11 @@ CATALOG FIELDS:
 
 LEVEL NORMALIZATION:
 - BA, BSc, BEng, LLB, BBA, Bachelor, Undergraduate -> Bachelors
-- MA, MSc, MEng when postgraduate, MBA, LLM, MRes, Master, Postgraduate taught -> Masters
+- Award-bearing MA, MSc, MEng, MBA, LLM, MRes, Master's Degree,
+  Postgraduate taught degree -> Masters
+- PgCert, PgDip, Postgraduate Certificate, Postgraduate Diploma -> Other
+- Marketing uses of "master" such as "beginner to master" or "masterclass"
+  never imply Masters level
 - PhD, DPhil, Doctorate, Doctoral -> PhD
 - Foundation, Diploma, Certificate, Short course, CPD, Pre-sessional -> Other
 - unclear -> Unknown
@@ -6281,6 +6472,7 @@ def classify_candidate_url_quality(candidate: CrawlProgrammeCandidate) -> tuple[
         "irrelevant_url_leak",
         "redirect_like_url_without_resolved_target",
         "quality_check_failed",
+        "non_award_short_course",
     }
 
     if url_kind in {"suspicious", "api_record_no_url"}:
@@ -6395,7 +6587,12 @@ def normalize_final_programme_candidates_for_phase2(
                     if f.endswith("_leak")
                     or f.startswith("unexpected_candidateKind")
                     or f.startswith("suspicious_routeKind")
-                    or f in {"missing_url", "api_record_no_url", "quality_check_failed"}
+                    or f in {
+                        "missing_url",
+                        "api_record_no_url",
+                        "quality_check_failed",
+                        "non_award_short_course",
+                    }
                     or f == "redirect_like_url_without_resolved_target"
                 ])
                 or cand.urlKind == "api_record_no_url"
@@ -6529,6 +6726,33 @@ def count_healthy_seed_programme_candidates(
     )
 
 
+def annotate_non_award_short_course_candidates(
+    candidates: list[CrawlProgrammeCandidate],
+    *,
+    allow_non_award_short_courses: bool = False,
+) -> int:
+    rejected = 0
+    if allow_non_award_short_courses:
+        return rejected
+    for candidate in candidates or []:
+        is_short, reasons = classify_non_award_short_course(
+            candidate.name or "",
+            candidate.resolvedUrl or candidate.url or "",
+        )
+        if not is_short:
+            continue
+        rejected += 1
+        flags = list(candidate.qualityFlags or [])
+        if "non_award_short_course" not in flags:
+            flags.append("non_award_short_course")
+        candidate.qualityFlags = flags
+        for reason in reasons:
+            message = f"non-award short-course rejection: {reason}"
+            if message not in candidate.reasons:
+                candidate.reasons.append(message)
+    return rejected
+
+
 DEPTH_ONE_AWARD_RE = re.compile(
     r"\b(BA|BSc|BEng|MEng|BBA|LLB|MA|MSc|MBA|LLM|MRes|MPhil|PhD|DPhil|"
     r"Foundation Degree|FdA|FdSc|HND|HNC|Diploma|Certificate|"
@@ -6642,12 +6866,12 @@ def candidate_title_url_consistency(
     lower_url = unquote(url).lower()
     title_tokens = _candidate_title_tokens(title)
     slug_tokens = set(slug_tokens_from_url(url))
-    flags: list[str] = []
+    flags: list[str] = list(candidate.qualityFlags or [])
     reasons: list[str] = []
     score = 50
 
     bachelor_title = bool(re.search(r"\b(ba|bsc|beng|bba|llb|bachelor|undergraduate|foundation)\b", lower_title))
-    master_title = bool(re.search(r"\b(ma|msc|meng|mba|llm|mres|master|postgraduate)\b", lower_title))
+    master_title = bool(MASTERS_AWARD_EVIDENCE_RE.search(lower_title))
     bachelor_url = bool(re.search(r"/(undergraduate|bachelor)|[-_/](ba|bsc|beng|bba|llb)(?:[-_/]|$)", lower_url))
     master_url = bool(re.search(r"/(postgraduate|masters?)|[-_/](ma|msc|meng|mba|llm|mres)(?:[-_/]|$)", lower_url))
 
@@ -6685,6 +6909,8 @@ def candidate_title_url_consistency(
 
 def is_depth_one_eligible(
     candidate: CrawlProgrammeCandidate,
+    *,
+    allow_non_award_short_courses: bool = False,
 ) -> DepthOneEligibilityResult:
     if not candidate:
         return DepthOneEligibilityResult(skipReason="missing candidate")
@@ -6702,8 +6928,21 @@ def is_depth_one_eligible(
     explicit_api = candidate_kind == "programme_record_api"
     award_title = bool(DEPTH_ONE_AWARD_RE.search(title))
     enrichment_page_type = classify_field_enrichment_page_type(title, url)
+    non_award_short_course, short_course_reasons = (
+        classify_non_award_short_course(title, url)
+    )
 
-    if candidate_kind not in {"programme_detail", "programme_record_api"}:
+    if (
+        non_award_short_course
+        and not allow_non_award_short_courses
+    ):
+        skip_reason = (
+            "non-award short course: "
+            + "; ".join(short_course_reasons or ["short-course signal"])
+        )
+        if "non_award_short_course" not in quality_flags:
+            quality_flags.append("non_award_short_course")
+    elif candidate_kind not in {"programme_detail", "programme_record_api"}:
         skip_reason = (
             f"candidate classification is {candidate_kind or 'unknown'}, "
             "not a programme detail/record"
@@ -6893,10 +7132,11 @@ def seed_level_preference(
         r"\b(undergraduate|bachelor|foundation|ba|bsc|beng|bba|llb|fda|fdsc)\b",
         blob,
     ))
-    postgraduate = bool(re.search(
-        r"\b(postgraduate|master|msc|mba|llm|mres|pgcert|pgdip|phd)\b",
-        blob,
-    ))
+    postgraduate = bool(
+        MASTERS_AWARD_EVIDENCE_RE.search(blob)
+        or POSTGRADUATE_CERTIFICATE_RE.search(blob)
+        or re.search(r"\b(phd|doctoral|doctorate)\b", blob)
+    )
     online = bool(re.search(r"\b(online|distance)\b", blob))
     certificate = bool(re.search(r"\b(certificate|pgche|short course|cpd)\b", blob))
 
@@ -6948,6 +7188,8 @@ async def render_programme_detail_page_for_markdown(
 
     page_warnings: list[str] = []
     page = None
+    render_context = context
+    owns_render_context = False
     status_code = 0
     start = time.time()
     expansion_diagnostics = {
@@ -6962,7 +7204,26 @@ async def render_programme_detail_page_for_markdown(
     expansion_elapsed_ms = 0
 
     try:
-        page = await context.new_page()
+        try:
+            browser = getattr(context, "browser", None)
+            if callable(browser):
+                browser = browser()
+            if browser is not None:
+                render_context = await browser.new_context(
+                    user_agent=USER_AGENT,
+                    viewport={"width": 1280, "height": 900},
+                    java_script_enabled=True,
+                )
+                owns_render_context = True
+        except Exception as exc:
+            page_warnings.append(
+                "Could not create isolated detail context; using supplied "
+                f"context: {str(exc)[:120]}"
+            )
+            render_context = context
+            owns_render_context = False
+
+        page = await render_context.new_page()
 
         await page.route(
             "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,otf,mp4,mp3}",
@@ -7088,6 +7349,11 @@ async def render_programme_detail_page_for_markdown(
         if page:
             try:
                 await page.close()
+            except Exception:
+                pass
+        if owns_render_context and render_context:
+            try:
+                await render_context.close()
             except Exception:
                 pass
 
@@ -7279,6 +7545,18 @@ def merge_audit_programme(
     if source_url:
         merged["url"] = str(base_data.get("url") or source_url)
 
+    normalized_level = normalise_level(
+        " ".join([
+            str(merged.get("level") or ""),
+            str(merged.get("name") or ""),
+            str(merged.get("url") or ""),
+        ])
+    )
+    if not normalized_level:
+        normalized_level = normalise_level(str(merged.get("level") or ""))
+    if normalized_level:
+        merged["level"] = normalized_level
+
     return ExtractedProgram(**merged)
 
 
@@ -7353,9 +7631,22 @@ def detail_title_should_replace_candidate(
     )
 
 
-def is_generic_detail_result(record, source_url: str = "") -> bool:
+def is_generic_detail_result(
+    record,
+    source_url: str = "",
+    source_content: str = "",
+    *,
+    allow_non_award_short_courses: bool = False,
+) -> bool:
     data = _model_to_dict(record)
     name = data.get("name") or data.get("courseName") or ""
+    is_short_course, _reasons = classify_non_award_short_course(
+        name,
+        source_url,
+        source_content,
+    )
+    if is_short_course and not allow_non_award_short_courses:
+        return True
     if is_generic_programme_title(name):
         return True
     return bool(
@@ -7364,13 +7655,21 @@ def is_generic_detail_result(record, source_url: str = "") -> bool:
     )
 
 
-def filter_generic_depth_one_records(records: list) -> tuple[list, int]:
+def filter_generic_depth_one_records(
+    records: list,
+    *,
+    allow_non_award_short_courses: bool = False,
+) -> tuple[list, int]:
     kept = []
     rejected = 0
     for record in records or []:
         data = _model_to_dict(record)
         source_url = data.get("url") or data.get("courseUrl") or ""
-        if is_generic_detail_result(record, source_url):
+        if is_generic_detail_result(
+            record,
+            source_url,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        ):
             rejected += 1
             continue
         kept.append(record)
@@ -7409,6 +7708,10 @@ def merge_catalog_row(
             merged[field_name] = richer
 
     merged["courseUrl"] = str(base_data.get("courseUrl") or source_url or detail_data.get("courseUrl") or "")
+    merged["levelOfStudy"] = normalize_catalog_level_of_study(
+        str(merged.get("levelOfStudy") or ""),
+        str(merged.get("courseName") or ""),
+    )
     return CatalogCourseRow(**merged)
 
 
@@ -7526,6 +7829,7 @@ def critical_detail_fields_missing(record, extraction_mode: str) -> list[str]:
             "financial_aid",
             "scholarship",
             "scholarship_details",
+            "accreditation",
         ]
         if undergraduate:
             fields.append("ucasEntryRequirements")
@@ -7799,7 +8103,7 @@ Source page type: {page_type}
 
 Rules:
 - Extract all relevant fee, entry, English, international, UCAS, intake, deadline,
-  scholarship/funding, and credit rules requested by this batch.
+  scholarship/funding, accreditation, and credit rules requested by this batch.
 - Do not guess, average, normalize, or invent fees or requirements.
 - Do not use unrelated rows or collapse different rows into one generic rule.
 - Preserve programme-specific rows separately.
@@ -7882,6 +8186,7 @@ async def run_scoped_enrichment_model_extraction(
             "entry_cambridge", "ucasEntryRequirements", "credits",
             "intake_dates", "application_deadline", "financial_aid",
             "scholarship", "scholarship_details", "entry_other_english",
+            "accreditation",
         }:
             continue
         value = " ".join(str(item.get("value") or "").split()).strip()
@@ -7999,11 +8304,16 @@ async def enrich_detail_record_with_scoped_pages(
                 ) + 1
 
                 text = detail_text_from_html(html, limit=0)
-                actual_type = classify_field_enrichment_page_type(
-                    f"{render_meta.get('pageTitle', '')} {text[:4000]}",
-                    page_url,
+                rendered_classification = classify_enrichment_candidate(
+                    text=str(render_meta.get("pageTitle", "")),
+                    url=page_url,
+                    page_text=text,
                 )
-                if actual_type == "reject":
+                actual_type = str(
+                    rendered_classification.get("enrichmentCandidateType")
+                    or "reject"
+                )
+                if not rendered_classification.get("accepted"):
                     diagnostic.fieldEnrichmentPagesFailed += 1
                     continue
                 snippets = split_enrichment_snippets(
@@ -8203,13 +8513,44 @@ async def execute_unique_enrichment_pages(
             stats["totalRenderElapsedMs"] += render_elapsed
 
             text = detail_text_from_html(html, limit=0)
-            actual_type = classify_field_enrichment_page_type(
-                f"{render_meta.get('pageTitle', '')} {text[:4000]}",
-                page_url,
+            heading_samples = [
+                match.group(1)
+                for match in re.finditer(
+                    r"^#{1,6}\s+(.+)$",
+                    text,
+                    re.MULTILINE,
+                )
+            ][:100]
+            rendered_classification = classify_enrichment_candidate(
+                text=str(render_meta.get("pageTitle", "")),
+                url=page_url,
+                page_text=text,
+                headings=heading_samples,
+                nearby_anchor_text=" ".join(
+                    str(value)
+                    for value in (page.get("linkedProgrammeNames") or [])
+                ),
             )
-            if actual_type == "reject":
-                page["status"] = "no_relevant_rules_for_requested_fields"
-                page["error"] = "rendered page was not a supported enrichment source"
+            actual_type = str(
+                rendered_classification.get("enrichmentCandidateType")
+                or "reject"
+            )
+            page["enrichmentCandidateType"] = actual_type
+            page["enrichmentConfidence"] = int(
+                rendered_classification.get("enrichmentConfidence") or 0
+            )
+            page["enrichmentRejectReason"] = str(
+                rendered_classification.get("enrichmentRejectReason") or ""
+            )
+            page["enrichmentSelectionReasons"] = list(
+                rendered_classification.get("enrichmentSelectionReasons") or []
+            )
+            if not rendered_classification.get("accepted"):
+                page["status"] = "rejected_after_render"
+                page["error"] = (
+                    page["enrichmentRejectReason"]
+                    or "rendered page was not a supported enrichment source"
+                )
                 request_cache[cache_key] = dict(page)
                 stats["pagesParsed"] += 1
                 continue
@@ -8367,7 +8708,8 @@ async def execute_unique_enrichment_pages(
             if model_parse_failed and not deterministic_rules:
                 page["status"] = "failed_parse"
                 page["error"] = str(
-                    page["diagnostics"].get("modelParseError") or "model parse failed"
+                    page["diagnostics"].get("modelParseErrors")
+                    or "model parse failed"
                 )
                 stats["pagesFailed"] += 1
             else:
@@ -8387,7 +8729,7 @@ async def execute_unique_enrichment_pages(
                 "no_relevant_rules_for_requested_fields",
             }:
                 request_cache[cache_key] = dict(page)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, PlaywrightTimeoutError):
             page["status"] = "timed_out"
             page["error"] = "shared enrichment render timed out"
             stats["pagesTimedOut"] += 1
@@ -8540,6 +8882,7 @@ def build_detail_extraction_tasks(
     extraction_mode: str,
     seed_url: str = "",
     seed_title: str = "",
+    allow_non_award_short_courses: bool = False,
 ) -> tuple[list[tuple[CrawlProgrammeCandidate, CrawlDetailExtractionDiagnostic]], list[CrawlDetailExtractionDiagnostic]]:
     """
     Build a queue-shaped task list while keeping skipped candidates diagnosable.
@@ -8572,7 +8915,10 @@ def build_detail_extraction_tasks(
     seen_review_names: set[str] = set()
 
     for candidate in ranked_all:
-        eligibility = is_depth_one_eligible(candidate)
+        eligibility = is_depth_one_eligible(
+            candidate,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        )
         if not eligibility.eligible:
             ineligible.append(candidate)
             continue
@@ -8600,7 +8946,10 @@ def build_detail_extraction_tasks(
 
     for index, candidate in enumerate(ranked):
         resolved_url = candidate.resolvedUrl or candidate.url or ""
-        eligibility = is_depth_one_eligible(candidate)
+        eligibility = is_depth_one_eligible(
+            candidate,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        )
         skip_reason = eligibility.skipReason
         selected = False
         if not skip_reason:
@@ -8698,22 +9047,136 @@ async def run_capped_detail_extraction(
         max_detail_pages=effective_max_detail_pages,
         extraction_mode=extraction_mode,
         seed_url=str(request.url),
+        allow_non_award_short_courses=bool(
+            request.include_non_award_short_courses
+        ),
     )
 
-    ready_count = sum(1 for candidate in candidates if candidate_is_ready_for_detail_extraction(candidate))
+    ready_count = sum(
+        1
+        for candidate in candidates
+        if is_depth_one_eligible(
+            candidate,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
+        ).eligible
+    )
     summary.readyCandidatesAvailable = ready_count
     summary.detailPagesPlanned = len(selected_tasks)
     summary.detailPagesSelected = len(selected_tasks)
     summary.detailCandidatesSelected = len(selected_tasks)
     summary.detailPagesSkipped = sum(1 for task in diagnostics if task.status == "skipped")
     summary.skipped = summary.detailPagesSkipped
+    summary.nonAwardShortCourseRejectedCount = sum(
+        1
+        for task in diagnostics
+        if "non_award_short_course" in (task.qualityFlags or [])
+    )
     extracted_programmes: list[ExtractedProgram] = []
     extracted_catalog_rows: list[CatalogCourseRow] = []
     field_enrichment_cache: dict = {}
     pending_enrichment_inputs: list[dict] = []
+    active_context = context
+    recovery_contexts: list = []
 
     def finalize_task(diag: CrawlDetailExtractionDiagnostic, started: float):
         diag.taskElapsedMs = int((time.monotonic() - started) * 1000)
+
+    def record_recoverable_error(
+        *,
+        stage: str,
+        url: str,
+        error,
+        retrying: bool = False,
+    ):
+        entry = {
+            "stage": stage,
+            "url": url,
+            "error": str(error)[:500],
+            "retrying": retrying,
+        }
+        summary.recoverableErrors.append(entry)
+        if not retrying:
+            summary.failedStage = stage
+            summary.failedTaskUrl = url
+
+    async def render_with_one_retry(
+        *,
+        candidate_url: str,
+        diagnostic: CrawlDetailExtractionDiagnostic,
+    ):
+        nonlocal active_context
+        last_error = None
+        for attempt_index in range(2):
+            try:
+                try:
+                    render_coro = render_programme_detail_page_for_markdown(
+                        context=active_context,
+                        url=candidate_url,
+                        warnings=warnings,
+                        expand_accordions=bool(request.expand_detail_accordions),
+                    )
+                except TypeError:
+                    render_coro = render_programme_detail_page_for_markdown(
+                        context=active_context,
+                        url=candidate_url,
+                        warnings=warnings,
+                    )
+                if runtime:
+                    result = await asyncio.wait_for(
+                        render_coro,
+                        timeout=runtime_stage_timeout_seconds(runtime, "detail"),
+                    )
+                else:
+                    result = await render_coro
+                if attempt_index > 0:
+                    summary.detailRetriesSucceeded += 1
+                return result
+            except Exception as exc:
+                last_error = exc
+                error_text = str(exc)
+                timed_out = isinstance(
+                    exc,
+                    (asyncio.TimeoutError, PlaywrightTimeoutError),
+                ) or bool(re.search(r"\btimeout|timed out\b", error_text, re.IGNORECASE))
+                crashed = bool(re.search(
+                    r"target crashed|page crashed|browser.*closed|context.*closed|"
+                    r"page\.content|browser has been closed",
+                    error_text,
+                    re.IGNORECASE,
+                ))
+                if timed_out:
+                    summary.detailRenderTimeoutCount += 1
+                if crashed:
+                    summary.detailPageCrashCount += 1
+                    diagnostic.renderCrash = True
+                    diagnostic.renderCrashReason = error_text[:500]
+
+                retryable = timed_out or crashed
+                record_recoverable_error(
+                    stage="detail_render",
+                    url=candidate_url,
+                    error=exc,
+                    retrying=bool(retryable and attempt_index == 0),
+                )
+                if not retryable or attempt_index > 0:
+                    raise
+
+                summary.detailRetriesAttempted += 1
+                fresh_context, browser_restarted = (
+                    await recover_detail_browser_context(active_context)
+                )
+                if browser_restarted:
+                    summary.browserRestartCount += 1
+                if fresh_context is not active_context:
+                    active_context = fresh_context
+                    recovery_contexts.append(fresh_context)
+                    diagnostic.recoveredBrowserContext = True
+
+        if last_error:
+            raise last_error
+        raise RuntimeError("detail render failed without an exception")
 
     if selected_tasks and not OPENROUTER_API_KEY:
         warnings.append("OPENROUTER_API_KEY is not configured; Phase 2 detail model calls will fail.")
@@ -8738,38 +9201,24 @@ async def run_capped_detail_extraction(
         summary.detailPagesVisited += 1
 
         try:
-            try:
-                render_coro = render_programme_detail_page_for_markdown(
-                    context=context,
-                    url=resolved_url,
-                    warnings=warnings,
-                    expand_accordions=bool(request.expand_detail_accordions),
-                )
-            except TypeError:
-                render_coro = render_programme_detail_page_for_markdown(
-                    context=context,
-                    url=resolved_url,
-                    warnings=warnings,
-                )
-            if runtime:
-                render_result = await asyncio.wait_for(
-                    render_coro,
-                    timeout=runtime_stage_timeout_seconds(runtime, "detail"),
-                )
-            else:
-                render_result = await render_coro
+            render_result = await render_with_one_retry(
+                candidate_url=resolved_url,
+                diagnostic=diag,
+            )
             if len(render_result) == 4:
                 html, http_status, render_ms, page_warnings = render_result
                 render_meta = {}
             else:
                 html, http_status, render_ms, page_warnings, render_meta = render_result
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, PlaywrightTimeoutError):
             diag.status = "failed"
             diag.statusDetail = "render_timed_out"
             diag.error = diag.errorMessage = "Detail render operation timed out."
             diag.taskFailedReason = diag.errorMessage
             summary.failed += 1
             summary.detailPagesFailed += 1
+            summary.failedStage = "detail_render"
+            summary.failedTaskUrl = resolved_url
             if request.detail_delay_ms and idx < len(selected_tasks) - 1:
                 try:
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
@@ -8782,15 +9231,10 @@ async def run_capped_detail_extraction(
             diag.statusDetail = "render_failed"
             diag.error = diag.errorMessage = str(e)[:500]
             diag.taskFailedReason = diag.errorMessage
-            if re.search(
-                r"target crashed|page crashed|browser.*closed|context.*closed",
-                str(e),
-                re.IGNORECASE,
-            ):
-                diag.renderCrash = True
-                diag.renderCrashReason = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
+            summary.failedStage = "detail_render"
+            summary.failedTaskUrl = resolved_url
             if request.detail_delay_ms and idx < len(selected_tasks) - 1:
                 try:
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
@@ -8989,6 +9433,14 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = "Detail model extraction operation timed out."
             summary.failed += 1
             summary.detailPagesFailed += 1
+            summary.detailModelFailureCount += 1
+            summary.failedStage = "detail_model"
+            summary.failedTaskUrl = resolved_url
+            record_recoverable_error(
+                stage="detail_model",
+                url=resolved_url,
+                error=diag.errorMessage,
+            )
             finalize_task(diag, task_started)
             continue
         except ValueError as e:
@@ -9000,14 +9452,39 @@ async def run_capped_detail_extraction(
             )
             diag.parseElapsedMs = int(model_timing.get("parseElapsedMs", 0))
             error_text = str(e)
-            if "OPENROUTER_API_KEY" in error_text or "OpenRouter" in error_text or "Model returned" in error_text:
+            if re.search(
+                r"could not parse|invalid json|json response|json array|"
+                r"recovery found no valid",
+                error_text,
+                re.IGNORECASE,
+            ):
+                diag.statusDetail = "parse_failed"
+                summary.detailJsonParseFailureCount += 1
+            elif (
+                "OPENROUTER_API_KEY" in error_text
+                or "OpenRouter" in error_text
+                or "Model returned" in error_text
+            ):
                 diag.statusDetail = "model_failed"
+                summary.detailModelFailureCount += 1
             else:
                 diag.statusDetail = "parse_failed"
+                summary.detailJsonParseFailureCount += 1
             diag.status = "failed"
             diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
+            summary.failedStage = (
+                "detail_json_parse"
+                if diag.statusDetail == "parse_failed"
+                else "detail_model"
+            )
+            summary.failedTaskUrl = resolved_url
+            record_recoverable_error(
+                stage=summary.failedStage,
+                url=resolved_url,
+                error=e,
+            )
             finalize_task(diag, task_started)
             continue
         except Exception as e:
@@ -9023,6 +9500,14 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = str(e)[:500]
             summary.failed += 1
             summary.detailPagesFailed += 1
+            summary.detailModelFailureCount += 1
+            summary.failedStage = "detail_model"
+            summary.failedTaskUrl = resolved_url
+            record_recoverable_error(
+                stage="detail_model",
+                url=resolved_url,
+                error=e,
+            )
             finalize_task(diag, task_started)
             continue
 
@@ -9045,12 +9530,38 @@ async def run_capped_detail_extraction(
                 diag.originalTitle = raw_page_title
                 diag.cleanedTitle = page_title
                 diag.titleCleanupReason = page_title_cleanup_reason
-            if is_generic_detail_result(detail_record, resolved_url):
-                diag.status = "failed"
-                diag.statusDetail = "generic_detail_result"
-                diag.error = diag.errorMessage = (
-                    "Detail extraction returned a generic category/non-programme row."
+            if is_generic_detail_result(
+                detail_record,
+                resolved_url,
+                markdown,
+                allow_non_award_short_courses=bool(
+                    request.include_non_award_short_courses
+                ),
+            ):
+                is_short_course, short_reasons = classify_non_award_short_course(
+                    getattr(detail_record, "courseName", "")
+                    or getattr(detail_record, "name", ""),
+                    resolved_url,
+                    markdown,
                 )
+                diag.status = "failed"
+                diag.statusDetail = (
+                    "non_award_short_course"
+                    if is_short_course
+                    else "generic_detail_result"
+                )
+                diag.error = diag.errorMessage = (
+                    "Detail extraction returned a non-award short course."
+                    if is_short_course
+                    else "Detail extraction returned a generic category/non-programme row."
+                )
+                if is_short_course:
+                    diag.qualityFlags = list(dict.fromkeys(
+                        list(diag.qualityFlags or [])
+                        + ["non_award_short_course"]
+                    ))
+                    diag.warnings.extend(short_reasons)
+                    summary.nonAwardShortCourseRejectedCount += 1
                 summary.failed += 1
                 summary.detailPagesFailed += 1
                 finalize_task(diag, task_started)
@@ -9198,14 +9709,48 @@ async def run_capped_detail_extraction(
 
     if request.enrich_detail_fields and pending_enrichment_inputs:
         enrichment_started = time.monotonic()
-        plan = build_cross_programme_enrichment_plan(
-            pending_enrichment_inputs,
-            max_links_per_programme=int(
-                request.max_field_enrichment_links_per_programme
-            ),
-        )
+        try:
+            plan = build_cross_programme_enrichment_plan(
+                pending_enrichment_inputs,
+                max_links_per_programme=int(
+                    request.max_field_enrichment_links_per_programme
+                ),
+            )
+        except Exception as exc:
+            record_recoverable_error(
+                stage="field_enrichment_planning",
+                url="",
+                error=exc,
+            )
+            plan = {
+                "programmes": pending_enrichment_inputs,
+                "pages": {},
+                "uniquePagesDiscovered": 0,
+                "duplicateFetchesAvoided": 0,
+            }
         summary.uniqueEnrichmentPagesDiscovered = int(
             plan.get("uniquePagesDiscovered", 0)
+        )
+        summary.enrichmentCandidatesFound = int(
+            plan.get("enrichmentCandidatesFound", 0)
+        )
+        summary.enrichmentCandidatesAccepted = int(
+            plan.get("enrichmentCandidatesAccepted", 0)
+        )
+        summary.enrichmentCandidatesRejected = int(
+            plan.get("enrichmentCandidatesRejected", 0)
+        )
+        summary.enrichmentCandidateTypes = dict(
+            plan.get("enrichmentCandidateTypes") or {}
+        )
+        summary.enrichmentRejectReasons = dict(
+            plan.get("enrichmentRejectReasons") or {}
+        )
+        summary.enrichmentConfidence = list(
+            plan.get("enrichmentConfidence") or []
+        )
+        summary.enrichmentSelectionReasons = list(
+            plan.get("enrichmentSelectionReasons") or []
         )
         summary.uniqueEnrichmentPagesSelected = sum(
             1 for page in (plan.get("pages") or {}).values()
@@ -9215,18 +9760,50 @@ async def run_capped_detail_extraction(
         summary.enrichmentAvoidedDuplicateFetches = int(
             plan.get("duplicateFetchesAvoided", 0)
         )
-        execution_stats = await execute_unique_enrichment_pages(
-            browser_context=context,
-            plan=plan,
-            request=request,
-            runtime=runtime,
-            warnings=warnings,
-            cache=field_enrichment_cache,
-        )
-        updated_items, match_stats = apply_cross_programme_enrichment_plan(
-            plan=plan,
-            extraction_mode=extraction_mode,
-        )
+        try:
+            execution_stats = await execute_unique_enrichment_pages(
+                browser_context=active_context,
+                plan=plan,
+                request=request,
+                runtime=runtime,
+                warnings=warnings,
+                cache=field_enrichment_cache,
+            )
+        except Exception as exc:
+            record_recoverable_error(
+                stage="field_enrichment_execution",
+                url="",
+                error=exc,
+            )
+            execution_stats = {
+                "pagesRendered": 0,
+                "pagesFromCache": 0,
+                "pagesParsed": 0,
+                "pagesSkipped": 0,
+                "skippedPages": [],
+                "pagesFailed": len(plan.get("pages") or {}),
+                "pagesTimedOut": 0,
+                "rulesExtracted": 0,
+                "totalRenderElapsedMs": 0,
+                "totalModelElapsedMs": 0,
+            }
+        try:
+            updated_items, match_stats = apply_cross_programme_enrichment_plan(
+                plan=plan,
+                extraction_mode=extraction_mode,
+            )
+        except Exception as exc:
+            record_recoverable_error(
+                stage="field_enrichment_matching",
+                url="",
+                error=exc,
+            )
+            updated_items = []
+            match_stats = {
+                "rulesMatched": 0,
+                "fieldsFilled": 0,
+                "ruleMatchElapsedMs": 0,
+            }
         for item in updated_items:
             record_index = int(item.get("recordIndex", -1))
             if extraction_mode == "catalog" and 0 <= record_index < len(extracted_catalog_rows):
@@ -9263,6 +9840,9 @@ async def run_capped_detail_extraction(
         summary.uniqueEnrichmentRulesExtracted = int(execution_stats["rulesExtracted"])
         summary.uniqueEnrichmentRulesMatched = int(match_stats["rulesMatched"])
         summary.uniqueEnrichmentFieldsFilled = int(match_stats["fieldsFilled"])
+        summary.enrichmentRulesExtracted = summary.uniqueEnrichmentRulesExtracted
+        summary.enrichmentRulesMatched = summary.uniqueEnrichmentRulesMatched
+        summary.enrichmentFieldsFilled = summary.uniqueEnrichmentFieldsFilled
         summary.enrichmentTotalUniqueRenderElapsedMs = int(
             execution_stats["totalRenderElapsedMs"]
         )
@@ -9357,6 +9937,7 @@ async def run_capped_detail_extraction(
         summary.detailCompletionStatus = "complete"
     summary.depthOneReady = bool(
         summary.detailCompletionStatus == "complete"
+        and summary.detailPagesFailed == 0
         and (
             (
                 request.enrich_detail_fields
@@ -9369,6 +9950,17 @@ async def run_capped_detail_extraction(
             )
         )
     )
+    closed_context_ids: set[int] = set()
+    for recovery_context in recovery_contexts:
+        if recovery_context is context:
+            continue
+        if id(recovery_context) in closed_context_ids:
+            continue
+        closed_context_ids.add(id(recovery_context))
+        try:
+            await recovery_context.close()
+        except Exception:
+            pass
     return extracted_programmes, extracted_catalog_rows, summary, diagnostics
 
 
@@ -13015,6 +13607,9 @@ async def extract(request: ExtractRequest):
                 max_model_calls_per_request=request.max_detail_pages,
                 include_detail_markdown_debug=request.include_detail_markdown_debug,
                 enrich_detail_fields=request.enrich_detail_fields,
+                include_non_award_short_courses=bool(
+                    request.include_non_award_short_courses
+                ),
                 max_field_enrichment_links_per_programme=request.max_field_enrichment_links_per_programme,
                 max_total_field_enrichment_pages=request.max_total_field_enrichment_pages,
                 max_field_enrichment_chars_per_page=request.max_field_enrichment_chars_per_page,
@@ -13038,10 +13633,16 @@ async def extract(request: ExtractRequest):
             model_used = depth_response.modelUsed or model_used
 
         base_programmes, rejected_base_programmes = filter_generic_depth_one_records(
-            base_programmes
+            base_programmes,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
         )
         base_catalog_rows, rejected_base_catalog_rows = filter_generic_depth_one_records(
-            base_catalog_rows
+            base_catalog_rows,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
         )
         rejected_generic_base_rows = (
             rejected_base_programmes + rejected_base_catalog_rows
@@ -13754,6 +14355,14 @@ async def crawl(request: CrawlRequest):
                 except Exception as e:
                     warnings.append(f"Source discovery failed/skipped: {str(e)[:160]}")
 
+        diagnostics.nonAwardShortCourseRejectedCount = (
+            annotate_non_award_short_course_candidates(
+                programme_candidates,
+                allow_non_award_short_courses=bool(
+                    request.include_non_award_short_courses
+                ),
+            )
+        )
         full_page_candidate_count = len(programme_candidates)
         programme_candidates, candidate_quality_summary = normalize_final_programme_candidates_for_phase2(
             programme_candidates
@@ -13856,7 +14465,12 @@ async def crawl(request: CrawlRequest):
 
             ready_candidates = [
                 c for c in programme_candidates
-                if candidate_is_ready_for_detail_extraction(c)
+                if is_depth_one_eligible(
+                    c,
+                    allow_non_award_short_courses=bool(
+                        request.include_non_award_short_courses
+                    ),
+                ).eligible
             ]
 
             diagnostics.detailReadyCandidatesAvailable = len(ready_candidates)
@@ -13917,6 +14531,10 @@ async def crawl(request: CrawlRequest):
             diagnostics.detailPagesExtracted = detail_summary.detailPagesSucceeded
             diagnostics.detailPagesSkipped = detail_summary.detailPagesSkipped
             diagnostics.detailPagesFailed = detail_summary.detailPagesFailed
+            diagnostics.nonAwardShortCourseRejectedCount = max(
+                diagnostics.nonAwardShortCourseRejectedCount,
+                detail_summary.nonAwardShortCourseRejectedCount,
+            )
             diagnostics.detailSkippedReasons = detail_summary.detailSkippedReasons
             diagnostics.detailCompletionStatus = detail_summary.detailCompletionStatus
             diagnostics.depthOneReady = detail_summary.depthOneReady
@@ -13926,6 +14544,36 @@ async def crawl(request: CrawlRequest):
             diagnostics.enrichmentPagesSkipped = detail_summary.enrichmentPagesSkipped
             diagnostics.enrichmentCompletionStatus = (
                 detail_summary.enrichmentCompletionStatus
+            )
+            diagnostics.enrichmentCandidatesFound = (
+                detail_summary.enrichmentCandidatesFound
+            )
+            diagnostics.enrichmentCandidatesAccepted = (
+                detail_summary.enrichmentCandidatesAccepted
+            )
+            diagnostics.enrichmentCandidatesRejected = (
+                detail_summary.enrichmentCandidatesRejected
+            )
+            diagnostics.enrichmentCandidateTypes = (
+                detail_summary.enrichmentCandidateTypes
+            )
+            diagnostics.enrichmentRejectReasons = (
+                detail_summary.enrichmentRejectReasons
+            )
+            diagnostics.enrichmentConfidence = (
+                detail_summary.enrichmentConfidence
+            )
+            diagnostics.enrichmentSelectionReasons = (
+                detail_summary.enrichmentSelectionReasons
+            )
+            diagnostics.enrichmentRulesExtracted = (
+                detail_summary.enrichmentRulesExtracted
+            )
+            diagnostics.enrichmentRulesMatched = (
+                detail_summary.enrichmentRulesMatched
+            )
+            diagnostics.enrichmentFieldsFilled = (
+                detail_summary.enrichmentFieldsFilled
             )
             diagnostics.detailTotalRenderTimeMs = detail_summary.totalDetailRenderTimeMs
             diagnostics.detailTotalMarkdownChars = detail_summary.totalMarkdownChars
@@ -13939,6 +14587,27 @@ async def crawl(request: CrawlRequest):
             diagnostics.detailTotalFieldEnrichmentModelElapsedMs = detail_summary.detailTotalFieldEnrichmentModelElapsedMs
             diagnostics.modelCallsAttempted = detail_summary.modelCallsAttempted
             diagnostics.modelCallsSkippedBudget = detail_summary.modelCallsSkippedBudget
+            diagnostics.fatalErrors = detail_summary.fatalErrors
+            diagnostics.recoverableErrors = detail_summary.recoverableErrors
+            diagnostics.detailPageCrashCount = detail_summary.detailPageCrashCount
+            diagnostics.detailRenderTimeoutCount = (
+                detail_summary.detailRenderTimeoutCount
+            )
+            diagnostics.detailModelFailureCount = (
+                detail_summary.detailModelFailureCount
+            )
+            diagnostics.detailJsonParseFailureCount = (
+                detail_summary.detailJsonParseFailureCount
+            )
+            diagnostics.browserRestartCount = detail_summary.browserRestartCount
+            diagnostics.detailRetriesAttempted = (
+                detail_summary.detailRetriesAttempted
+            )
+            diagnostics.detailRetriesSucceeded = (
+                detail_summary.detailRetriesSucceeded
+            )
+            diagnostics.failedStage = detail_summary.failedStage
+            diagnostics.failedTaskUrl = detail_summary.failedTaskUrl
 
         if root_page_type == "detail":
             if is_probable_homepage_url(url_str):
@@ -14218,6 +14887,14 @@ async def crawl(request: CrawlRequest):
 
     except PlaywrightTimeoutError:
         if request.return_partial_on_timeout and not request.fail_fast_on_seed_timeout:
+            diagnostics.recoverableErrors.append({
+                "stage": "seed_render",
+                "url": url_str,
+                "error": "Seed page render timed out.",
+                "retrying": False,
+            })
+            diagnostics.failedStage = "seed_render"
+            diagnostics.failedTaskUrl = url_str
             return build_empty_partial_crawl_response(
                 seed_url=url_str,
                 diagnostics=diagnostics,
@@ -14234,6 +14911,26 @@ async def crawl(request: CrawlRequest):
         )
 
     except Exception as e:
+        diagnostics.fatalErrors.append({
+            "stage": diagnostics.failedStage or "crawl",
+            "url": diagnostics.failedTaskUrl or url_str,
+            "error": str(e)[:500],
+        })
+        diagnostics.failedStage = diagnostics.failedStage or "crawl"
+        diagnostics.failedTaskUrl = diagnostics.failedTaskUrl or url_str
+        if request.return_partial_on_timeout:
+            return build_empty_partial_crawl_response(
+                seed_url=url_str,
+                diagnostics=diagnostics,
+                warnings=warnings,
+                runtime=runtime,
+                stage=diagnostics.failedStage,
+                reason=(
+                    "Crawl encountered an unrecoverable backend error but "
+                    f"returned structured diagnostics: {str(e)[:200]}"
+                ),
+                model_used=OPENROUTER_MODEL,
+            )
         raise HTTPException(
             status_code=502,
             detail=f"Crawl link analysis failed: {str(e)[:200]}",

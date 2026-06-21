@@ -91,6 +91,10 @@ class ExtractRequest(BaseModel):
         description="If true, include truncated detail markdown previews in debug diagnostics.",
     )
     enrich_detail_fields: bool = True
+    include_non_award_short_courses: bool = Field(
+        default=False,
+        description="If true, allow non-award short courses/workshops in normal depth-1 output.",
+    )
     max_field_enrichment_links_per_programme: int = Field(default=2, ge=0, le=5)
     max_total_field_enrichment_pages: int = Field(default=10, ge=0, le=20)
     max_field_enrichment_chars_per_page: int = Field(default=12000, ge=2000, le=20000)
@@ -293,6 +297,10 @@ class CrawlRequest(BaseModel):
         description="If true, include truncated markdown previews for each detail page in debug output.",
     )
     enrich_detail_fields: bool = True
+    include_non_award_short_courses: bool = Field(
+        default=False,
+        description="If true, allow non-award short courses/workshops in normal depth-1 output.",
+    )
     max_field_enrichment_links_per_programme: int = Field(default=2, ge=0, le=5)
     max_total_field_enrichment_pages: int = Field(default=10, ge=0, le=20)
     max_field_enrichment_chars_per_page: int = Field(default=12000, ge=2000, le=20000)
@@ -516,6 +524,7 @@ class CrawlDiagnostics(BaseModel):
     candidatesBeforeCompaction: int = 0
     candidatesAfterFullPageDiscovery: int = 0
     candidatesLostToCompaction: int = 0
+    nonAwardShortCourseRejectedCount: int = 0
     discoveryMode: str = ""
     candidateLinksFound: int = 0
     linksAfterFiltering: int = 0
@@ -576,6 +585,16 @@ class CrawlDiagnostics(BaseModel):
     enrichmentPagesParsed: int = 0
     enrichmentPagesSkipped: List[dict] = Field(default_factory=list)
     enrichmentCompletionStatus: str = "not_applicable"
+    enrichmentCandidatesFound: int = 0
+    enrichmentCandidatesAccepted: int = 0
+    enrichmentCandidatesRejected: int = 0
+    enrichmentCandidateTypes: dict = Field(default_factory=dict)
+    enrichmentRejectReasons: dict = Field(default_factory=dict)
+    enrichmentConfidence: List[dict] = Field(default_factory=list)
+    enrichmentSelectionReasons: List[dict] = Field(default_factory=list)
+    enrichmentRulesExtracted: int = 0
+    enrichmentRulesMatched: int = 0
+    enrichmentFieldsFilled: int = 0
     detailTotalRenderTimeMs: int = 0
     detailTotalMarkdownChars: int = 0
     detailTotalTaskElapsedMs: int = 0
@@ -590,6 +609,11 @@ class CrawlDiagnostics(BaseModel):
     runtimeRemainingMs: int = 0
     runtimeSoftStopTriggered: bool = False
     runtimeHardStopTriggered: bool = False
+    runtimeLimitReached: bool = False
+    runtimeStoppedExecution: bool = False
+    runtimeReachedAfterCompletion: bool = False
+    completionWasAffectedByRuntime: bool = False
+    runtimeStopReason: str = ""
     partialResponse: bool = False
     partialReason: str = ""
     stoppedStage: str = ""
@@ -632,6 +656,17 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromSecondWave: int = 0
     nextSourceCandidatesAfterExpansion: int = 0
     totalSeedRenderTimeMs: int = 0
+    fatalErrors: List[dict] = Field(default_factory=list)
+    recoverableErrors: List[dict] = Field(default_factory=list)
+    detailPageCrashCount: int = 0
+    detailRenderTimeoutCount: int = 0
+    detailModelFailureCount: int = 0
+    detailJsonParseFailureCount: int = 0
+    browserRestartCount: int = 0
+    detailRetriesAttempted: int = 0
+    detailRetriesSucceeded: int = 0
+    failedStage: str = ""
+    failedTaskUrl: str = ""
 class CrawlProgrammeCandidateQualitySummary(BaseModel):
     total: int = 0
     readyForPhase2: int = 0
@@ -801,6 +836,7 @@ class CrawlDetailExtractionSummary(BaseModel):
     detailSkippedReasons: dict = Field(default_factory=dict)
     detailCompletionStatus: str = "not_requested"
     depthOneReady: bool = False
+    nonAwardShortCourseRejectedCount: int = 0
     attempted: int = 0
     extracted: int = 0
     skipped: int = 0
@@ -833,6 +869,16 @@ class CrawlDetailExtractionSummary(BaseModel):
     enrichmentPagesParsed: int = 0
     enrichmentPagesSkipped: List[dict] = Field(default_factory=list)
     enrichmentCompletionStatus: str = "not_applicable"
+    enrichmentCandidatesFound: int = 0
+    enrichmentCandidatesAccepted: int = 0
+    enrichmentCandidatesRejected: int = 0
+    enrichmentCandidateTypes: dict = Field(default_factory=dict)
+    enrichmentRejectReasons: dict = Field(default_factory=dict)
+    enrichmentConfidence: List[dict] = Field(default_factory=list)
+    enrichmentSelectionReasons: List[dict] = Field(default_factory=list)
+    enrichmentRulesExtracted: int = 0
+    enrichmentRulesMatched: int = 0
+    enrichmentFieldsFilled: int = 0
     uniqueEnrichmentRulesExtracted: int = 0
     uniqueEnrichmentRulesMatched: int = 0
     uniqueEnrichmentFieldsFilled: int = 0
@@ -842,6 +888,17 @@ class CrawlDetailExtractionSummary(BaseModel):
     enrichmentTotalRuleMatchElapsedMs: int = 0
     enrichmentTotalElapsedMs: int = 0
     uniqueEnrichmentPages: List[dict] = Field(default_factory=list)
+    fatalErrors: List[dict] = Field(default_factory=list)
+    recoverableErrors: List[dict] = Field(default_factory=list)
+    detailPageCrashCount: int = 0
+    detailRenderTimeoutCount: int = 0
+    detailModelFailureCount: int = 0
+    detailJsonParseFailureCount: int = 0
+    browserRestartCount: int = 0
+    detailRetriesAttempted: int = 0
+    detailRetriesSucceeded: int = 0
+    failedStage: str = ""
+    failedTaskUrl: str = ""
 class CrawlApiListingCandidateDiagnostic(BaseModel):
     sourceUrl: str = ""
     apiUrl: str = ""

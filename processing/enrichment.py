@@ -28,6 +28,14 @@ ENRICHMENT_PAGE_KEYWORDS = {
         "qualifications",
         "eligibility",
     ),
+    "international_entry_requirements_page": (
+        "international entry requirements",
+        "international entry",
+        "international applicants",
+        "overseas qualifications",
+        "country requirements",
+        "country-specific requirements",
+    ),
     "fees_page": (
         "tuition fees",
         "course fees",
@@ -51,13 +59,54 @@ ENRICHMENT_PAGE_KEYWORDS = {
         "start dates",
         "intakes",
     ),
+    "intake_dates_page": (
+        "start dates",
+        "intake dates",
+        "intakes",
+        "course start dates",
+        "term dates",
+    ),
+    "visa_guidance_page": (
+        "student visa",
+        "visa requirements",
+        "international applicant visa",
+        "visa guidance",
+    ),
+    "country_requirements_page": (
+        "country requirements",
+        "country-specific requirements",
+        "overseas qualifications",
+        "international qualifications",
+    ),
+    "regulations_accreditation_page": (
+        "programme regulations",
+        "program regulations",
+        "professional accreditation",
+        "accreditation",
+        "professional recognition",
+    ),
 }
 
 ENRICHMENT_REJECT_RE = re.compile(
-    r"/(events?|news|blogs?|student-life|accommodation|open-days?|privacy|legal|"
+    r"/(events?|news|blogs?|student-life|campus-life|accommodation|open-days?|"
+    r"clubs-and-societies|wellbeing|alumni|staff|contact-us|privacy|legal|"
     r"polic(?:y|ies)|terms|cookies?|social|courses?/(?:online|undergraduate|"
     r"postgraduate|search))(?:/|$|\?)",
     re.IGNORECASE,
+)
+
+ENRICHMENT_NEGATIVE_MARKERS = (
+    "accommodation",
+    "student life",
+    "campus life",
+    "clubs and societies",
+    "wellbeing",
+    "alumni stories",
+    "staff profile",
+    "open day",
+    "latest news",
+    "research news",
+    "contact us",
 )
 
 FIELD_KEYWORDS = {
@@ -180,60 +229,193 @@ def enrichment_page_target_fields(page_type: str) -> set[str]:
             "entry_requirements_general", "entry_requirements_international",
             "ucasEntryRequirements",
         }
+    if page_type in {
+        "international_entry_requirements_page",
+        "country_requirements_page",
+        "visa_guidance_page",
+    }:
+        return {
+            "entry_requirements_international",
+            "entry_requirements_general",
+            "ucasEntryRequirements",
+            "application_deadline",
+        }
     if page_type == "funding_page":
         return {"financial_aid", "scholarship", "scholarship_details"}
     if page_type == "general_admissions_page":
         return {"intake_dates", "application_deadline"}
+    if page_type == "intake_dates_page":
+        return {"intake_dates", "application_deadline"}
+    if page_type == "regulations_accreditation_page":
+        return {"accreditation"}
     return set()
 
 
-def classify_field_enrichment_page_type(text: str = "", url: str = "") -> str:
-    blob = " ".join(f"{text or ''} {url or ''}".lower().split())
+def classify_enrichment_candidate(
+    *,
+    text: str = "",
+    url: str = "",
+    page_text: str = "",
+    headings: list[str] | None = None,
+    nearby_anchor_text: str = "",
+) -> dict:
+    title_text = " ".join(str(text or "").lower().split())
+    anchor_text = " ".join(str(nearby_anchor_text or "").lower().split())
+    heading_text = " ".join(
+        " ".join(str(item or "").lower().split())
+        for item in (headings or [])
+    )
+    full_text = " ".join(str(page_text or "").lower().split())
+    url_text = str(url or "").lower()
+    blob = " ".join(
+        value for value in [
+            title_text,
+            anchor_text,
+            heading_text,
+            full_text,
+            url_text,
+        ] if value
+    )
     if not blob:
-        return "reject"
-    if ENRICHMENT_REJECT_RE.search(url or ""):
-        return "reject"
+        return {
+            "enrichmentCandidateType": "reject",
+            "enrichmentConfidence": 0,
+            "enrichmentRejectReason": "no enrichment evidence",
+            "enrichmentSelectionReasons": [],
+            "matchedKeywords": [],
+            "accepted": False,
+        }
 
-    scores = {}
+    hard_negative = ENRICHMENT_REJECT_RE.search(url_text)
+    negative_hits = [
+        marker for marker in ENRICHMENT_NEGATIVE_MARKERS
+        if marker in blob
+    ]
+    scores: dict[str, int] = {}
+    matches: dict[str, list[str]] = {}
+    reasons: dict[str, list[str]] = {}
     for page_type, keywords in ENRICHMENT_PAGE_KEYWORDS.items():
-        scores[page_type] = sum(
-            3 if keyword in (text or "").lower() else 2
-            for keyword in keywords
-            if keyword in blob
-        )
+        score = 0
+        matched: list[str] = []
+        type_reasons: list[str] = []
+        for keyword in keywords:
+            keyword_l = keyword.lower()
+            weight = 0
+            if keyword_l in title_text or keyword_l in anchor_text:
+                weight = 18
+                type_reasons.append(f"title/anchor: {keyword}")
+            elif keyword_l in url_text:
+                weight = 14
+                type_reasons.append(f"url: {keyword}")
+            elif keyword_l in heading_text:
+                weight = 12
+                type_reasons.append(f"heading: {keyword}")
+            elif keyword_l in full_text:
+                weight = 4
+                type_reasons.append(f"full-page text: {keyword}")
+            if weight:
+                score += weight
+                matched.append(keyword)
+        if (
+            page_type == "international_entry_requirements_page"
+            and "international entry requirements" in blob
+        ):
+            score += 20
+            type_reasons.append("specific international-entry phrase")
+        if (
+            page_type == "country_requirements_page"
+            and "country-specific requirements" in blob
+        ):
+            score += 20
+            type_reasons.append("specific country-requirements phrase")
+        scores[page_type] = score
+        matches[page_type] = list(dict.fromkeys(matched))
+        reasons[page_type] = list(dict.fromkeys(type_reasons))
 
     best_type, best_score = max(scores.items(), key=lambda item: item[1])
-    if best_score <= 0:
-        return "support_enrichment" if re.search(
-            r"\b(requirements?|admissions?|fees?|funding|apply|intakes?)\b",
-            blob,
-        ) else "reject"
-    return best_type
+    strong_positive = best_score >= 18
+    if hard_negative and not (best_score >= 36 and len(matches[best_type]) >= 2):
+        return {
+            "enrichmentCandidateType": "reject",
+            "enrichmentConfidence": 0,
+            "enrichmentRejectReason": "negative enrichment URL route",
+            "enrichmentSelectionReasons": [],
+            "matchedKeywords": matches.get(best_type, []),
+            "accepted": False,
+        }
+    if negative_hits and not strong_positive:
+        return {
+            "enrichmentCandidateType": "reject",
+            "enrichmentConfidence": max(0, min(100, best_score * 2)),
+            "enrichmentRejectReason": (
+                "marketing/support page markers: "
+                + ", ".join(negative_hits[:4])
+            ),
+            "enrichmentSelectionReasons": reasons.get(best_type, []),
+            "matchedKeywords": matches.get(best_type, []),
+            "accepted": False,
+        }
+    if best_score < 12:
+        return {
+            "enrichmentCandidateType": "reject",
+            "enrichmentConfidence": max(0, min(100, best_score * 3)),
+            "enrichmentRejectReason": "insufficient field-relevant enrichment evidence",
+            "enrichmentSelectionReasons": reasons.get(best_type, []),
+            "matchedKeywords": matches.get(best_type, []),
+            "accepted": False,
+        }
+    return {
+        "enrichmentCandidateType": best_type,
+        "enrichmentConfidence": max(1, min(100, 35 + best_score)),
+        "enrichmentRejectReason": "",
+        "enrichmentSelectionReasons": reasons.get(best_type, [])[:12],
+        "matchedKeywords": matches.get(best_type, [])[:12],
+        "accepted": True,
+    }
 
 
-def score_field_enrichment_link(text: str, url: str, programme_url: str) -> tuple[int, str, list[str]]:
-    page_type = classify_field_enrichment_page_type(text, url)
-    if page_type in {"reject", "support_enrichment"}:
-        return 0, page_type, []
+def classify_field_enrichment_page_type(text: str = "", url: str = "") -> str:
+    result = classify_enrichment_candidate(text=text, url=url)
+    return (
+        str(result["enrichmentCandidateType"])
+        if result.get("accepted")
+        else "reject"
+    )
+
+
+def score_field_enrichment_link(
+    text: str,
+    url: str,
+    programme_url: str,
+) -> tuple[int, str, list[str], dict]:
+    classification = classify_enrichment_candidate(
+        text=text,
+        url=url,
+        nearby_anchor_text=text,
+    )
+    page_type = str(classification["enrichmentCandidateType"])
+    if not classification.get("accepted"):
+        return 0, "reject", [], classification
 
     try:
         source_domain = urlparse(programme_url).netloc.lower().replace("www.", "")
         target_domain = urlparse(url).netloc.lower().replace("www.", "")
         if source_domain and target_domain and source_domain != target_domain:
-            return 0, "reject", []
+            classification["accepted"] = False
+            classification["enrichmentCandidateType"] = "reject"
+            classification["enrichmentRejectReason"] = "cross-domain enrichment URL"
+            return 0, "reject", [], classification
     except Exception:
-        return 0, "reject", []
+        classification["accepted"] = False
+        classification["enrichmentCandidateType"] = "reject"
+        classification["enrichmentRejectReason"] = "invalid enrichment URL"
+        return 0, "reject", [], classification
 
-    blob = f"{text} {url}".lower()
-    matched = []
-    score = 0
-    for keyword in ENRICHMENT_PAGE_KEYWORDS.get(page_type, ()):
-        if keyword in blob:
-            matched.append(keyword)
-            score += 8 if keyword in (text or "").lower() else 5
+    matched = list(classification.get("matchedKeywords") or [])
+    score = int(classification.get("enrichmentConfidence") or 0)
     if "#" in url:
         score += 2
-    return score, page_type, list(dict.fromkeys(matched))[:10]
+    return score, page_type, list(dict.fromkeys(matched))[:10], classification
 
 
 def select_field_enrichment_links(
@@ -241,17 +423,30 @@ def select_field_enrichment_links(
     programme_url: str,
     limit: int = 2,
     target_fields: list[str] | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     scored = []
     seen = set()
     requested = set(target_fields or [])
+    diagnostics = diagnostics if diagnostics is not None else {}
+    diagnostics.setdefault("found", 0)
+    diagnostics.setdefault("accepted", 0)
+    diagnostics.setdefault("rejected", 0)
+    diagnostics.setdefault("candidateTypes", {})
+    diagnostics.setdefault("rejectReasons", {})
+    diagnostics.setdefault("confidence", [])
+    diagnostics.setdefault("selectionReasons", [])
     programme_base = str(programme_url or "").split("#", 1)[0].rstrip("/").lower()
     for link in links or []:
         href = str(link.get("href") or "").strip()
         text = " ".join(str(link.get("text") or "").split()).strip()
         if not href:
             continue
-        score, page_type, keywords = score_field_enrichment_link(text, href, programme_url)
+        score, page_type, keywords, classification = score_field_enrichment_link(
+            text,
+            href,
+            programme_url,
+        )
         canonical = canonicalize_enrichment_url(href, page_type)
         normalized = canonical.canonicalUrlWithoutHash.lower()
         if not normalized or normalized in seen:
@@ -259,13 +454,51 @@ def select_field_enrichment_links(
         if normalized == programme_base:
             continue
         seen.add(normalized)
+        diagnostics["found"] += 1
+        candidate_type = str(
+            classification.get("enrichmentCandidateType") or "reject"
+        )
+        diagnostics["candidateTypes"][candidate_type] = (
+            int(diagnostics["candidateTypes"].get(candidate_type, 0)) + 1
+        )
+        diagnostics["confidence"].append({
+            "url": href,
+            "type": candidate_type,
+            "confidence": int(
+                classification.get("enrichmentConfidence") or 0
+            ),
+        })
         if score <= 0:
+            diagnostics["rejected"] += 1
+            reject_reason = str(
+                classification.get("enrichmentRejectReason")
+                or "enrichment score below threshold"
+            )
+            diagnostics["rejectReasons"][reject_reason] = (
+                int(diagnostics["rejectReasons"].get(reject_reason, 0)) + 1
+            )
             continue
         fields_for_page = enrichment_page_target_fields(page_type)
         matched_target_fields = sorted(requested & fields_for_page)
         if requested and not matched_target_fields:
+            diagnostics["rejected"] += 1
+            reject_reason = "candidate does not cover requested missing fields"
+            diagnostics["rejectReasons"][reject_reason] = (
+                int(diagnostics["rejectReasons"].get(reject_reason, 0)) + 1
+            )
             continue
         score += 30 * len(matched_target_fields)
+        diagnostics["accepted"] += 1
+        diagnostics["selectionReasons"].append({
+            "url": href,
+            "type": page_type,
+            "confidence": int(
+                classification.get("enrichmentConfidence") or 0
+            ),
+            "reasons": list(
+                classification.get("enrichmentSelectionReasons") or []
+            ),
+        })
         scored.append({
             "url": href,
             "canonicalUrl": canonical.canonicalUrl,
@@ -276,6 +509,14 @@ def select_field_enrichment_links(
             "score": score,
             "matchedKeywords": keywords,
             "targetFields": matched_target_fields,
+            "enrichmentCandidateType": page_type,
+            "enrichmentConfidence": int(
+                classification.get("enrichmentConfidence") or 0
+            ),
+            "enrichmentRejectReason": "",
+            "enrichmentSelectionReasons": list(
+                classification.get("enrichmentSelectionReasons") or []
+            ),
         })
     scored.sort(key=lambda item: item["score"], reverse=True)
     return scored[:max(0, int(limit))]
@@ -292,6 +533,15 @@ def build_cross_programme_enrichment_plan(
     pages: dict[str, dict] = {}
     programme_plans: list[dict] = []
     raw_link_count = 0
+    candidate_diagnostics = {
+        "found": 0,
+        "accepted": 0,
+        "rejected": 0,
+        "candidateTypes": {},
+        "rejectReasons": {},
+        "confidence": [],
+        "selectionReasons": [],
+    }
 
     for item in programme_inputs or []:
         programme_key = str(item.get("programmeKey") or "")
@@ -302,6 +552,7 @@ def build_cross_programme_enrichment_plan(
                 str(item.get("programmeUrl") or ""),
                 limit=max_links_per_programme,
                 target_fields=target_fields,
+                diagnostics=candidate_diagnostics,
             )
             if target_fields
             else []
@@ -335,6 +586,18 @@ def build_cross_programme_enrichment_plan(
                 "timings": {},
                 "error": "",
                 "diagnostics": {},
+                "enrichmentCandidateType": str(
+                    link.get("enrichmentCandidateType") or page_type
+                ),
+                "enrichmentConfidence": int(
+                    link.get("enrichmentConfidence") or 0
+                ),
+                "enrichmentRejectReason": str(
+                    link.get("enrichmentRejectReason") or ""
+                ),
+                "enrichmentSelectionReasons": list(
+                    link.get("enrichmentSelectionReasons") or []
+                ),
             })
             if page_type not in page["pageTypeHints"]:
                 page["pageTypeHints"].append(page_type)
@@ -363,6 +626,15 @@ def build_cross_programme_enrichment_plan(
         "pages": pages,
         "uniquePagesDiscovered": len(pages),
         "duplicateFetchesAvoided": max(0, raw_link_count - len(pages)),
+        "enrichmentCandidatesFound": int(candidate_diagnostics["found"]),
+        "enrichmentCandidatesAccepted": int(candidate_diagnostics["accepted"]),
+        "enrichmentCandidatesRejected": int(candidate_diagnostics["rejected"]),
+        "enrichmentCandidateTypes": dict(candidate_diagnostics["candidateTypes"]),
+        "enrichmentRejectReasons": dict(candidate_diagnostics["rejectReasons"]),
+        "enrichmentConfidence": list(candidate_diagnostics["confidence"])[:200],
+        "enrichmentSelectionReasons": list(
+            candidate_diagnostics["selectionReasons"]
+        )[:200],
     }
 
 
@@ -569,6 +841,12 @@ def extract_scoped_rules_from_snippets(
                 extracted.append(("entry_requirements_general", text[:1000]))
             if re.search(r"\binternational (entry|applicants?|qualifications?|requirements?)\b", lower):
                 extracted.append(("entry_requirements_international", text[:1000]))
+            if source_page_type == "regulations_accreditation_page" and re.search(
+                r"\b(accreditation|accredited by|professional recognition|"
+                r"recognised by|recognized by|prescribed by)\b",
+                lower,
+            ):
+                extracted.append(("accreditation", text[:1000]))
 
             for field_name, value in extracted:
                 normalized = " ".join(str(value or "").split()).strip()
@@ -741,7 +1019,17 @@ def normalize_scope_level(value: str) -> str:
     lower = str(value or "").lower()
     if re.search(r"\b(undergraduate|bachelors?|ba|bsc|beng|bba|llb|foundation|fda|fdsc)\b", lower):
         return "undergraduate"
-    if re.search(r"\b(postgraduate|masters?|ma|msc|meng|mba|llm|mres|pgcert|pgdip)\b", lower):
+    if re.search(
+        r"\b(from beginner to master|masterclass|master your|"
+        r"master the basics|professional mastery)\b",
+        lower,
+    ) and not re.search(r"\b(msc|mba|mres|mphil|llm|meng)\b|(?<![a-z])ma(?![a-z])", lower):
+        return ""
+    if re.search(
+        r"\b(postgraduate|master['’]?s(?: degree)?|msc|meng|mba|llm|mres|"
+        r"mphil|pgcert|pgdip)\b|(?<![a-z])ma(?![a-z])",
+        lower,
+    ):
         return "postgraduate"
     if re.search(r"\b(phd|doctoral|doctorate|dphil)\b", lower):
         return "doctoral"

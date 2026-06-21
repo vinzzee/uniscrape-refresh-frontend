@@ -106,6 +106,11 @@ DESCRIPTION_PREFERRED_HEADINGS = [
     "course description",
     "programme description",
     "program description",
+    "why study this course",
+    "why study this programme",
+    "what you ll study",
+    "what you will study",
+    "course details",
     "introduction",
 ]
 
@@ -142,6 +147,23 @@ DESCRIPTION_BLOCKED_HEADINGS = [
 DESCRIPTION_FALLBACK_PHRASE_RE = re.compile(
     r"\b(on this course|this course|this programme|this program|you will learn|"
     r"you['’]ll learn|develop your|designed to|gain\b|explore\b|study\b)",
+    re.IGNORECASE,
+)
+
+
+DESCRIPTION_LOW_QUALITY_RE = re.compile(
+    r"\b(get in touch|course advisors?|find out more|"
+    r"this course is currently prescribed|from 31 december|"
+    r"we regularly carry out periodic reviews|subject to change|"
+    r"funding is available|contact us|enquire now|apply now|"
+    r"book an open day|download (?:a )?prospectus)\b",
+    re.IGNORECASE,
+)
+
+DESCRIPTION_OVERVIEW_SIGNAL_RE = re.compile(
+    r"\b(this course|this programme|this program|you will|you['’]ll|"
+    r"students will|develop|explore|learn|study|designed to|prepares? you|"
+    r"course combines|programme combines)\b",
     re.IGNORECASE,
 )
 
@@ -192,10 +214,31 @@ def _fallback_intro_body(body: str) -> str:
             continue
         if len(re.findall(r"\b[\w'’\-]+\b", stripped, flags=re.UNICODE)) < 8:
             continue
+        if DESCRIPTION_LOW_QUALITY_RE.search(stripped):
+            continue
         selected.append(stripped)
         if len(selected) >= 5:
             break
     return "\n\n".join(selected).strip()
+
+
+def description_body_quality(body: str) -> tuple[int, list[str]]:
+    text = " ".join(str(body or "").split()).strip()
+    reasons: list[str] = []
+    score = 0
+    overview_hits = len(DESCRIPTION_OVERVIEW_SIGNAL_RE.findall(text))
+    low_quality_hits = len(DESCRIPTION_LOW_QUALITY_RE.findall(text))
+    if overview_hits:
+        score += min(24, overview_hits * 4)
+        reasons.append("course-overview language")
+    if len(text) >= 180:
+        score += 6
+    if low_quality_hits:
+        score -= low_quality_hits * 18
+        reasons.append("CTA/regulatory/disclaimer language")
+    if low_quality_hits and overview_hits == 0:
+        score -= 20
+    return score, reasons
 
 
 def detect_programme_description_section(markdown: str) -> dict:
@@ -246,7 +289,7 @@ def detect_programme_description_section(markdown: str) -> dict:
             diagnostics["descriptionDownrankedReasons"].append(
                 f"{section.get('title') or heading}: excluded non-overview section"
             )
-    explicit_candidates: list[tuple[int, int, dict, str]] = []
+    explicit_candidates: list[tuple[int, int, int, dict, str]] = []
     for section in sections:
         heading = normalize_description_heading(section.get("title", ""))
         if heading not in preferred_rank:
@@ -258,14 +301,22 @@ def detect_programme_description_section(markdown: str) -> dict:
             min_words=7,
         ):
             continue
+        quality_score, quality_reasons = description_body_quality(body)
         diagnostics["descriptionCandidateBlocks"].append({
             "heading": str(section.get("title") or "").strip(),
             "index": int(section.get("index", 0)),
             "chars": len(body),
             "kind": "explicit_overview",
+            "qualityScore": quality_score,
+            "qualityReasons": quality_reasons,
         })
+        if quality_score < -10:
+            diagnostics["descriptionDownrankedReasons"].append(
+                f"{section.get('title') or heading}: down-ranked CTA/regulatory/disclaimer-heavy overview"
+            )
         explicit_candidates.append(
             (
+                -quality_score,
                 preferred_rank[heading],
                 int(section.get("index", 0)),
                 section,
@@ -274,14 +325,14 @@ def detect_programme_description_section(markdown: str) -> dict:
         )
 
     if explicit_candidates:
-        _rank, _index, section, body = sorted(explicit_candidates)[0]
+        _quality, _rank, _index, section, body = sorted(explicit_candidates)[0]
         diagnostics.update({
             "descriptionSectionDetected": True,
             "descriptionSectionHeading": str(section.get("title") or "").strip(),
             "descriptionSectionCharsBefore": len(body),
             "sectionIndex": int(section.get("index", -1)),
             "body": body,
-            "descriptionSelectedReason": "preferred explicit overview/about/description heading",
+            "descriptionSelectedReason": "highest-quality preferred explicit overview/about/description heading",
         })
         return diagnostics
 
@@ -306,6 +357,12 @@ def detect_programme_description_section(markdown: str) -> dict:
             min_words=10,
         ):
             continue
+        quality_score, quality_reasons = description_body_quality(body)
+        if quality_score < -10:
+            diagnostics["descriptionDownrankedReasons"].append(
+                f"{section.get('title') or heading}: rejected CTA/regulatory/disclaimer-heavy fallback"
+            )
+            continue
 
         title_looks_programme_specific = bool(
             MARKDOWN_COMPACTION_DEGREE_RE.search(section.get("title", ""))
@@ -317,6 +374,8 @@ def detect_programme_description_section(markdown: str) -> dict:
             "index": int(section.get("index", 0)),
             "chars": len(body),
             "kind": "course_specific_intro",
+            "qualityScore": quality_score,
+            "qualityReasons": quality_reasons,
         })
 
         diagnostics.update({

@@ -15,15 +15,50 @@ from parsers.json_recovery import (
 from schemas import CatalogCourseRow
 from processing.normalization import clean_programme_title
 
+NON_DEGREE_MASTER_MARKETING_RE = re.compile(
+    r"\b(from beginner to master|masterclass|master your|master the basics|"
+    r"beginner to master|professional mastery)\b",
+    re.IGNORECASE,
+)
+
+POSTGRADUATE_CERTIFICATE_RE = re.compile(
+    r"\b(pgcert|pgdip|postgraduate certificate|postgraduate diploma|"
+    r"graduate certificate|graduate diploma)\b",
+    re.IGNORECASE,
+)
+
+MASTERS_AWARD_RE = re.compile(
+    r"\b(msc|mba|mres|mphil|llm|meng)\b|"
+    r"(?<![a-z])ma(?![a-z])|"
+    r"\bmaster['’]?s degree\b|\bmaster of\b|"
+    r"\bpostgraduate taught\b|\blevel 7\b|"
+    r"\b180\s+(?:uk\s+)?credits?\b",
+    re.IGNORECASE,
+)
+
 def normalize_catalog_level_of_study(value: str, course_name: str = "") -> str:
     raw = " ".join(f"{value or ''} {course_name or ''}".split()).lower()
     explicit = str(value or "").strip()
     explicit_l = explicit.lower()
 
+    if re.search(
+        r"\b(short course|workshop|masterclass|adult short courses?)\b",
+        raw,
+    ) or (
+        NON_DEGREE_MASTER_MARKETING_RE.search(raw)
+        and not MASTERS_AWARD_RE.search(raw)
+    ):
+        return "Other"
+
+    if POSTGRADUATE_CERTIFICATE_RE.search(raw):
+        return "Other"
+
     allowed = {
         "bachelors": "Bachelors",
         "masters": "Masters",
         "phd": "PhD",
+        "foundation": "Foundation",
+        "certificate / diploma": "Certificate / Diploma",
         "other": "Other",
         "unknown": "Unknown",
     }
@@ -32,7 +67,7 @@ def normalize_catalog_level_of_study(value: str, course_name: str = "") -> str:
 
     if re.search(r"\b(ba|bsc|beng|bba|llb|bachelor|undergraduate)\b", raw):
         return "Bachelors"
-    if re.search(r"\b(ma|msc|meng|mba|llm|mres|master|postgraduate taught)\b", raw):
+    if MASTERS_AWARD_RE.search(raw):
         return "Masters"
     if re.search(r"\b(phd|dphil|doctorate|doctoral)\b", raw):
         return "PhD"
