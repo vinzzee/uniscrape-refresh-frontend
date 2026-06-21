@@ -179,6 +179,9 @@ from schemas import (
 )
 
 
+TERMINAL_CANDIDATE_FALLBACK_PATCH = "terminal_candidate_fallback_v1"
+
+
 # URL patterns that suggest a network response may contain course/programme data
 CAPTURE_URL_PATTERNS = re.compile(
     r"(search|course|courses|programme|programmes|program|programs|"
@@ -1660,6 +1663,7 @@ def build_extraction_response_meta(
             0,
             int((time.monotonic() - started_monotonic) * 1000),
         ),
+        backendPatch=TERMINAL_CANDIDATE_FALLBACK_PATCH,
     )
 
 
@@ -8377,6 +8381,158 @@ def finalize_normal_extraction_rows(
     return extracted_programmes, extracted_catalog_rows
 
 
+def build_extract_response_candidates(
+    render_data: RenderResponse,
+    seed_url: str,
+) -> list[CrawlProgrammeCandidate]:
+    """Build terminal-fallback candidates from the data already rendered by /extract."""
+    candidate_links: list[dict] = []
+    for link in list(render_data.programLinks or []) + list(render_data.links or []):
+        candidate_links.append({
+            "text": link.text or link.title or "",
+            "href": link.href or "",
+            "title": link.title or "",
+            "score": 100,
+            "programmeContext": True,
+        })
+    for card in render_data.programCards or []:
+        candidate_links.append({
+            "text": card.title or card.text or "",
+            "href": card.url or "",
+            "title": card.title or "",
+            "score": 100,
+            "programmeContext": True,
+        })
+
+    candidates = build_anchor_programme_candidates(
+        candidate_links,
+        seed_url,
+    )
+    for api in render_data.capturedApis or []:
+        for program in api.programs or []:
+            raw = program.extra if isinstance(program.extra, dict) else {}
+            confidence, reasons, candidate_kind, route_kind = (
+                score_programme_candidate(
+                    name=program.name or "",
+                    url=program.url or "",
+                    source="api",
+                    raw=raw,
+                )
+            )
+            if (
+                candidate_kind
+                not in {"programme_detail", "programme_record_api"}
+                or confidence < PROGRAMME_CANDIDATE_MIN_CONFIDENCE
+            ):
+                continue
+            candidates.append(CrawlProgrammeCandidate(
+                name=program.name or "",
+                url=program.url or "",
+                level=program.level or "",
+                source="api",
+                sourceUrl=api.endpointUrl or seed_url,
+                confidence=confidence,
+                reasons=reasons,
+                raw=raw,
+                candidateKind=candidate_kind,
+                routeKind=route_kind,
+            ))
+
+    candidates, _removed = deduplicate_programme_candidates(candidates)
+    candidates, _quality = normalize_final_programme_candidates_for_phase2(
+        candidates
+    )
+    apply_candidate_frontend_semantics(candidates, [])
+    return candidates
+
+
+def apply_terminal_candidate_fallback(
+    *,
+    extract_details: bool,
+    extraction_mode: str,
+    extracted_programmes: list[ExtractedProgram],
+    extracted_catalog_rows: list[CatalogCourseRow],
+    candidates: list[CrawlProgrammeCandidate],
+    warnings: list[str],
+    normal_extraction_returned_rows: int,
+    candidate_fallback_rows_created: int = 0,
+    allow_non_award_short_courses: bool = False,
+) -> tuple[
+    list[ExtractedProgram],
+    list[CatalogCourseRow],
+    dict,
+]:
+    """Last-line guard ensuring Depth-1-off responses are never candidate-only."""
+    current_rows = (
+        extracted_catalog_rows
+        if extraction_mode == "catalog"
+        else extracted_programmes
+    )
+    terminal_info = {
+        "normalExtractionAttempted": True,
+        "normalExtractionReturnedRows": max(
+            0,
+            int(normal_extraction_returned_rows or 0),
+        ),
+        "candidateFallbackRowsCreated": max(
+            0,
+            int(candidate_fallback_rows_created or 0),
+        ),
+        "candidateDiscoveryOnly": False,
+        "finalOutputSource": (
+            "seed_listing_model_extraction"
+            if normal_extraction_returned_rows
+            else ""
+        ),
+    }
+    if extract_details:
+        terminal_info["finalOutputSource"] = "seed_listing_plus_depth_one"
+        return extracted_programmes, extracted_catalog_rows, terminal_info
+
+    if current_rows:
+        if terminal_info["candidateFallbackRowsCreated"] > 0:
+            terminal_info[
+                "finalOutputSource"
+            ] = "terminal_candidate_fallback_rows"
+        return extracted_programmes, extracted_catalog_rows, terminal_info
+
+    fallback_programmes, fallback_catalog_rows = (
+        build_normal_candidate_fallback_rows(
+            candidates=candidates,
+            extraction_mode=extraction_mode,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        )
+    )
+    fallback_count = len(
+        fallback_catalog_rows
+        if extraction_mode == "catalog"
+        else fallback_programmes
+    )
+    terminal_info["candidateFallbackRowsCreated"] = fallback_count
+    if fallback_count > 0:
+        terminal_info[
+            "finalOutputSource"
+        ] = "terminal_candidate_fallback_rows"
+        warning = (
+            "Normal listing extraction returned no rows, so UniScrape "
+            "created fallback rows from discovered programme links."
+        )
+        if warning not in warnings:
+            warnings.append(warning)
+        return fallback_programmes, fallback_catalog_rows, terminal_info
+
+    terminal_info[
+        "finalOutputSource"
+    ] = "seed_listing_model_extraction_empty"
+    warning = (
+        "Normal listing extraction returned no rows and no eligible "
+        "programme candidates were available for fallback rows."
+    )
+    if warning not in warnings:
+        warnings.append(warning)
+    return extracted_programmes, extracted_catalog_rows, terminal_info
+
+
 def merge_catalog_row(
     base: CatalogCourseRow,
     detail: Optional[CatalogCourseRow],
@@ -14689,6 +14845,19 @@ async def extract(
             "Detail-page safety active: listing links/cards were removed from model markdown and model output will be limited to the best matching programme."
         )
 
+    terminal_candidates: list[CrawlProgrammeCandidate] = []
+    if not request.extract_details:
+        try:
+            terminal_candidates = build_extract_response_candidates(
+                render_data,
+                url_str,
+            )
+        except Exception as exc:
+            warnings.append(
+                "Terminal candidate discovery from rendered extraction data "
+                f"failed: {str(exc)[:200]}"
+            )
+
     if render_data_is_security_challenge(render_data, markdown):
         warning = "Rendered page appears to be a Cloudflare/security verification page, not university content."
         warnings.append(warning)
@@ -15051,6 +15220,9 @@ async def extract(
     model_used = OPENROUTER_MODEL
 
     if extraction_mode == "catalog":
+        catalog_rows: list[CatalogCourseRow] = []
+        catalog_debug: dict = {}
+        catalog_error: Optional[Exception] = None
         try:
             catalog_rows, model_used, catalog_debug = await run_catalog_model_extraction(
                 markdown=markdown,
@@ -15058,11 +15230,51 @@ async def extract(
                 page_type=page_type,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
+            catalog_error = exc
         except httpx.HTTPStatusError as exc:
-            raise HTTPException(status_code=502, detail=f"OpenRouter request failed: {str(exc)}")
+            catalog_error = exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Catalog model extraction failed: {str(exc)}")
+            catalog_error = exc
+
+        normal_row_count = len(catalog_rows)
+        if catalog_error and terminal_candidates:
+            warnings.append(
+                "Normal catalog extraction failed, so terminal candidate "
+                f"fallback was evaluated: {str(catalog_error)[:300]}"
+            )
+        elif catalog_error:
+            if isinstance(catalog_error, ValueError):
+                raise HTTPException(status_code=422, detail=str(catalog_error))
+            if isinstance(catalog_error, httpx.HTTPStatusError):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"OpenRouter request failed: {str(catalog_error)}",
+                )
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Catalog model extraction failed: "
+                    f"{str(catalog_error)}"
+                ),
+            )
+
+        (
+            _terminal_programmes,
+            catalog_rows,
+            terminal_fallback_info,
+        ) = apply_terminal_candidate_fallback(
+            extract_details=False,
+            extraction_mode="catalog",
+            extracted_programmes=[],
+            extracted_catalog_rows=catalog_rows,
+            candidates=terminal_candidates,
+            warnings=warnings,
+            normal_extraction_returned_rows=normal_row_count,
+            candidate_fallback_rows_created=0,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
+        )
 
         if not catalog_rows:
             raise HTTPException(
@@ -15084,7 +15296,11 @@ async def extract(
             renderStats=render_data.stats,
             warnings=warnings,
             modelUsed=model_used or OPENROUTER_MODEL,
-            source="playwright + openrouter catalog",
+            source=(
+                "playwright + terminal candidate fallback"
+                if terminal_fallback_info["candidateFallbackRowsCreated"] > 0
+                else "playwright + openrouter catalog"
+            ),
             debug=request.debug,
             pageType=page_type,
             preparserRan=preparser_ran,
@@ -15112,12 +15328,25 @@ async def extract(
                 partial=False,
                 catalog_rows=catalog_rows,
                 programmes=[],
-                candidate_count=0,
+                candidate_count=len(terminal_candidates),
                 started_at=response_started_at,
                 started_monotonic=response_started_monotonic,
             ),
+            normalExtractionAttempted=True,
+            normalExtractionReturnedRows=terminal_fallback_info[
+                "normalExtractionReturnedRows"
+            ],
+            candidateFallbackRowsCreated=terminal_fallback_info[
+                "candidateFallbackRowsCreated"
+            ],
+            candidateDiscoveryOnly=False,
+            finalOutputSource=terminal_fallback_info[
+                "finalOutputSource"
+            ],
         )
 
+    validated: list[ExtractedProgram] = []
+    audit_error: Optional[Exception] = None
     try:
         validated, model_used, model_warnings = await run_programme_model_extraction(
             markdown=markdown,
@@ -15126,11 +15355,48 @@ async def extract(
         )
         warnings.extend(model_warnings or [])
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        audit_error = exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"OpenRouter request failed: {str(exc)}")
+        audit_error = exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Model extraction failed: {str(exc)}")
+        audit_error = exc
+
+    normal_row_count = len(validated)
+    if audit_error and terminal_candidates:
+        warnings.append(
+            "Normal audit extraction failed, so terminal candidate fallback "
+            f"was evaluated: {str(audit_error)[:300]}"
+        )
+    elif audit_error:
+        if isinstance(audit_error, ValueError):
+            raise HTTPException(status_code=422, detail=str(audit_error))
+        if isinstance(audit_error, httpx.HTTPStatusError):
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenRouter request failed: {str(audit_error)}",
+            )
+        raise HTTPException(
+            status_code=502,
+            detail=f"Model extraction failed: {str(audit_error)}",
+        )
+
+    (
+        validated,
+        _terminal_catalog_rows,
+        terminal_fallback_info,
+    ) = apply_terminal_candidate_fallback(
+        extract_details=False,
+        extraction_mode="audit",
+        extracted_programmes=validated,
+        extracted_catalog_rows=[],
+        candidates=terminal_candidates,
+        warnings=warnings,
+        normal_extraction_returned_rows=normal_row_count,
+        candidate_fallback_rows_created=0,
+        allow_non_award_short_courses=bool(
+            request.include_non_award_short_courses
+        ),
+    )
 
     if not validated:
         raise HTTPException(
@@ -15152,7 +15418,11 @@ async def extract(
         renderStats=render_data.stats,
         warnings=warnings,
         modelUsed=model_used or OPENROUTER_MODEL,
-        source="playwright + openrouter",
+        source=(
+            "playwright + terminal candidate fallback"
+            if terminal_fallback_info["candidateFallbackRowsCreated"] > 0
+            else "playwright + openrouter"
+        ),
         debug=request.debug,
         pageType=page_type,
         preparserRan=preparser_ran,
@@ -15172,10 +15442,21 @@ async def extract(
             partial=False,
             catalog_rows=[],
             programmes=validated,
-            candidate_count=0,
+            candidate_count=len(terminal_candidates),
             started_at=response_started_at,
             started_monotonic=response_started_monotonic,
         ),
+        normalExtractionAttempted=True,
+        normalExtractionReturnedRows=terminal_fallback_info[
+            "normalExtractionReturnedRows"
+        ],
+        candidateFallbackRowsCreated=terminal_fallback_info[
+            "candidateFallbackRowsCreated"
+        ],
+        candidateDiscoveryOnly=False,
+        finalOutputSource=terminal_fallback_info[
+            "finalOutputSource"
+        ],
     )
 
 
@@ -16270,6 +16551,47 @@ async def crawl(
                 request.include_non_award_short_courses
             ),
         )
+        if not request.extract_details:
+            (
+                extracted_programmes,
+                extracted_catalog_rows,
+                terminal_fallback_info,
+            ) = apply_terminal_candidate_fallback(
+                extract_details=False,
+                extraction_mode=extraction_mode,
+                extracted_programmes=extracted_programmes,
+                extracted_catalog_rows=extracted_catalog_rows,
+                candidates=programme_candidates,
+                warnings=warnings,
+                normal_extraction_returned_rows=(
+                    diagnostics.normalExtractionReturnedRows
+                ),
+                candidate_fallback_rows_created=(
+                    diagnostics.candidateFallbackRowsCreated
+                ),
+                allow_non_award_short_courses=bool(
+                    request.include_non_award_short_courses
+                ),
+            )
+            diagnostics.normalExtractionAttempted = True
+            diagnostics.normalExtractionReturnedRows = terminal_fallback_info[
+                "normalExtractionReturnedRows"
+            ]
+            diagnostics.candidateFallbackRowsCreated = terminal_fallback_info[
+                "candidateFallbackRowsCreated"
+            ]
+            diagnostics.candidateDiscoveryOnly = False
+            diagnostics.finalOutputSource = terminal_fallback_info[
+                "finalOutputSource"
+            ]
+            diagnostics.baseRowsCreated = len(
+                extracted_catalog_rows
+                if extraction_mode == "catalog"
+                else extracted_programmes
+            )
+            diagnostics.finalRowsReturned = diagnostics.baseRowsCreated
+            if diagnostics.finalRowsReturned > 0:
+                diagnostics.rowPreservationStatus = "complete"
         update_runtime_diagnostics(diagnostics, runtime)
 
         if diagnostics.partialResponse:
@@ -16369,7 +16691,11 @@ async def crawl(
                 else "depth-1 crawl and detail extraction"
                 if request.extract_details
                 else "seed/listing candidate fallback"
-                if diagnostics.finalOutputSource == "candidate_fallback_rows"
+                if diagnostics.finalOutputSource
+                in {
+                    "candidate_fallback_rows",
+                    "terminal_candidate_fallback_rows",
+                }
                 else "seed/listing model extraction"
             ),
             debug=request.debug,

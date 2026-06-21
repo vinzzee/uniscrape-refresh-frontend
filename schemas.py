@@ -220,6 +220,7 @@ class ExtractionResponseMeta(BaseModel):
     startedAt: Optional[str] = None
     completedAt: Optional[str] = None
     runtimeMs: Optional[int] = None
+    backendPatch: Optional[str] = None
 
 
 class ExtractResponse(BaseModel):
@@ -245,6 +246,11 @@ class ExtractResponse(BaseModel):
     debugCatalogExtraction: dict = Field(default_factory=dict)
     depthOneSummary: Optional[dict] = None
     responseMeta: Optional[ExtractionResponseMeta] = None
+    normalExtractionAttempted: bool = False
+    normalExtractionReturnedRows: int = 0
+    candidateFallbackRowsCreated: int = 0
+    candidateDiscoveryOnly: bool = False
+    finalOutputSource: str = ""
 
 class CrawlRequest(BaseModel):
     url: HttpUrl
