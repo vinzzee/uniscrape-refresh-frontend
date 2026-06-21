@@ -409,21 +409,52 @@ def build_programme_scope_context(
 
 
 def split_enrichment_snippets(markdown: str, max_chars: int = 12000) -> list[dict]:
+    """
+    Chunk the full enrichment page by semantic section.
+
+    ``max_chars`` is a per-chunk model budget, not a first-N page truncation.
+    Every non-empty section is represented so useful requirements/fee tables
+    near the end of long policy pages remain available to deterministic parsing.
+    """
     snippets = []
-    used = 0
+    chunk_limit = max(1000, int(max_chars or 12000))
     for section in split_markdown_into_compaction_sections(markdown or ""):
         text = str(section.get("text") or "").strip()
         if len(text) < 20:
             continue
-        if used >= max_chars:
-            break
-        text = text[:max(200, max_chars - used)]
-        used += len(text)
-        snippets.append({
-            "index": len(snippets),
-            "title": section.get("title") or "",
-            "text": text,
-        })
+        title = str(section.get("title") or "")
+        paragraphs = [
+            part.strip()
+            for part in re.split(r"\n{2,}", text)
+            if part.strip()
+        ] or [text]
+        chunks: list[str] = []
+        current = ""
+        for paragraph in paragraphs:
+            if len(paragraph) > chunk_limit:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                for start in range(0, len(paragraph), chunk_limit):
+                    chunks.append(paragraph[start:start + chunk_limit])
+                continue
+            candidate = f"{current}\n\n{paragraph}".strip() if current else paragraph
+            if len(candidate) > chunk_limit and current:
+                chunks.append(current)
+                current = paragraph
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+
+        for section_chunk_index, chunk in enumerate(chunks):
+            snippets.append({
+                "index": len(snippets),
+                "sectionIndex": int(section.get("index", 0) or 0),
+                "sectionChunkIndex": section_chunk_index,
+                "title": title,
+                "text": chunk,
+            })
     return snippets
 
 

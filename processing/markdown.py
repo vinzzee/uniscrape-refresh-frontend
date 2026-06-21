@@ -25,7 +25,7 @@ def text_from_html(html: str, limit: int = 80_000) -> str:
     plain = re.sub(r"<noscript[\s\S]*?</noscript>", " ", plain, flags=re.IGNORECASE)
     plain = re.sub(r"<[^>]+>", " ", plain)
     plain = re.sub(r"\s{2,}", " ", plain).strip()
-    return plain[:limit]
+    return plain[:limit] if limit and limit > 0 else plain
 
 
 def build_extraction_markdown(render_data: RenderResponse, source_url: str) -> str:
@@ -450,7 +450,7 @@ def detail_text_from_html(html: str, limit: int = 240_000) -> str:
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
     cleaned = re.sub(r" *\n *", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned[:limit]
+    return cleaned[:limit] if limit and limit > 0 else cleaned
 
 
 def build_detail_markdown_with_diagnostics(
@@ -533,6 +533,13 @@ def build_detail_markdown_with_diagnostics(
     return markdown, {
         "pageType": page_type,
         "sourceUsed": "rendered",
+        "rawMarkdownChars": len(markdown_before_compaction),
+        "compactedMarkdownChars": len(markdown),
+        "compactionStrategy": "semantic_detail_sections",
+        "chunkCount": max(
+            1,
+            int((compaction_diagnostics or {}).get("keptSections", 0) or 0),
+        ),
         "markdownCharsBeforeCompaction": len(markdown_before_compaction),
         "markdownCharsAfterCompaction": len(markdown),
         "compaction": compaction_diagnostics,

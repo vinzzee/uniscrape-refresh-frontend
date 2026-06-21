@@ -53,6 +53,7 @@ from config import (
     PROGRAMME_CANDIDATE_MAX_DEBUG,
     SOURCE_PAGE_MIN_SCORE,
     SOURCE_PAGE_ANALYSE_MIN_SCORE,
+    HEALTHY_SEED_PROGRAMME_CANDIDATE_THRESHOLD,
     DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE,
     DETAIL_SNAPSHOT_SWITCH_MARGIN,
 )
@@ -1100,7 +1101,10 @@ class CrawlRuntimeBudget:
         return int((time.monotonic() - self.detail_started_at) * 1000)
 
     def detail_budget_exhausted(self) -> bool:
-        return self.detail_elapsed_ms() >= self.max_detail_runtime_ms or self.should_stop_soft()
+        # Kept for compatibility with older callers. Detail work is planned by
+        # explicit page caps and protected by per-operation timeouts, never by
+        # a phase-wide elapsed-time gate.
+        return False
 
 def runtime_status(runtime: CrawlRuntimeBudget) -> dict:
     return {
@@ -1113,16 +1117,21 @@ def runtime_status(runtime: CrawlRuntimeBudget) -> dict:
     }
 
 def runtime_stage_timeout_seconds(runtime: CrawlRuntimeBudget, stage: str = "detail") -> float:
-    total_budget_ms = max(0, runtime.remaining_ms() - runtime.soft_timeout_buffer_ms)
     if stage == "detail":
-        stage_budget_ms = max(0, runtime.max_detail_runtime_ms - runtime.detail_elapsed_ms())
+        # Phase budgets must not starve planned detail/enrichment work. Keep a
+        # stable per-operation timeout so a single hung render/model call fails
+        # transparently while the remaining queue continues.
+        return max(1.0, runtime.max_detail_runtime_ms / 1000)
     elif stage == "discovery":
+        total_budget_ms = max(
+            0,
+            runtime.remaining_ms() - runtime.soft_timeout_buffer_ms,
+        )
         stage_budget_ms = max(0, runtime.max_discovery_runtime_ms - runtime.discovery_elapsed_ms())
+        budget_ms = min(total_budget_ms, stage_budget_ms)
+        return max(1.0, budget_ms / 1000)
     else:
-        stage_budget_ms = total_budget_ms
-
-    budget_ms = min(total_budget_ms, stage_budget_ms)
-    return max(1.0, budget_ms / 1000)
+        return max(1.0, runtime.max_runtime_ms / 1000)
 
 def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRuntimeBudget):
     diagnostics.runtimeElapsedMs = runtime.elapsed_ms()
@@ -3889,7 +3898,11 @@ async def collect_and_filter_programme_links(
         )
 
     filtered.sort(key=lambda x: x["score"], reverse=True)
-    filtered = filtered[:max_pages]
+    # Candidate discovery must cover the full rendered listing. The explicit
+    # max_detail_pages cap controls later detail attempts; max_pages is retained
+    # in the request schema for backward compatibility, not as a first-page
+    # candidate truncation point.
+    del max_pages
 
     diagnostics.linksAfterFiltering = len(filtered)
 
@@ -6496,6 +6509,26 @@ def candidate_is_ready_for_detail_extraction(candidate: CrawlProgrammeCandidate)
     return is_depth_one_eligible(candidate).eligible
 
 
+def count_healthy_seed_programme_candidates(
+    candidates: list[CrawlProgrammeCandidate],
+) -> int:
+    return sum(
+        1
+        for candidate in candidates or []
+        if (
+            getattr(candidate, "candidateKind", "")
+            in {"programme_detail", "programme_record_api"}
+            and int(getattr(candidate, "confidence", 0) or 0)
+            >= PROGRAMME_CANDIDATE_MIN_CONFIDENCE
+            and not generic_non_programme_candidate_reason(
+                getattr(candidate, "name", ""),
+                getattr(candidate, "resolvedUrl", "")
+                or getattr(candidate, "url", ""),
+            )
+        )
+    )
+
+
 DEPTH_ONE_AWARD_RE = re.compile(
     r"\b(BA|BSc|BEng|MEng|BBA|LLB|MA|MSc|MBA|LLM|MRes|MPhil|PhD|DPhil|"
     r"Foundation Degree|FdA|FdSc|HND|HNC|Diploma|Certificate|"
@@ -6522,6 +6555,58 @@ DEPTH_ONE_GENERIC_TEXT_RE = re.compile(
     r"course search|all courses|online courses)\b",
     re.IGNORECASE,
 )
+
+
+def generic_non_programme_candidate_reason(title: str, url: str) -> str:
+    """
+    Reject event and broad category routes before they enter the detail queue.
+
+    Award-bearing programme pages remain eligible when they use a genuinely
+    specific programme route rather than an event/category landing route.
+    """
+    title_clean = " ".join(str(title or "").split()).strip()
+    lower_title = title_clean.lower()
+    try:
+        path = (urlparse(str(url or "")).path or "").lower().rstrip("/")
+    except Exception:
+        path = str(url or "").lower().split("?", 1)[0].rstrip("/")
+
+    if re.search(r"/(?:events?|open-days?|degree-shows?)(?:/|$)", path):
+        return "event/open-day/degree-show route"
+    if re.search(
+        r"\b(live q\s*&?\s*a|degree shows?|course overview event|open days?|"
+        r"event about|webinar|information session)\b",
+        lower_title,
+    ):
+        return "event or live information-session title"
+
+    category_paths = (
+        "/courses/online",
+        "/courses/undergraduate",
+        "/courses/postgraduate",
+        "/courses/search",
+        "/course-search",
+        "/catalogue",
+    )
+    if path in category_paths or re.search(
+        r"/courses/(?:expert-[^/]*courses|specialist-[^/]*courses)$",
+        path,
+    ):
+        return "generic course category/listing route"
+
+    exchange_route = bool(re.search(
+        r"/(?:study-abroad|exchange-programme|campuses/exchange-programme)(?:/|$)",
+        path,
+    ))
+    if exchange_route and not (
+        DEPTH_ONE_AWARD_RE.search(title_clean)
+        and explicit_programme_detail_route_reason(title_clean, url)
+    ):
+        return "exchange/study-abroad page without a specific award-bearing programme"
+
+    if is_generic_programme_title(title_clean):
+        return "generic/category/non-programme title"
+    return ""
 
 
 def is_generic_programme_title(value: str) -> bool:
@@ -6629,10 +6714,8 @@ def is_depth_one_eligible(
         skip_reason = "candidate has no detail URL"
     elif is_probable_homepage_url(url):
         skip_reason = "homepage/root URL"
-    elif DEPTH_ONE_GENERIC_PATH_RE.search(url):
-        skip_reason = "generic/category/event/non-programme URL"
-    elif is_generic_programme_title(title):
-        skip_reason = "generic/category/non-programme title"
+    elif generic_non_programme_candidate_reason(title, url):
+        skip_reason = generic_non_programme_candidate_reason(title, url)
     elif DEPTH_ONE_GENERIC_TEXT_RE.search(title) and not DEPTH_ONE_AWARD_RE.search(title):
         skip_reason = "event/category title without programme award signal"
     elif (
@@ -7850,11 +7933,6 @@ async def enrich_detail_record_with_scoped_pages(
         diagnostic.fieldEnrichmentSkippedReason = "critical fields already populated"
         diagnostic.fieldEnrichmentElapsedMs = int((time.monotonic() - started) * 1000)
         return record
-    if runtime and runtime.detail_budget_exhausted():
-        diagnostic.fieldEnrichmentSkippedReason = "runtime budget low"
-        diagnostic.fieldEnrichmentElapsedMs = int((time.monotonic() - started) * 1000)
-        return record
-
     all_enrichment_links = select_field_enrichment_links(
         detail_links,
         candidate.resolvedUrl or candidate.url or "",
@@ -7892,10 +7970,6 @@ async def enrich_detail_record_with_scoped_pages(
     collected_rules: list[ScopedEnrichmentRule] = []
 
     for link in selected_links:
-        if runtime and runtime.detail_budget_exhausted():
-            diagnostic.fieldEnrichmentSkippedReason = "runtime budget exhausted during enrichment"
-            break
-
         page_url = str(link.get("url") or "")
         expected_type = str(link.get("pageType") or "support_enrichment")
         canonical = canonicalize_enrichment_url(page_url, expected_type)
@@ -7924,10 +7998,7 @@ async def enrich_detail_record_with_scoped_pages(
                     enrichment_state.get("pagesFetched", 0)
                 ) + 1
 
-                text = detail_text_from_html(
-                    html,
-                    limit=int(request.max_field_enrichment_chars_per_page),
-                )
+                text = detail_text_from_html(html, limit=0)
                 actual_type = classify_field_enrichment_page_type(
                     f"{render_meta.get('pageTitle', '')} {text[:4000]}",
                     page_url,
@@ -8040,6 +8111,9 @@ async def execute_unique_enrichment_pages(
     stats = {
         "pagesRendered": 0,
         "pagesFromCache": 0,
+        "pagesParsed": 0,
+        "pagesSkipped": 0,
+        "skippedPages": [],
         "pagesFailed": 0,
         "pagesTimedOut": 0,
         "rulesExtracted": 0,
@@ -8049,11 +8123,6 @@ async def execute_unique_enrichment_pages(
     }
 
     pages = list((plan.get("pages") or {}).values())
-    programme_count = max(1, len(plan.get("programmes") or []))
-    shared_programme_budget_ms = (
-        int(request.max_field_enrichment_runtime_ms_per_programme)
-        * programme_count
-    )
     for page_index, page in enumerate(pages):
         cache_key = str(page.get("cacheKey") or "")
         cached = request_cache.get(cache_key)
@@ -8074,19 +8143,21 @@ async def execute_unique_enrichment_pages(
                 page[key] = list(dict.fromkeys(list(page.get(key) or []) + values))
             page["fromCache"] = True
             stats["pagesFromCache"] += 1
+            if str(page.get("status") or "") in {
+                "parsed_rules",
+                "no_relevant_rules_for_requested_fields",
+            }:
+                stats["pagesParsed"] += 1
             continue
 
         if page_index >= int(request.max_total_field_enrichment_pages):
-            page["status"] = "skipped_budget"
+            page["status"] = "skipped_cap"
             page["error"] = "max_total_field_enrichment_pages cap reached"
-            continue
-        if int((time.monotonic() - started) * 1000) >= shared_programme_budget_ms:
-            page["status"] = "skipped_budget"
-            page["error"] = "shared per-programme enrichment runtime budget exhausted"
-            continue
-        if runtime and runtime.detail_budget_exhausted():
-            page["status"] = "skipped_budget"
-            page["error"] = "detail/runtime budget exhausted before shared enrichment"
+            stats["pagesSkipped"] += 1
+            stats["skippedPages"].append({
+                "url": str(page.get("canonicalUrlWithoutHash") or ""),
+                "reason": page["error"],
+            })
             continue
 
         page_url = str(page.get("canonicalUrlWithoutHash") or "")
@@ -8131,10 +8202,7 @@ async def execute_unique_enrichment_pages(
             stats["pagesRendered"] += 1
             stats["totalRenderElapsedMs"] += render_elapsed
 
-            text = detail_text_from_html(
-                html,
-                limit=int(request.max_field_enrichment_chars_per_page),
-            )
+            text = detail_text_from_html(html, limit=0)
             actual_type = classify_field_enrichment_page_type(
                 f"{render_meta.get('pageTitle', '')} {text[:4000]}",
                 page_url,
@@ -8143,6 +8211,7 @@ async def execute_unique_enrichment_pages(
                 page["status"] = "no_relevant_rules_for_requested_fields"
                 page["error"] = "rendered page was not a supported enrichment source"
                 request_cache[cache_key] = dict(page)
+                stats["pagesParsed"] += 1
                 continue
             page["sourcePageType"] = actual_type
 
@@ -8151,10 +8220,15 @@ async def execute_unique_enrichment_pages(
                 text,
                 max_chars=int(request.max_field_enrichment_chars_per_page),
             )
-            page["markdownCharsBeforeCompaction"] = len(text)
-            page["markdownCharsAfterCompaction"] = sum(
+            page["pageType"] = actual_type
+            page["rawMarkdownChars"] = len(text)
+            page["compactedMarkdownChars"] = sum(
                 len(str(snippet.get("text") or "")) for snippet in snippets
             )
+            page["compactionStrategy"] = "full_page_semantic_section_chunks"
+            page["chunkCount"] = len(snippets)
+            page["markdownCharsBeforeCompaction"] = len(text)
+            page["markdownCharsAfterCompaction"] = page["compactedMarkdownChars"]
             page["timings"]["compactionElapsedMs"] = int(
                 (time.monotonic() - compact_started) * 1000
             )
@@ -8181,25 +8255,76 @@ async def execute_unique_enrichment_pages(
                     for item in plan.get("programmes") or []
                     if item.get("programmeKey") in set(page.get("linkedByProgrammes") or [])
                 ]
-                try:
-                    model_rules, model_timing = (
-                        await run_scoped_enrichment_model_extraction(
-                            snippets,
+                model_signal_re = re.compile(
+                    r"(?:fees?|tuition|funding|scholarship|entry|admission|"
+                    r"international|english|ielts|toefl|pte|duolingo|cambridge|"
+                    r"ucas|intake|start date|application deadline|credits?|ects|"
+                    r"£|€|\$|gbp|eur|usd)",
+                    re.IGNORECASE,
+                )
+                model_snippets = [
+                    snippet for snippet in snippets
+                    if model_signal_re.search(
+                        f"{snippet.get('title', '')}\n{snippet.get('text', '')}"
+                    )
+                ] or snippets
+                model_batches: list[list[dict]] = []
+                current_batch: list[dict] = []
+                current_chars = 0
+                model_chunk_limit = int(
+                    request.max_field_enrichment_chars_per_page
+                )
+                for snippet in model_snippets:
+                    snippet_chars = len(str(snippet.get("text") or ""))
+                    if (
+                        current_batch
+                        and current_chars + snippet_chars > model_chunk_limit
+                    ):
+                        model_batches.append(current_batch)
+                        current_batch = []
+                        current_chars = 0
+                    current_batch.append(snippet)
+                    current_chars += snippet_chars
+                if current_batch:
+                    model_batches.append(current_batch)
+                page["modelChunkCount"] = len(model_batches)
+
+                model_errors: list[str] = []
+                for model_batch in model_batches:
+                    try:
+                        model_coro = run_scoped_enrichment_model_extraction(
+                            model_batch,
                             target_fields=target_fields,
                             programme_contexts=contexts,
                             source_url=page_url,
                             page_type=actual_type,
                         )
-                    )
-                    model_elapsed = int(model_timing.get("modelCallElapsedMs", 0) or 0)
-                    page["timings"]["modelElapsedMs"] = model_elapsed
-                    page["timings"]["parseElapsedMs"] = int(
-                        model_timing.get("parseElapsedMs", 0) or 0
-                    )
-                    stats["totalModelElapsedMs"] += model_elapsed
-                except Exception as exc:
-                    page["diagnostics"]["modelParseError"] = str(exc)[:300]
-                    model_parse_failed = True
+                        if runtime:
+                            batch_rules, model_timing = await asyncio.wait_for(
+                                model_coro,
+                                timeout=runtime_stage_timeout_seconds(
+                                    runtime,
+                                    "detail",
+                                ),
+                            )
+                        else:
+                            batch_rules, model_timing = await model_coro
+                        model_rules.extend(batch_rules)
+                        model_elapsed = int(
+                            model_timing.get("modelCallElapsedMs", 0) or 0
+                        )
+                        page["timings"]["modelElapsedMs"] = int(
+                            page["timings"].get("modelElapsedMs", 0)
+                        ) + model_elapsed
+                        page["timings"]["parseElapsedMs"] = int(
+                            page["timings"].get("parseElapsedMs", 0)
+                        ) + int(model_timing.get("parseElapsedMs", 0) or 0)
+                        stats["totalModelElapsedMs"] += model_elapsed
+                    except Exception as exc:
+                        model_errors.append(str(exc)[:300])
+                if model_errors:
+                    page["diagnostics"]["modelParseErrors"] = model_errors
+                    model_parse_failed = len(model_rules) == 0
 
             rules = deterministic_rules + model_rules
             deduped_rules: list[ScopedEnrichmentRule] = []
@@ -8251,6 +8376,11 @@ async def execute_unique_enrichment_pages(
                     if relevant_rules
                     else "no_relevant_rules_for_requested_fields"
                 )
+            if page["status"] in {
+                "parsed_rules",
+                "no_relevant_rules_for_requested_fields",
+            }:
+                stats["pagesParsed"] += 1
             stats["rulesExtracted"] += len(deduped_rules)
             if page["status"] in {
                 "parsed_rules",
@@ -8377,8 +8507,8 @@ def apply_cross_programme_enrichment_plan(
                 str((pages.get(key) or {}).get("status") or "")
                 for key in item.get("pageKeys") or []
             }
-            if "skipped_budget" in statuses:
-                diagnostic.fieldEnrichmentSkippedReason = "shared enrichment runtime/page budget exceeded"
+            if "skipped_cap" in statuses:
+                diagnostic.fieldEnrichmentSkippedReason = "shared enrichment page cap reached"
             elif "timed_out" in statuses:
                 diagnostic.fieldEnrichmentSkippedReason = "shared enrichment page timed out"
             elif statuses & {"failed_render", "failed_parse"}:
@@ -8466,6 +8596,7 @@ def build_detail_extraction_tasks(
     selected_tasks: list[tuple[CrawlProgrammeCandidate, CrawlDetailExtractionDiagnostic]] = []
     all_tasks: list[CrawlDetailExtractionDiagnostic] = []
     selected_count = 0
+    selected_urls: set[str] = set()
 
     for index, candidate in enumerate(ranked):
         resolved_url = candidate.resolvedUrl or candidate.url or ""
@@ -8473,11 +8604,16 @@ def build_detail_extraction_tasks(
         skip_reason = eligibility.skipReason
         selected = False
         if not skip_reason:
-            if selected_count >= max_detail_pages:
+            url_key = normalise_crawl_url(resolved_url) if resolved_url else ""
+            if url_key and url_key in selected_urls:
+                skip_reason = "duplicate of an already planned detail page"
+            elif selected_count >= max_detail_pages:
                 skip_reason = f"max_detail_pages cap ({max_detail_pages}) reached"
             else:
                 selected = True
                 selected_count += 1
+                if url_key:
+                    selected_urls.add(url_key)
 
         task = CrawlDetailExtractionDiagnostic(
             taskIndex=index,
@@ -8502,6 +8638,10 @@ def build_detail_extraction_tasks(
             seedIntent=seed_intent,
             seedLevelPreference=seed_level_preference(candidate, seed_intent)[1],
             candidateRankingReason=seed_level_preference(candidate, seed_intent)[1],
+            pageType="programme_detail",
+            candidatesBeforeCompaction=1,
+            candidatesAfterFullPageDiscovery=1,
+            candidatesLostToCompaction=0,
         )
         original_title, cleanup_reason = title_cleanup.get(
             id(candidate),
@@ -8543,7 +8683,6 @@ async def run_capped_detail_extraction(
     effective_max_detail_pages = min(
         25,
         int(request.max_detail_pages),
-        int(request.max_model_calls_per_request),
     )
 
     summary = CrawlDetailExtractionSummary(
@@ -8554,11 +8693,6 @@ async def run_capped_detail_extraction(
         detailCandidatesFound=len(candidates or []),
     )
 
-    if effective_max_detail_pages < int(request.max_detail_pages):
-        warnings.append(
-            f"Detail extraction capped to {effective_max_detail_pages} model calls by max_model_calls_per_request."
-        )
-
     selected_tasks, diagnostics = build_detail_extraction_tasks(
         candidates,
         max_detail_pages=effective_max_detail_pages,
@@ -8568,6 +8702,7 @@ async def run_capped_detail_extraction(
 
     ready_count = sum(1 for candidate in candidates if candidate_is_ready_for_detail_extraction(candidate))
     summary.readyCandidatesAvailable = ready_count
+    summary.detailPagesPlanned = len(selected_tasks)
     summary.detailPagesSelected = len(selected_tasks)
     summary.detailCandidatesSelected = len(selected_tasks)
     summary.detailPagesSkipped = sum(1 for task in diagnostics if task.status == "skipped")
@@ -8587,19 +8722,6 @@ async def run_capped_detail_extraction(
         task_started = time.monotonic()
         diag.taskStartedAt = datetime.now(timezone.utc).isoformat()
         resolved_url = diag.resolvedUrl
-
-        if runtime and runtime.detail_budget_exhausted():
-            diag.status = "skipped"
-            diag.statusDetail = "skipped_runtime_budget"
-            diag.skipReason = "detail extraction runtime budget exhausted"
-            diag.warnings.append("Skipped because detail extraction runtime budget was exhausted.")
-            summary.skipped += 1
-            summary.detailPagesSkipped += 1
-            summary.modelCallsSkippedBudget += 1
-            summary.stoppedByRuntimeBudget = True
-            summary.stoppedReason = "Detail extraction runtime budget exhausted."
-            finalize_task(diag, task_started)
-            continue
 
         if not resolved_url:
             diag.status = "skipped"
@@ -8643,13 +8765,11 @@ async def run_capped_detail_extraction(
                 html, http_status, render_ms, page_warnings, render_meta = render_result
         except asyncio.TimeoutError:
             diag.status = "failed"
-            diag.statusDetail = "stopped_runtime_budget"
-            diag.error = diag.errorMessage = "Detail render stopped because runtime budget was exhausted."
+            diag.statusDetail = "render_timed_out"
+            diag.error = diag.errorMessage = "Detail render operation timed out."
             diag.taskFailedReason = diag.errorMessage
             summary.failed += 1
             summary.detailPagesFailed += 1
-            summary.stoppedByRuntimeBudget = True
-            summary.stoppedReason = "Detail extraction runtime budget exhausted during render."
             if request.detail_delay_ms and idx < len(selected_tasks) - 1:
                 try:
                     await asyncio.sleep(int(request.detail_delay_ms) / 1000)
@@ -8737,6 +8857,28 @@ async def run_capped_detail_extraction(
             markdown_diagnostics.get("markdownCharsAfterCompaction", len(markdown or ""))
         )
         diag.markdownChars = diag.markdownCharsAfterCompaction
+        diag.pageType = str(
+            markdown_diagnostics.get("pageType") or "programme_detail"
+        )
+        diag.rawMarkdownChars = int(
+            markdown_diagnostics.get(
+                "rawMarkdownChars",
+                diag.markdownCharsBeforeCompaction,
+            )
+        )
+        diag.compactedMarkdownChars = int(
+            markdown_diagnostics.get(
+                "compactedMarkdownChars",
+                diag.markdownCharsAfterCompaction,
+            )
+        )
+        diag.compactionStrategy = str(
+            markdown_diagnostics.get("compactionStrategy")
+            or "semantic_detail_sections"
+        )
+        diag.chunkCount = int(
+            markdown_diagnostics.get("chunkCount", 1) or 1
+        )
         diag.sourceUsed = str(markdown_diagnostics.get("sourceUsed") or "rendered")
         diag.htmlCleanupElapsedMs = int(
             markdown_diagnostics.get("htmlCleanupElapsedMs", 0)
@@ -8788,19 +8930,6 @@ async def run_capped_detail_extraction(
             diag.error = diag.errorMessage = "Detail markdown was empty or too short."
             summary.failed += 1
             summary.detailPagesFailed += 1
-            finalize_task(diag, task_started)
-            continue
-
-        if runtime and runtime.detail_budget_exhausted():
-            diag.status = "skipped"
-            diag.statusDetail = "skipped_runtime_budget"
-            diag.skipReason = "detail runtime budget exhausted after compaction"
-            diag.warnings.append("Skipped model call because detail runtime budget was exhausted after rendering/markdown.")
-            summary.skipped += 1
-            summary.detailPagesSkipped += 1
-            summary.modelCallsSkippedBudget += 1
-            summary.stoppedByRuntimeBudget = True
-            summary.stoppedReason = "Detail extraction runtime budget exhausted after rendering/markdown."
             finalize_task(diag, task_started)
             continue
 
@@ -8856,12 +8985,10 @@ async def run_capped_detail_extraction(
             )
             diag.parseElapsedMs = int(model_timing.get("parseElapsedMs", 0))
             diag.status = "failed"
-            diag.statusDetail = "stopped_runtime_budget"
-            diag.error = diag.errorMessage = "Model extraction stopped because runtime budget was exhausted."
+            diag.statusDetail = "model_timed_out"
+            diag.error = diag.errorMessage = "Detail model extraction operation timed out."
             summary.failed += 1
             summary.detailPagesFailed += 1
-            summary.stoppedByRuntimeBudget = True
-            summary.stoppedReason = "Detail extraction runtime budget exhausted during model extraction."
             finalize_task(diag, task_started)
             continue
         except ValueError as e:
@@ -9084,6 +9211,7 @@ async def run_capped_detail_extraction(
             1 for page in (plan.get("pages") or {}).values()
             if page.get("selected")
         )
+        summary.enrichmentPagesPlanned = summary.uniqueEnrichmentPagesSelected
         summary.enrichmentAvoidedDuplicateFetches = int(
             plan.get("duplicateFetchesAvoided", 0)
         )
@@ -9112,6 +9240,26 @@ async def run_capped_detail_extraction(
         summary.uniqueEnrichmentPagesFromCache = int(execution_stats["pagesFromCache"])
         summary.uniqueEnrichmentPagesFailed = int(execution_stats["pagesFailed"])
         summary.uniqueEnrichmentPagesTimedOut = int(execution_stats["pagesTimedOut"])
+        summary.enrichmentPagesRendered = int(execution_stats["pagesRendered"])
+        summary.enrichmentPagesParsed = int(execution_stats["pagesParsed"])
+        summary.enrichmentPagesSkipped = list(
+            execution_stats.get("skippedPages") or []
+        )
+        if summary.enrichmentPagesPlanned == 0:
+            summary.enrichmentCompletionStatus = "not_applicable"
+        elif (
+            summary.enrichmentPagesParsed
+            == summary.enrichmentPagesPlanned
+        ):
+            summary.enrichmentCompletionStatus = "complete"
+        elif (
+            summary.enrichmentPagesRendered == 0
+            and summary.uniqueEnrichmentPagesFromCache == 0
+            and summary.enrichmentPagesSkipped
+        ):
+            summary.enrichmentCompletionStatus = "skipped"
+        else:
+            summary.enrichmentCompletionStatus = "partial"
         summary.uniqueEnrichmentRulesExtracted = int(execution_stats["rulesExtracted"])
         summary.uniqueEnrichmentRulesMatched = int(match_stats["rulesMatched"])
         summary.uniqueEnrichmentFieldsFilled = int(match_stats["fieldsFilled"])
@@ -9136,6 +9284,11 @@ async def run_capped_detail_extraction(
             for page in (plan.get("pages") or {}).values()
         ]
     else:
+        summary.enrichmentCompletionStatus = (
+            "skipped"
+            if not request.enrich_detail_fields
+            else "not_applicable"
+        )
         records = (
             extracted_catalog_rows
             if extraction_mode == "catalog"
@@ -9167,6 +9320,54 @@ async def run_capped_detail_extraction(
     )
     summary.detailTotalFieldEnrichmentModelElapsedMs = sum(
         task.fieldEnrichmentModelElapsedMs for task in diagnostics
+    )
+    selected_diagnostics = [task for task in diagnostics if task.selected]
+    summary.detailPagesAttempted = sum(
+        1
+        for task in selected_diagnostics
+        if task.status in {"succeeded", "failed", "running"}
+    )
+    summary.detailPagesVisited = summary.detailPagesAttempted
+    summary.attempted = summary.detailPagesAttempted
+    summary.detailPagesSucceeded = sum(
+        1 for task in selected_diagnostics if task.status == "succeeded"
+    )
+    summary.detailPagesFailed = sum(
+        1 for task in selected_diagnostics if task.status == "failed"
+    )
+    summary.extracted = summary.detailPagesSucceeded
+    summary.failed = summary.detailPagesFailed
+    summary.detailPagesSkipped = sum(
+        1 for task in diagnostics if task.status == "skipped"
+    )
+    summary.skipped = summary.detailPagesSkipped
+    skipped_reasons: dict[str, int] = {}
+    for task in diagnostics:
+        if task.status != "skipped":
+            continue
+        reason = task.skipReason or task.statusDetail or "unspecified"
+        skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+    summary.detailSkippedReasons = skipped_reasons
+
+    if summary.detailPagesPlanned <= 0:
+        summary.detailCompletionStatus = "failed"
+    elif summary.detailPagesAttempted < summary.detailPagesPlanned:
+        summary.detailCompletionStatus = "partial"
+    else:
+        summary.detailCompletionStatus = "complete"
+    summary.depthOneReady = bool(
+        summary.detailCompletionStatus == "complete"
+        and (
+            (
+                request.enrich_detail_fields
+                and summary.enrichmentCompletionStatus
+                in {"complete", "not_applicable"}
+            )
+            or (
+                not request.enrich_detail_fields
+                and summary.enrichmentCompletionStatus == "skipped"
+            )
+        )
     )
     return extracted_programmes, extracted_catalog_rows, summary, diagnostics
 
@@ -9252,6 +9453,13 @@ def classify_route_kind(
 
     if is_search_or_listing_url(url_clean):
         return "source_page", "search_page", ["search/listing URL"]
+
+    generic_reject_reason = generic_non_programme_candidate_reason(
+        text_clean,
+        url_clean,
+    )
+    if generic_reject_reason:
+        return "reject", "unknown", [generic_reject_reason]
 
     explicit_detail_reason = explicit_programme_detail_route_reason(text_clean, url_clean)
     if explicit_detail_reason:
@@ -11327,6 +11535,17 @@ async def run_source_discovery(
     if request.source_discovery_depth <= 0:
         return summary, [], [], [], []
 
+    healthy_seed_count = count_healthy_seed_programme_candidates(
+        existing_seed_candidates
+    )
+    if healthy_seed_count >= HEALTHY_SEED_PROGRAMME_CANDIDATE_THRESHOLD:
+        warnings.append(
+            "Source expansion stopped before rendering extra source pages because "
+            f"{healthy_seed_count} strong seed/API programme candidates already "
+            "satisfied the healthy-candidate threshold."
+        )
+        return summary, [], [], [], []
+
     if runtime and runtime.discovery_budget_exhausted():
         warnings.append("Source discovery skipped because discovery runtime budget was exhausted before source-page collection.")
         summary.totalAnalysedSourcePages = 0
@@ -11717,7 +11936,7 @@ def snapshot_choice_with_reason(snapshot: dict, reason: str = "") -> dict:
 def snapshot_text_for_selection(snapshot: dict) -> str:
     if not snapshot:
         return ""
-    return f"{snapshot.get('text', '')}\n{str(snapshot.get('html', ''))[:80_000]}".lower()
+    return f"{snapshot.get('text', '')}\n{str(snapshot.get('html', ''))}".lower()
 
 
 def count_snapshot_terms(snapshot: dict, terms: tuple[str, ...]) -> int:
@@ -13350,20 +13569,22 @@ async def crawl(request: CrawlRequest):
         debug_next_source_candidates: list[CrawlNextSourceCandidate] = []
         debug_support_source_candidates: list[CrawlSupportSourceCandidate] = []
         candidate_quality_summary: Optional[CrawlProgrammeCandidateQualitySummary] = None
-        seed_explicit_programme_candidate_count = sum(
-            1 for c in programme_candidates
-            if (
-                getattr(c, "candidateKind", "") == "programme_detail"
-                and (getattr(c, "sourceUrl", "") or url_str) == url_str
-                and int(getattr(c, "confidence", 0) or 0) >= PROGRAMME_CANDIDATE_MIN_CONFIDENCE
-            )
+        seed_strong_programme_candidate_count = (
+            count_healthy_seed_programme_candidates(programme_candidates)
         )
         should_run_source_discovery = bool(request.discover_sources)
 
-        if request.discover_sources and seed_explicit_programme_candidate_count > 0:
+        if (
+            request.discover_sources
+            and seed_strong_programme_candidate_count
+            >= HEALTHY_SEED_PROGRAMME_CANDIDATE_THRESHOLD
+        ):
             should_run_source_discovery = False
             warnings.append(
-                f"Skipped broad source discovery because {seed_explicit_programme_candidate_count} explicit programme detail candidates were already promoted from the seed page."
+                "Skipped broad source discovery because "
+                f"{seed_strong_programme_candidate_count} strong programme "
+                "candidates were already available from the seed/API capture "
+                f"(healthy threshold={HEALTHY_SEED_PROGRAMME_CANDIDATE_THRESHOLD})."
             )
 
         if request.discover_sources and should_run_source_discovery:
@@ -13533,9 +13754,27 @@ async def crawl(request: CrawlRequest):
                 except Exception as e:
                     warnings.append(f"Source discovery failed/skipped: {str(e)[:160]}")
 
+        full_page_candidate_count = len(programme_candidates)
         programme_candidates, candidate_quality_summary = normalize_final_programme_candidates_for_phase2(
             programme_candidates
         )
+        diagnostics.pageType = root_page_type
+        diagnostics.compactionStrategy = (
+            "full_rendered_dom_anchors_api_and_text_blocks_no_markdown_truncation"
+        )
+        diagnostics.chunkCount = 1
+        diagnostics.candidatesBeforeCompaction = full_page_candidate_count
+        diagnostics.candidatesAfterFullPageDiscovery = len(programme_candidates)
+        diagnostics.candidatesLostToCompaction = 0
+        try:
+            diagnostics.rawMarkdownChars = int(
+                await page.evaluate(
+                    "() => ((document.body && document.body.innerText) || '').length"
+                )
+            )
+        except Exception:
+            diagnostics.rawMarkdownChars = 0
+        diagnostics.compactedMarkdownChars = diagnostics.rawMarkdownChars
         diagnostics.programmeCandidateCount = len(programme_candidates)
         diagnostics.discoveredProgrammeCount = len(programme_candidates)
         diagnostics.debugProgrammeCandidateCount = len(programme_candidates)
@@ -13627,55 +13866,67 @@ async def crawl(request: CrawlRequest):
                     "Detail extraction requested, but no ready programme candidates were available."
                 )
 
-            if runtime.discovery_budget_exhausted() or runtime.should_stop_soft():
-                reason = "Runtime budget nearly exhausted after discovery; skipping Phase 2 detail extraction and returning candidates."
+            (
+                extracted_programmes,
+                extracted_catalog_rows,
+                detail_summary,
+                detail_diagnostics,
+            ) = await run_capped_detail_extraction(
+                context=context,
+                candidates=programme_candidates,
+                request=request,
+                warnings=warnings,
+                runtime=runtime,
+            )
+
+            if detail_summary.detailCompletionStatus == "partial":
                 mark_partial(
                     diagnostics=diagnostics,
                     warnings=warnings,
                     runtime=runtime,
                     stage="detail_extraction",
-                    reason=reason,
+                    reason=(
+                        "Depth-1 detail extraction was partial: "
+                        f"attempted {detail_summary.detailPagesAttempted} of "
+                        f"{detail_summary.detailPagesPlanned} planned pages."
+                    ),
                 )
-                detail_summary = CrawlDetailExtractionSummary(
-                    enabled=True,
-                    depthOneEnabled=True,
-                    extractionMode=extraction_mode,
-                    maxDetailPages=request.max_detail_pages,
-                    detailCandidatesFound=len(programme_candidates),
-                    readyCandidatesAvailable=len(ready_candidates),
-                    detailPagesSelected=0,
-                    detailCandidatesSelected=0,
-                    stoppedByRuntimeBudget=True,
-                    stoppedReason=reason,
-                )
-            else:
-                (
-                    extracted_programmes,
-                    extracted_catalog_rows,
-                    detail_summary,
-                    detail_diagnostics,
-                ) = await run_capped_detail_extraction(
-                    context=context,
-                    candidates=programme_candidates,
-                    request=request,
+            elif (
+                request.enrich_detail_fields
+                and detail_summary.enrichmentPagesPlanned > 0
+                and detail_summary.enrichmentCompletionStatus
+                in {"partial", "skipped"}
+            ):
+                mark_partial(
+                    diagnostics=diagnostics,
                     warnings=warnings,
                     runtime=runtime,
+                    stage="field_enrichment",
+                    reason=(
+                        "Depth-1 enrichment was "
+                        f"{detail_summary.enrichmentCompletionStatus}: parsed "
+                        f"{detail_summary.enrichmentPagesParsed} of "
+                        f"{detail_summary.enrichmentPagesPlanned} planned pages."
+                    ),
                 )
 
-                if detail_summary.stoppedByRuntimeBudget:
-                    mark_partial(
-                        diagnostics=diagnostics,
-                        warnings=warnings,
-                        runtime=runtime,
-                        stage="detail_extraction",
-                        reason=detail_summary.stoppedReason or "Detail extraction stopped due to runtime budget.",
-                    )
-
+            diagnostics.detailPagesPlanned = detail_summary.detailPagesPlanned
             diagnostics.detailPagesSelected = detail_summary.detailPagesSelected
-            diagnostics.detailPagesAttempted = detail_summary.detailPagesVisited
+            diagnostics.detailPagesAttempted = detail_summary.detailPagesAttempted
+            diagnostics.detailPagesSucceeded = detail_summary.detailPagesSucceeded
             diagnostics.detailPagesExtracted = detail_summary.detailPagesSucceeded
             diagnostics.detailPagesSkipped = detail_summary.detailPagesSkipped
             diagnostics.detailPagesFailed = detail_summary.detailPagesFailed
+            diagnostics.detailSkippedReasons = detail_summary.detailSkippedReasons
+            diagnostics.detailCompletionStatus = detail_summary.detailCompletionStatus
+            diagnostics.depthOneReady = detail_summary.depthOneReady
+            diagnostics.enrichmentPagesPlanned = detail_summary.enrichmentPagesPlanned
+            diagnostics.enrichmentPagesRendered = detail_summary.enrichmentPagesRendered
+            diagnostics.enrichmentPagesParsed = detail_summary.enrichmentPagesParsed
+            diagnostics.enrichmentPagesSkipped = detail_summary.enrichmentPagesSkipped
+            diagnostics.enrichmentCompletionStatus = (
+                detail_summary.enrichmentCompletionStatus
+            )
             diagnostics.detailTotalRenderTimeMs = detail_summary.totalDetailRenderTimeMs
             diagnostics.detailTotalMarkdownChars = detail_summary.totalMarkdownChars
             diagnostics.detailTotalTaskElapsedMs = detail_summary.detailTotalTaskElapsedMs
@@ -13863,7 +14114,10 @@ async def crawl(request: CrawlRequest):
         update_runtime_diagnostics(diagnostics, runtime)
 
         if diagnostics.partialResponse:
-            partial_warning = "Partial response returned due to runtime budget. Use lower caps or future background jobs for full extraction."
+            partial_warning = (
+                "Partial response returned: "
+                f"{diagnostics.partialReason or 'planned work was not fully attempted.'}"
+            )
             if partial_warning not in warnings:
                 warnings.append(partial_warning)
 
@@ -13934,7 +14188,7 @@ async def crawl(request: CrawlRequest):
             warnings=warnings,
             modelUsed=OPENROUTER_MODEL,
             source=(
-                "phase-2 crawl partial runtime-safe response"
+                "phase-2 crawl partial response"
                 if diagnostics.partialResponse
                 else "phase-1 depth-1 crawl debug link analysis"
             ),

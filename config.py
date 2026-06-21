@@ -53,7 +53,12 @@ MAX_LINKS               = 1000
 MAX_PROGRAM_LINKS       = 300
 MAX_PROGRAM_CARDS       = 300
 MAX_CAPTURED_RESPONSES  = 20   # max network responses to keep
-MAX_RESPONSE_BODY_CHARS = 80_000
+# Captured listing/search JSON must remain large enough for full candidate
+# discovery. Parsed JSON is retained independently; this bound only protects
+# the raw debug/body copy from unbounded responses.
+MAX_RESPONSE_BODY_CHARS = int(
+    os.getenv("MAX_RESPONSE_BODY_CHARS", "2000000")
+)
 MAX_PAGINATION_PAGES    = 5    # max extra pages to follow during pagination
 
 
@@ -81,6 +86,9 @@ PROGRAMME_CANDIDATE_MAX_DEBUG = 300
 
 SOURCE_PAGE_MIN_SCORE = 20
 SOURCE_PAGE_ANALYSE_MIN_SCORE = 35
+HEALTHY_SEED_PROGRAMME_CANDIDATE_THRESHOLD = int(
+    os.getenv("HEALTHY_SEED_PROGRAMME_CANDIDATE_THRESHOLD", "5")
+)
 
 
 DETAIL_SNAPSHOT_INITIAL_STRONG_SCORE = 180

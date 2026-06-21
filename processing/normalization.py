@@ -75,7 +75,7 @@ def clean_programme_title(title: str) -> tuple[str, str]:
     cleaned = original
     reasons: list[str] = []
 
-    if cleaned.endswith("(") and cleaned.count("(") > cleaned.count(")"):
+    while cleaned.endswith("(") and cleaned.count("(") > cleaned.count(")"):
         cleaned = cleaned[:-1].rstrip()
         reasons.append("dangling trailing parenthesis")
 

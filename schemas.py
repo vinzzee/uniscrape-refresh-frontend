@@ -303,7 +303,7 @@ class CrawlRequest(BaseModel):
         default=10000,
         ge=1000,
         le=60000,
-        description="Maximum proportional shared-enrichment budget assigned to one programme.",
+        description="Legacy compatibility field; enrichment pages are protected by per-operation timeouts rather than a phase skip budget.",
     )
     max_runtime_ms: int = Field(
         default=90000,
@@ -321,19 +321,19 @@ class CrawlRequest(BaseModel):
         default=55000,
         ge=10000,
         le=180000,
-        description="Maximum runtime budget for discovery/source expansion before detail extraction is skipped.",
+        description="Maximum runtime budget for optional discovery/source expansion. It does not skip requested detail extraction.",
     )
     max_detail_runtime_ms: int = Field(
         default=45000,
         ge=5000,
         le=180000,
-        description="Maximum runtime budget for capped Phase 2 detail extraction.",
+        description="Per-operation timeout ceiling for Phase 2 detail/enrichment work; it does not cap the whole phase.",
     )
     max_model_calls_per_request: int = Field(
         default=10,
         ge=0,
         le=25,
-        description="Maximum model calls allowed during one /crawl request.",
+        description="Legacy compatibility field. Planned detail pages are governed by max_detail_pages.",
     )
     return_partial_on_timeout: bool = Field(
         default=True,
@@ -508,6 +508,14 @@ class CrawlSourceDiscoverySummary(BaseModel):
     totalAnalysedSourcePages: int = 0
 class CrawlDiagnostics(BaseModel):
     rootPageType: str = ""
+    pageType: str = ""
+    rawMarkdownChars: int = 0
+    compactedMarkdownChars: int = 0
+    compactionStrategy: str = ""
+    chunkCount: int = 0
+    candidatesBeforeCompaction: int = 0
+    candidatesAfterFullPageDiscovery: int = 0
+    candidatesLostToCompaction: int = 0
     discoveryMode: str = ""
     candidateLinksFound: int = 0
     linksAfterFiltering: int = 0
@@ -553,11 +561,21 @@ class CrawlDiagnostics(BaseModel):
     finalCandidateCount: int = 0
     detailExtractionEnabled: bool = False
     detailReadyCandidatesAvailable: int = 0
+    detailPagesPlanned: int = 0
     detailPagesSelected: int = 0
     detailPagesAttempted: int = 0
+    detailPagesSucceeded: int = 0
     detailPagesExtracted: int = 0
     detailPagesSkipped: int = 0
     detailPagesFailed: int = 0
+    detailSkippedReasons: dict = Field(default_factory=dict)
+    detailCompletionStatus: str = "not_requested"
+    depthOneReady: bool = False
+    enrichmentPagesPlanned: int = 0
+    enrichmentPagesRendered: int = 0
+    enrichmentPagesParsed: int = 0
+    enrichmentPagesSkipped: List[dict] = Field(default_factory=list)
+    enrichmentCompletionStatus: str = "not_applicable"
     detailTotalRenderTimeMs: int = 0
     detailTotalMarkdownChars: int = 0
     detailTotalTaskElapsedMs: int = 0
@@ -684,6 +702,14 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     status: str = ""  # pending | running | succeeded | failed | skipped
     statusDetail: str = ""
     httpStatus: int = 0
+    pageType: str = "programme_detail"
+    rawMarkdownChars: int = 0
+    compactedMarkdownChars: int = 0
+    compactionStrategy: str = ""
+    chunkCount: int = 0
+    candidatesBeforeCompaction: int = 0
+    candidatesAfterFullPageDiscovery: int = 0
+    candidatesLostToCompaction: int = 0
     renderTimeMs: int = 0
     markdownCharsBeforeCompaction: int = 0
     markdownCharsAfterCompaction: int = 0
@@ -766,10 +792,15 @@ class CrawlDetailExtractionSummary(BaseModel):
     extractionMode: str = "audit"
     detailCandidatesFound: int = 0
     detailCandidatesSelected: int = 0
+    detailPagesPlanned: int = 0
+    detailPagesAttempted: int = 0
     detailPagesVisited: int = 0
     detailPagesSucceeded: int = 0
     detailPagesFailed: int = 0
     detailPagesSkipped: int = 0
+    detailSkippedReasons: dict = Field(default_factory=dict)
+    detailCompletionStatus: str = "not_requested"
+    depthOneReady: bool = False
     attempted: int = 0
     extracted: int = 0
     skipped: int = 0
@@ -797,6 +828,11 @@ class CrawlDetailExtractionSummary(BaseModel):
     uniqueEnrichmentPagesFromCache: int = 0
     uniqueEnrichmentPagesFailed: int = 0
     uniqueEnrichmentPagesTimedOut: int = 0
+    enrichmentPagesPlanned: int = 0
+    enrichmentPagesRendered: int = 0
+    enrichmentPagesParsed: int = 0
+    enrichmentPagesSkipped: List[dict] = Field(default_factory=list)
+    enrichmentCompletionStatus: str = "not_applicable"
     uniqueEnrichmentRulesExtracted: int = 0
     uniqueEnrichmentRulesMatched: int = 0
     uniqueEnrichmentFieldsFilled: int = 0
