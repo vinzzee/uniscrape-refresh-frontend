@@ -444,6 +444,15 @@ class CrawlProgrammeCandidate(BaseModel):
     source: str = ""
     sourceUrl: str = ""
     confidence: int = 0
+    discoveryConfidence: int = 0
+    programmeConfidence: int = 0
+    rejectionConfidence: int = 0
+    selectedForDetailExtraction: bool = False
+    finalCandidateEligible: bool = False
+    rejected: bool = False
+    rejectionCategory: str = ""
+    rejectionReason: str = ""
+    skipReason: str = ""
     reasons: List[str] = Field(default_factory=list)
     raw: dict = Field(default_factory=dict)
     candidateKind: str = ""
@@ -579,6 +588,8 @@ class CrawlDiagnostics(BaseModel):
     detailPagesFailed: int = 0
     detailSkippedReasons: dict = Field(default_factory=dict)
     detailCompletionStatus: str = "not_requested"
+    depthOneStatus: str = "not_requested"
+    depthOneStatusReason: str = ""
     depthOneReady: bool = False
     enrichmentPagesPlanned: int = 0
     enrichmentPagesRendered: int = 0
@@ -922,6 +933,31 @@ class CrawlSearchApiReplayDiagnostic(BaseModel):
     recordsScanned: int = 0
     recordsRejected: int = 0
     reason: str = ""
+
+
+class CrawlFrontendDiagnostics(BaseModel):
+    candidateCount: int = 0
+    finalCandidateCount: int = 0
+    detailsPlanned: int = 0
+    detailsAttempted: int = 0
+    detailsSucceeded: int = 0
+    detailsFailed: int = 0
+    detailsSkipped: int = 0
+    shortCoursesRejected: int = 0
+    nonProgrammeRejected: int = 0
+    enrichmentPagesPlanned: int = 0
+    enrichmentPagesParsed: int = 0
+    enrichmentFieldsFilled: int = 0
+    runtimeStoppedExecution: bool = False
+    completionWasAffectedByRuntime: bool = False
+    depthOneStatus: str = "not_requested"
+    depthOneStatusReason: str = ""
+    depthOneReady: bool = False
+    partial: bool = False
+    partialReason: str = ""
+    warnings: List[str] = Field(default_factory=list)
+
+
 class CrawlResponse(BaseModel):
     seedUrl: str = ""
     extractionMode: str = "audit"
@@ -940,6 +976,12 @@ class CrawlResponse(BaseModel):
     debug: bool = True
     partial: bool = False
     partialReason: str = ""
+    depthOneStatus: str = "not_requested"
+    depthOneStatusReason: str = ""
+    depthOneReady: bool = False
+    frontendDiagnostics: CrawlFrontendDiagnostics = Field(
+        default_factory=CrawlFrontendDiagnostics
+    )
 
     # Phase 1 debug outputs
     debugFilteredLinks: List[dict] = Field(default_factory=list)

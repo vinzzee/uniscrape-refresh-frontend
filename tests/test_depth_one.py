@@ -958,6 +958,167 @@ class DepthOneFoundationTests(unittest.TestCase):
             "Other",
         )
 
+    def test_rejected_candidate_has_frontend_safe_confidence_semantics(self):
+        short_course = detail_candidate(
+            "From Beginner to Master: After Effects",
+            "https://example.edu/study/short-courses/"
+            "digital-skills-short-courses/beginner-master-after-effects",
+            confidence=95,
+        )
+        valid_msc = detail_candidate(
+            "MSc Business Analytics and Consultancy",
+            "https://example.edu/courses/msc-business-analytics",
+            confidence=92,
+        )
+        valid_mba = detail_candidate(
+            "MBA Master of Business Administration",
+            "https://example.edu/courses/mba-business-administration",
+            confidence=90,
+        )
+        _selected, tasks = main.build_detail_extraction_tasks(
+            [short_course, valid_msc, valid_mba],
+            max_detail_pages=3,
+            extraction_mode="catalog",
+        )
+        main.apply_candidate_frontend_semantics(
+            [short_course, valid_msc, valid_mba],
+            tasks,
+        )
+
+        self.assertTrue(short_course.rejected)
+        self.assertFalse(short_course.finalCandidateEligible)
+        self.assertFalse(short_course.selectedForDetailExtraction)
+        self.assertEqual(
+            short_course.rejectionCategory,
+            "non_award_short_course",
+        )
+        self.assertTrue(short_course.rejectionReason)
+        self.assertEqual(short_course.discoveryConfidence, 95)
+        self.assertEqual(short_course.programmeConfidence, 0)
+        self.assertEqual(short_course.confidence, 0)
+        self.assertGreaterEqual(short_course.rejectionConfidence, 95)
+
+        for candidate in [valid_msc, valid_mba]:
+            self.assertFalse(candidate.rejected)
+            self.assertTrue(candidate.finalCandidateEligible)
+            self.assertTrue(candidate.selectedForDetailExtraction)
+            self.assertGreater(candidate.programmeConfidence, 0)
+            self.assertEqual(candidate.level or main.normalise_level(candidate.name), "Master's")
+
+    def test_frontend_diagnostics_complete_and_partial_statuses(self):
+        candidates = [
+            detail_candidate(
+                "Architecture BA(Hons)",
+                "https://example.edu/courses/architecture-ba",
+            ),
+            detail_candidate(
+                "Illustration BA(Hons)",
+                "https://example.edu/courses/illustration-ba",
+            ),
+        ]
+        tasks = [
+            main.CrawlDetailExtractionDiagnostic(
+                candidateName=candidate.name,
+                candidateUrl=candidate.url,
+                resolvedUrl=candidate.url,
+                selected=True,
+                status="succeeded",
+            )
+            for candidate in candidates
+        ]
+        main.apply_candidate_frontend_semantics(candidates, tasks)
+        diagnostics = main.CrawlDiagnostics(
+            detailExtractionEnabled=True,
+            detailPagesPlanned=2,
+            detailPagesAttempted=2,
+            detailPagesSucceeded=2,
+            detailPagesFailed=0,
+            detailPagesSkipped=0,
+            detailCompletionStatus="complete",
+            depthOneReady=True,
+        )
+        summary = main.build_frontend_diagnostics(
+            extract_details=True,
+            candidates=candidates,
+            diagnostics=diagnostics,
+            final_output_count=2,
+            warnings=["Fixture warning"],
+        )
+        self.assertEqual(summary.depthOneStatus, "complete")
+        self.assertEqual(summary.detailsAttempted, 2)
+        self.assertEqual(summary.detailsSucceeded, 2)
+        self.assertEqual(summary.detailsFailed, 0)
+        self.assertEqual(summary.finalCandidateCount, 2)
+        self.assertTrue(summary.depthOneReady)
+
+        diagnostics.detailPagesSucceeded = 1
+        diagnostics.detailPagesFailed = 1
+        diagnostics.partialResponse = True
+        diagnostics.partialReason = "1 detail page failed."
+        diagnostics.depthOneReady = False
+        partial_summary = main.build_frontend_diagnostics(
+            extract_details=True,
+            candidates=candidates,
+            diagnostics=diagnostics,
+            final_output_count=1,
+            warnings=[],
+        )
+        self.assertEqual(partial_summary.depthOneStatus, "partial")
+        self.assertTrue(partial_summary.partial)
+        self.assertFalse(partial_summary.depthOneReady)
+
+    def test_frontend_diagnostics_skips_when_no_eligible_candidates(self):
+        short_course = detail_candidate(
+            "From Beginner to Master: Photoshop",
+            "https://example.edu/study/short-courses/beginner-master-photoshop",
+        )
+        main.apply_candidate_frontend_semantics([short_course], [])
+        diagnostics = main.CrawlDiagnostics(
+            detailExtractionEnabled=True,
+            nonAwardShortCourseRejectedCount=1,
+        )
+        summary = main.build_frontend_diagnostics(
+            extract_details=True,
+            candidates=[short_course],
+            diagnostics=diagnostics,
+            final_output_count=0,
+            warnings=[],
+        )
+        self.assertEqual(summary.depthOneStatus, "skipped")
+        self.assertEqual(summary.shortCoursesRejected, 1)
+        self.assertEqual(summary.finalCandidateCount, 0)
+
+    def test_crawl_response_serializes_frontend_depth_one_contract(self):
+        summary = main.CrawlFrontendDiagnostics(
+            candidateCount=3,
+            finalCandidateCount=2,
+            detailsPlanned=2,
+            detailsAttempted=2,
+            detailsSucceeded=2,
+            shortCoursesRejected=1,
+            depthOneStatus="complete",
+            depthOneStatusReason="All planned detail pages produced final records.",
+            depthOneReady=True,
+        )
+        response = main.CrawlResponse(
+            depthOneStatus=summary.depthOneStatus,
+            depthOneStatusReason=summary.depthOneStatusReason,
+            depthOneReady=summary.depthOneReady,
+            frontendDiagnostics=summary,
+        )
+        payload = response.model_dump()
+
+        self.assertEqual(payload["depthOneStatus"], "complete")
+        self.assertTrue(payload["depthOneReady"])
+        self.assertEqual(
+            payload["frontendDiagnostics"]["shortCoursesRejected"],
+            1,
+        )
+        self.assertEqual(
+            payload["frontendDiagnostics"]["detailsSucceeded"],
+            2,
+        )
+
     def test_description_selection_downranks_regulatory_notice_and_cta(self):
         markdown = """
         # Architecture BA(Hons)
@@ -989,6 +1150,9 @@ class DepthOneFoundationTests(unittest.TestCase):
         runtime.started_at -= 10
         diagnostics = main.CrawlDiagnostics(
             detailCompletionStatus="complete",
+            detailPagesPlanned=2,
+            detailPagesAttempted=2,
+            detailPagesSucceeded=2,
             partialResponse=False,
         )
         main.update_runtime_diagnostics(diagnostics, runtime)
@@ -1000,6 +1164,9 @@ class DepthOneFoundationTests(unittest.TestCase):
         diagnostics.partialResponse = True
         diagnostics.partialReason = "Runtime timeout stopped detail extraction."
         diagnostics.stoppedStage = "detail_extraction"
+        diagnostics.detailCompletionStatus = "partial"
+        diagnostics.detailPagesAttempted = 1
+        diagnostics.detailPagesSucceeded = 1
         main.update_runtime_diagnostics(diagnostics, runtime)
         self.assertTrue(diagnostics.runtimeStoppedExecution)
         self.assertTrue(diagnostics.completionWasAffectedByRuntime)

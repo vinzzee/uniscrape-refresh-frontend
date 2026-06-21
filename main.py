@@ -169,6 +169,7 @@ from schemas import (
     CrawlDetailExtractionSummary,
     CrawlApiListingCandidateDiagnostic,
     CrawlSearchApiReplayDiagnostic,
+    CrawlFrontendDiagnostics,
     CrawlResponse,
 )
 
@@ -1193,6 +1194,12 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
         str(diagnostics.partialReason or ""),
         str(diagnostics.stoppedStage or ""),
     ])
+    detail_work_complete = bool(
+        diagnostics.detailCompletionStatus == "complete"
+        and diagnostics.detailPagesPlanned > 0
+        and diagnostics.detailPagesAttempted >= diagnostics.detailPagesPlanned
+        and diagnostics.detailPagesFailed == 0
+    )
     diagnostics.runtimeStoppedExecution = bool(
         diagnostics.partialResponse
         and re.search(
@@ -1200,13 +1207,14 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
             runtime_reason,
             re.IGNORECASE,
         )
+        and not detail_work_complete
     )
     diagnostics.completionWasAffectedByRuntime = (
         diagnostics.runtimeStoppedExecution
     )
     diagnostics.runtimeReachedAfterCompletion = bool(
         diagnostics.runtimeLimitReached
-        and diagnostics.detailCompletionStatus == "complete"
+        and detail_work_complete
         and not diagnostics.runtimeStoppedExecution
     )
     diagnostics.runtimeStopReason = (
@@ -1215,6 +1223,196 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
         else ""
     )
 
+
+def candidate_rejection_category(
+    candidate: CrawlProgrammeCandidate,
+    skip_reason: str,
+) -> str:
+    flags = set(candidate.qualityFlags or [])
+    reason = str(skip_reason or "").lower()
+    if "non_award_short_course" in flags or "non-award short course" in reason:
+        return "non_award_short_course"
+    if "event" in reason or "open-day" in reason or "degree-show" in reason:
+        return "event"
+    if "category" in reason or "listing" in reason or "generic" in reason:
+        return "category_or_listing"
+    if "support" in reason or "enrichment" in reason:
+        return "support_page"
+    if "duplicate" in reason:
+        return "duplicate"
+    if "confidence" in reason:
+        return "low_confidence"
+    if reason:
+        return "non_programme"
+    return ""
+
+
+def apply_candidate_frontend_semantics(
+    candidates: list[CrawlProgrammeCandidate],
+    detail_diagnostics: list[CrawlDetailExtractionDiagnostic],
+    *,
+    allow_non_award_short_courses: bool = False,
+) -> None:
+    tasks_by_url: dict[str, CrawlDetailExtractionDiagnostic] = {}
+    for task in detail_diagnostics or []:
+        task_url = task.resolvedUrl or task.candidateUrl or ""
+        if task_url:
+            tasks_by_url[normalise_crawl_url(task_url)] = task
+
+    for candidate in candidates or []:
+        raw_confidence = int(
+            candidate.discoveryConfidence
+            or candidate.confidence
+            or 0
+        )
+        candidate.discoveryConfidence = raw_confidence
+        eligibility = is_depth_one_eligible(
+            candidate,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        )
+        candidate.finalCandidateEligible = bool(eligibility.eligible)
+        candidate.rejected = not eligibility.eligible
+        candidate.programmeConfidence = (
+            raw_confidence if eligibility.eligible else 0
+        )
+        candidate.rejectionConfidence = (
+            max(80, raw_confidence) if candidate.rejected else 0
+        )
+
+        candidate_url = candidate.resolvedUrl or candidate.url or ""
+        task = (
+            tasks_by_url.get(normalise_crawl_url(candidate_url))
+            if candidate_url
+            else None
+        )
+        candidate.selectedForDetailExtraction = bool(
+            task and task.selected
+        )
+        skip_reason = (
+            task.skipReason
+            if task and task.skipReason
+            else eligibility.skipReason
+        )
+        candidate.skipReason = str(skip_reason or "")
+        if candidate.rejected:
+            candidate.rejectionCategory = candidate_rejection_category(
+                candidate,
+                candidate.skipReason,
+            )
+            candidate.rejectionReason = candidate.skipReason
+            # Preserve the original score explicitly while keeping the legacy
+            # confidence field honest for frontend/debug consumers.
+            candidate.confidence = 0
+        else:
+            candidate.rejectionCategory = ""
+            candidate.rejectionReason = ""
+            candidate.confidence = raw_confidence
+
+
+def derive_depth_one_status(
+    *,
+    extract_details: bool,
+    diagnostics: CrawlDiagnostics,
+    final_output_count: int,
+) -> tuple[str, str]:
+    if not extract_details:
+        return "not_requested", "Depth-1 detail extraction was not requested."
+
+    planned = int(diagnostics.detailPagesPlanned or 0)
+    attempted = int(diagnostics.detailPagesAttempted or 0)
+    succeeded = int(diagnostics.detailPagesSucceeded or 0)
+    failed = int(diagnostics.detailPagesFailed or 0)
+
+    if planned <= 0:
+        if diagnostics.partialResponse and diagnostics.failedStage:
+            return (
+                "failed",
+                diagnostics.partialReason
+                or f"Depth-1 failed during {diagnostics.failedStage}.",
+            )
+        return (
+            "skipped",
+            "No eligible programme detail candidates were available.",
+        )
+    if attempted <= 0:
+        return "failed", "No planned detail pages were attempted."
+    if succeeded <= 0 or final_output_count <= 0:
+        return "failed", "No programme detail page produced a final record."
+    if (
+        attempted < planned
+        or failed > 0
+        or diagnostics.partialResponse
+    ):
+        reasons = []
+        if attempted < planned:
+            reasons.append(f"attempted {attempted} of {planned} planned pages")
+        if failed:
+            reasons.append(f"{failed} detail page(s) failed")
+        if diagnostics.partialReason:
+            reasons.append(diagnostics.partialReason)
+        return "partial", "; ".join(dict.fromkeys(reasons))
+    return "complete", "All planned detail pages produced final records."
+
+
+def build_frontend_diagnostics(
+    *,
+    extract_details: bool,
+    candidates: list[CrawlProgrammeCandidate],
+    diagnostics: CrawlDiagnostics,
+    final_output_count: int,
+    warnings: list[str],
+) -> CrawlFrontendDiagnostics:
+    depth_status, depth_reason = derive_depth_one_status(
+        extract_details=extract_details,
+        diagnostics=diagnostics,
+        final_output_count=final_output_count,
+    )
+    diagnostics.depthOneStatus = depth_status
+    diagnostics.depthOneStatusReason = depth_reason
+    diagnostics.depthOneReady = bool(
+        depth_status == "complete" and diagnostics.depthOneReady
+    )
+
+    rejected = [candidate for candidate in candidates if candidate.rejected]
+    short_rejected = [
+        candidate for candidate in rejected
+        if candidate.rejectionCategory == "non_award_short_course"
+    ]
+    non_programme_rejected = len(rejected) - len(short_rejected)
+    compact_warnings = list(dict.fromkeys(
+        str(warning) for warning in (warnings or []) if warning
+    ))[:20]
+
+    return CrawlFrontendDiagnostics(
+        candidateCount=len(candidates or []),
+        finalCandidateCount=sum(
+            1 for candidate in candidates
+            if candidate.finalCandidateEligible
+        ),
+        detailsPlanned=diagnostics.detailPagesPlanned,
+        detailsAttempted=diagnostics.detailPagesAttempted,
+        detailsSucceeded=diagnostics.detailPagesSucceeded,
+        detailsFailed=diagnostics.detailPagesFailed,
+        detailsSkipped=diagnostics.detailPagesSkipped,
+        shortCoursesRejected=max(
+            diagnostics.nonAwardShortCourseRejectedCount,
+            len(short_rejected),
+        ),
+        nonProgrammeRejected=non_programme_rejected,
+        enrichmentPagesPlanned=diagnostics.enrichmentPagesPlanned,
+        enrichmentPagesParsed=diagnostics.enrichmentPagesParsed,
+        enrichmentFieldsFilled=diagnostics.enrichmentFieldsFilled,
+        runtimeStoppedExecution=diagnostics.runtimeStoppedExecution,
+        completionWasAffectedByRuntime=(
+            diagnostics.completionWasAffectedByRuntime
+        ),
+        depthOneStatus=depth_status,
+        depthOneStatusReason=depth_reason,
+        depthOneReady=diagnostics.depthOneReady,
+        partial=diagnostics.partialResponse,
+        partialReason=diagnostics.partialReason,
+        warnings=compact_warnings,
+    )
 def mark_partial(
     diagnostics: CrawlDiagnostics,
     warnings: list[str],
@@ -1237,6 +1435,7 @@ def build_empty_partial_crawl_response(
     stage: str,
     reason: str,
     model_used: str = "",
+    extract_details: bool = True,
 ) -> CrawlResponse:
     mark_partial(
         diagnostics=diagnostics,
@@ -1253,6 +1452,14 @@ def build_empty_partial_crawl_response(
     if final_warning not in warnings:
         warnings.append(final_warning)
 
+    frontend_diagnostics = build_frontend_diagnostics(
+        extract_details=extract_details,
+        candidates=[],
+        diagnostics=diagnostics,
+        final_output_count=0,
+        warnings=warnings,
+    )
+
     return CrawlResponse(
         seedUrl=seed_url,
         programmes=[],
@@ -1268,6 +1475,10 @@ def build_empty_partial_crawl_response(
         debug=True,
         partial=True,
         partialReason=diagnostics.partialReason,
+        depthOneStatus=frontend_diagnostics.depthOneStatus,
+        depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
+        depthOneReady=frontend_diagnostics.depthOneReady,
+        frontendDiagnostics=frontend_diagnostics,
         debugFilteredLinks=[],
         debugRejectedLinks=[],
         debugSearchForms=[],
@@ -14493,7 +14704,19 @@ async def crawl(request: CrawlRequest):
                 runtime=runtime,
             )
 
-            if detail_summary.detailCompletionStatus == "partial":
+            if detail_summary.detailPagesFailed > 0:
+                mark_partial(
+                    diagnostics=diagnostics,
+                    warnings=warnings,
+                    runtime=runtime,
+                    stage="detail_extraction",
+                    reason=(
+                        f"{detail_summary.detailPagesFailed} of "
+                        f"{detail_summary.detailPagesPlanned} planned detail "
+                        "page(s) failed to produce a final record."
+                    ),
+                )
+            elif detail_summary.detailCompletionStatus == "partial":
                 mark_partial(
                     diagnostics=diagnostics,
                     warnings=warnings,
@@ -14780,6 +15003,13 @@ async def crawl(request: CrawlRequest):
                     f"{detail_summary.failed} detail pages failed or produced no programme record. Check debugDetailExtractions."
                 )
 
+        apply_candidate_frontend_semantics(
+            programme_candidates,
+            detail_diagnostics,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
+        )
         update_runtime_diagnostics(diagnostics, runtime)
 
         if diagnostics.partialResponse:
@@ -14789,6 +15019,21 @@ async def crawl(request: CrawlRequest):
             )
             if partial_warning not in warnings:
                 warnings.append(partial_warning)
+
+        final_output_count = (
+            len(extracted_catalog_rows)
+            if request.extract_details and extraction_mode == "catalog"
+            else len(extracted_programmes)
+            if request.extract_details and extraction_mode == "audit"
+            else 0
+        )
+        frontend_diagnostics = build_frontend_diagnostics(
+            extract_details=bool(request.extract_details),
+            candidates=programme_candidates,
+            diagnostics=diagnostics,
+            final_output_count=final_output_count,
+            warnings=warnings,
+        )
 
         response_rejected_links = rejected_links[:300]
         response_source_page_candidates = debug_source_page_candidates[: request.max_source_links]
@@ -14864,6 +15109,10 @@ async def crawl(request: CrawlRequest):
             debug=True,
             partial=diagnostics.partialResponse,
             partialReason=diagnostics.partialReason,
+            depthOneStatus=frontend_diagnostics.depthOneStatus,
+            depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
+            depthOneReady=frontend_diagnostics.depthOneReady,
+            frontendDiagnostics=frontend_diagnostics,
             debugFilteredLinks=filtered_links,
             debugRejectedLinks=response_rejected_links,
             debugSearchForms=search_forms[:20],
@@ -14903,6 +15152,7 @@ async def crawl(request: CrawlRequest):
                 stage="seed_render",
                 reason="Seed page render timed out; returning partial crawl diagnostics instead of failing.",
                 model_used=OPENROUTER_MODEL,
+                extract_details=bool(request.extract_details),
             )
 
         raise HTTPException(
@@ -14930,6 +15180,7 @@ async def crawl(request: CrawlRequest):
                     f"returned structured diagnostics: {str(e)[:200]}"
                 ),
                 model_used=OPENROUTER_MODEL,
+                extract_details=bool(request.extract_details),
             )
         raise HTTPException(
             status_code=502,
