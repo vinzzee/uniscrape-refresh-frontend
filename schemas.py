@@ -204,6 +204,24 @@ class CatalogCourseRow(BaseModel):
     language: str = ""
     modeOfStudy: str = ""
     ucasEntryRequirements: str = ""
+
+
+class ExtractionResponseMeta(BaseModel):
+    sourceSeedUrl: Optional[str] = None
+    canonicalSeedUrl: Optional[str] = None
+    extractionMode: Optional[str] = None
+    extractDetailsRequested: Optional[bool] = None
+    debugRequested: Optional[bool] = None
+    partial: Optional[bool] = None
+    rowCount: Optional[int] = None
+    catalogRowCount: Optional[int] = None
+    programmeCount: Optional[int] = None
+    candidateCount: Optional[int] = None
+    startedAt: Optional[str] = None
+    completedAt: Optional[str] = None
+    runtimeMs: Optional[int] = None
+
+
 class ExtractResponse(BaseModel):
     programs: List[ExtractedProgram] = Field(default_factory=list)
     programCount: int = 0
@@ -226,6 +244,7 @@ class ExtractResponse(BaseModel):
     debugExtractionMode: dict = Field(default_factory=dict)
     debugCatalogExtraction: dict = Field(default_factory=dict)
     depthOneSummary: Optional[dict] = None
+    responseMeta: Optional[ExtractionResponseMeta] = None
 
 class CrawlRequest(BaseModel):
     url: HttpUrl
@@ -1069,6 +1088,7 @@ class CrawlResponse(BaseModel):
     frontendDiagnostics: CrawlFrontendDiagnostics = Field(
         default_factory=CrawlFrontendDiagnostics
     )
+    responseMeta: Optional[ExtractionResponseMeta] = None
 
     # Phase 1 debug outputs
     debugFilteredLinks: List[dict] = Field(default_factory=list)

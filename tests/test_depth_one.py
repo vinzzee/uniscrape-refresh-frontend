@@ -2,6 +2,8 @@ import sys
 import types
 import unittest
 import inspect
+import time
+from datetime import datetime, timezone
 
 
 def _install_import_stubs():
@@ -137,6 +139,77 @@ def detail_candidate(name, url, confidence=90):
 
 
 class DepthOneFoundationTests(unittest.TestCase):
+    def build_response_meta(
+        self,
+        *,
+        extraction_mode="audit",
+        extract_details=False,
+        partial=False,
+        catalog_rows=None,
+        programmes=None,
+        candidate_count=0,
+    ):
+        return main.build_extraction_response_meta(
+            source_seed_url="https://example.edu/courses/",
+            canonical_seed_url="https://example.edu/courses/",
+            extraction_mode=extraction_mode,
+            extract_details_requested=extract_details,
+            debug_requested=False,
+            partial=partial,
+            catalog_rows=catalog_rows or [],
+            programmes=programmes or [],
+            candidate_count=candidate_count,
+            started_at=datetime.now(timezone.utc),
+            started_monotonic=time.monotonic(),
+        )
+
+    def test_catalog_response_metadata_counts_final_rows(self):
+        rows = [
+            CatalogCourseRow(courseName=f"Course {index}")
+            for index in range(9)
+        ]
+        meta = self.build_response_meta(
+            extraction_mode="catalog",
+            catalog_rows=rows,
+            candidate_count=9,
+        )
+
+        self.assertEqual(meta.extractionMode, "catalog")
+        self.assertEqual(meta.rowCount, 9)
+        self.assertEqual(meta.catalogRowCount, 9)
+        self.assertEqual(meta.programmeCount, 0)
+        self.assertEqual(meta.candidateCount, 9)
+
+    def test_audit_response_metadata_counts_final_programmes(self):
+        programmes = [
+            ExtractedProgram(name=f"Programme {index}")
+            for index in range(3)
+        ]
+        meta = self.build_response_meta(
+            extraction_mode="audit",
+            programmes=programmes,
+        )
+
+        self.assertEqual(meta.extractionMode, "audit")
+        self.assertEqual(meta.rowCount, 3)
+        self.assertEqual(meta.programmeCount, 3)
+        self.assertEqual(meta.catalogRowCount, 0)
+
+    def test_depth_one_response_metadata_records_request(self):
+        meta = self.build_response_meta(extract_details=True)
+
+        self.assertTrue(meta.extractDetailsRequested)
+
+    def test_normal_response_metadata_records_no_depth_one_request(self):
+        meta = self.build_response_meta(extract_details=False)
+
+        self.assertFalse(meta.extractDetailsRequested)
+
+    def test_partial_response_metadata_records_partial_status(self):
+        meta = self.build_response_meta(partial=True)
+
+        self.assertTrue(meta.partial)
+
     def test_canonical_enrichment_url_dedupes_tracking_and_anchors(self):
         variants = [
             canonicalize_enrichment_url("HTTPS://Example.edu/fees"),

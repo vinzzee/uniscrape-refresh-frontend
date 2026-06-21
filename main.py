@@ -152,6 +152,7 @@ from schemas import (
     ApprovalActionRequest,
     ExtractedProgram,
     CatalogCourseRow,
+    ExtractionResponseMeta,
     ExtractResponse,
     CrawlRequest,
     CrawlSearchFormDiagnostic,
@@ -1601,8 +1602,65 @@ def mark_partial(
     if reason and reason not in warnings:
         warnings.append(reason)
 
+
+def build_extraction_response_meta(
+    *,
+    source_seed_url: str,
+    canonical_seed_url: str,
+    extraction_mode: str,
+    extract_details_requested: bool,
+    debug_requested: bool,
+    partial: bool,
+    catalog_rows: Optional[list] = None,
+    programmes: Optional[list] = None,
+    candidate_count: Optional[int] = None,
+    started_at: datetime,
+    started_monotonic: float,
+) -> ExtractionResponseMeta:
+    completed_at = datetime.now(timezone.utc)
+    catalog_row_count = (
+        len(catalog_rows or [])
+        if extraction_mode == "catalog"
+        else 0
+    )
+    programme_count = (
+        len(programmes or [])
+        if extraction_mode == "audit"
+        else 0
+    )
+    row_count = (
+        catalog_row_count
+        if extraction_mode == "catalog"
+        else programme_count
+    )
+    return ExtractionResponseMeta(
+        sourceSeedUrl=source_seed_url,
+        canonicalSeedUrl=canonical_seed_url or source_seed_url,
+        extractionMode=extraction_mode,
+        extractDetailsRequested=bool(extract_details_requested),
+        debugRequested=bool(debug_requested),
+        partial=bool(partial),
+        rowCount=row_count,
+        catalogRowCount=catalog_row_count,
+        programmeCount=programme_count,
+        candidateCount=(
+            max(0, int(candidate_count))
+            if candidate_count is not None
+            else 0
+        ),
+        startedAt=started_at.isoformat(),
+        completedAt=completed_at.isoformat(),
+        runtimeMs=max(
+            0,
+            int((time.monotonic() - started_monotonic) * 1000),
+        ),
+    )
+
+
 def build_empty_partial_crawl_response(
     seed_url: str,
+    canonical_seed_url: str,
+    extraction_mode: str,
     diagnostics: CrawlDiagnostics,
     warnings: list[str],
     runtime: CrawlRuntimeBudget,
@@ -1610,6 +1668,8 @@ def build_empty_partial_crawl_response(
     reason: str,
     model_used: str = "",
     extract_details: bool = True,
+    debug_requested: bool = False,
+    started_at: Optional[datetime] = None,
 ) -> CrawlResponse:
     mark_partial(
         diagnostics=diagnostics,
@@ -1653,6 +1713,19 @@ def build_empty_partial_crawl_response(
         depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
         depthOneReady=frontend_diagnostics.depthOneReady,
         frontendDiagnostics=frontend_diagnostics,
+        responseMeta=build_extraction_response_meta(
+            source_seed_url=seed_url,
+            canonical_seed_url=canonical_seed_url,
+            extraction_mode=extraction_mode,
+            extract_details_requested=extract_details,
+            debug_requested=debug_requested,
+            partial=True,
+            catalog_rows=[],
+            programmes=[],
+            candidate_count=diagnostics.programmeCandidateCount,
+            started_at=started_at or datetime.now(timezone.utc),
+            started_monotonic=runtime.started_at,
+        ),
         debugFilteredLinks=[],
         debugRejectedLinks=[],
         debugSearchForms=[],
@@ -14323,6 +14396,8 @@ async def extract(
     Uses the existing /render logic to acquire page data, then builds extraction
     markdown and calls OpenRouter. Debug controls diagnostics only.
     """
+    response_started_at = datetime.now(timezone.utc)
+    response_started_monotonic = time.monotonic()
     url_str = str(request.url)
     requested_extraction_mode = getattr(request, "extractionMode", "audit")
     extraction_mode = normalize_extraction_mode(requested_extraction_mode)
@@ -14339,6 +14414,11 @@ async def extract(
     render_data = await render(
         RenderRequest(url=request.url),
         authenticated_user=authenticated_user,
+    )
+    canonical_seed_url = (
+        render_data.stats.finalPageUrl
+        if render_data.stats and render_data.stats.finalPageUrl
+        else url_str
     )
     rendered_html = render_data.html or ""
     cleaned_html = (
@@ -14477,6 +14557,19 @@ async def extract(
                     "promptType": "catalog" if extraction_mode == "catalog" else "",
                     "skippedModelCall": True,
                 } if extraction_mode == "catalog" else {},
+                responseMeta=build_extraction_response_meta(
+                    source_seed_url=url_str,
+                    canonical_seed_url=canonical_seed_url,
+                    extraction_mode=extraction_mode,
+                    extract_details_requested=bool(request.extract_details),
+                    debug_requested=bool(request.debug),
+                    partial=False,
+                    catalog_rows=[],
+                    programmes=[],
+                    candidate_count=0,
+                    started_at=response_started_at,
+                    started_monotonic=response_started_monotonic,
+                ),
             )
 
         raise HTTPException(
@@ -14525,6 +14618,7 @@ async def extract(
             )
 
         depth_response: Optional[CrawlResponse] = None
+        depth_one_failed = False
         try:
             depth_response = await crawl(CrawlRequest(
                 url=request.url,
@@ -14546,11 +14640,13 @@ async def extract(
                 use_scoped_enrichment_cache=request.use_scoped_enrichment_cache,
             ), authenticated_user=authenticated_user)
         except HTTPException as exc:
+            depth_one_failed = True
             warnings.append(
                 "Depth-1 discovery/detail processing failed; returning any seed "
                 f"results that succeeded: {str(exc.detail)[:300]}"
             )
         except Exception as exc:
+            depth_one_failed = True
             warnings.append(
                 "Depth-1 discovery/detail processing failed; returning any seed "
                 f"results that succeeded: {str(exc)[:300]}"
@@ -14766,6 +14862,26 @@ async def extract(
                 else {}
             ),
             depthOneSummary=depth_summary,
+            responseMeta=build_extraction_response_meta(
+                source_seed_url=url_str,
+                canonical_seed_url=canonical_seed_url,
+                extraction_mode=extraction_mode,
+                extract_details_requested=True,
+                debug_requested=bool(request.debug),
+                partial=bool(
+                    depth_one_failed
+                    or (depth_response and depth_response.partial)
+                ),
+                catalog_rows=merged_catalog_rows,
+                programmes=merged_programmes,
+                candidate_count=(
+                    depth_response.discoveredProgrammeCount
+                    if depth_response
+                    else 0
+                ),
+                started_at=response_started_at,
+                started_monotonic=response_started_monotonic,
+            ),
         )
 
     model_used = OPENROUTER_MODEL
@@ -14823,6 +14939,19 @@ async def extract(
             debugCatalogExtraction=(
                 catalog_debug if request.debug else {}
             ),
+            responseMeta=build_extraction_response_meta(
+                source_seed_url=url_str,
+                canonical_seed_url=canonical_seed_url,
+                extraction_mode="catalog",
+                extract_details_requested=False,
+                debug_requested=bool(request.debug),
+                partial=False,
+                catalog_rows=catalog_rows,
+                programmes=[],
+                candidate_count=0,
+                started_at=response_started_at,
+                started_monotonic=response_started_monotonic,
+            ),
         )
 
     try:
@@ -14870,6 +14999,19 @@ async def extract(
         debugPipelineFingerprints=debug_pipeline_fingerprints if request.debug else {},
         debugExtractionMode=debug_extraction_mode if request.debug else {},
         debugCatalogExtraction={},
+        responseMeta=build_extraction_response_meta(
+            source_seed_url=url_str,
+            canonical_seed_url=canonical_seed_url,
+            extraction_mode="audit",
+            extract_details_requested=False,
+            debug_requested=bool(request.debug),
+            partial=False,
+            catalog_rows=[],
+            programmes=validated,
+            candidate_count=0,
+            started_at=response_started_at,
+            started_monotonic=response_started_monotonic,
+        ),
     )
 
 
@@ -14888,7 +15030,9 @@ async def crawl(
     Detail pages and model extraction run when extract_details=true.
     Debug only controls the size of diagnostic output.
     """
+    response_started_at = datetime.now(timezone.utc)
     url_str = str(request.url)
+    canonical_seed_url = url_str
     extraction_mode = normalize_extraction_mode(
         getattr(request, "extractionMode", "audit")
     )
@@ -15009,6 +15153,7 @@ async def crawl(
             timeout=NAVIGATION_TIMEOUT_MS,
             wait_until="domcontentloaded",
         )
+        canonical_seed_url = page.url or url_str
 
         try:
             await page.wait_for_load_state(
@@ -16052,6 +16197,19 @@ async def crawl(
             depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
             depthOneReady=frontend_diagnostics.depthOneReady,
             frontendDiagnostics=frontend_diagnostics,
+            responseMeta=build_extraction_response_meta(
+                source_seed_url=url_str,
+                canonical_seed_url=canonical_seed_url,
+                extraction_mode=extraction_mode,
+                extract_details_requested=bool(request.extract_details),
+                debug_requested=bool(request.debug),
+                partial=diagnostics.partialResponse,
+                catalog_rows=extracted_catalog_rows,
+                programmes=extracted_programmes,
+                candidate_count=len(programme_candidates),
+                started_at=response_started_at,
+                started_monotonic=runtime.started_at,
+            ),
             debugFilteredLinks=filtered_links if request.debug else [],
             debugRejectedLinks=(
                 response_rejected_links if request.debug else []
@@ -16107,6 +16265,8 @@ async def crawl(
             diagnostics.failedTaskUrl = url_str
             return build_empty_partial_crawl_response(
                 seed_url=url_str,
+                canonical_seed_url=canonical_seed_url,
+                extraction_mode=extraction_mode,
                 diagnostics=diagnostics,
                 warnings=warnings,
                 runtime=runtime,
@@ -16114,6 +16274,8 @@ async def crawl(
                 reason="Seed page render timed out; returning partial crawl diagnostics instead of failing.",
                 model_used=OPENROUTER_MODEL,
                 extract_details=bool(request.extract_details),
+                debug_requested=bool(request.debug),
+                started_at=response_started_at,
             )
 
         raise HTTPException(
@@ -16132,6 +16294,8 @@ async def crawl(
         if request.return_partial_on_timeout:
             return build_empty_partial_crawl_response(
                 seed_url=url_str,
+                canonical_seed_url=canonical_seed_url,
+                extraction_mode=extraction_mode,
                 diagnostics=diagnostics,
                 warnings=warnings,
                 runtime=runtime,
@@ -16142,6 +16306,8 @@ async def crawl(
                 ),
                 model_used=OPENROUTER_MODEL,
                 extract_details=bool(request.extract_details),
+                debug_requested=bool(request.debug),
+                started_at=response_started_at,
             )
         raise HTTPException(
             status_code=502,
