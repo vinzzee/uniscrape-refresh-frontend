@@ -1482,6 +1482,12 @@ def build_frontend_diagnostics(
         extractDetailsRequested=diagnostics.extractDetailsRequested,
         normalExtractionAttempted=diagnostics.normalExtractionAttempted,
         normalExtractionSucceeded=diagnostics.normalExtractionSucceeded,
+        normalExtractionReturnedRows=(
+            diagnostics.normalExtractionReturnedRows
+        ),
+        candidateFallbackRowsCreated=(
+            diagnostics.candidateFallbackRowsCreated
+        ),
         candidateDiscoveryAttempted=diagnostics.candidateDiscoveryAttempted,
         candidateDiscoveryOnly=diagnostics.candidateDiscoveryOnly,
         detailExtractionAttempted=diagnostics.detailExtractionAttempted,
@@ -8091,6 +8097,15 @@ def merge_audit_programme(
 
 def catalog_row_from_candidate(candidate: CrawlProgrammeCandidate) -> CatalogCourseRow:
     source_url = candidate.resolvedUrl or candidate.url or ""
+    raw = candidate.raw if isinstance(candidate.raw, dict) else {}
+
+    def raw_value(*keys: str) -> str:
+        for key in keys:
+            value = raw.get(key)
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                return str(value).strip()
+        return ""
+
     candidate_level = str(candidate.level or "").strip()
     level_blob = f"{candidate_level} {candidate.name or ''}".lower()
     if re.search(r"\b(foundation|foundation degree|foundation year|fda|fdsc)\b", level_blob):
@@ -8104,8 +8119,30 @@ def catalog_row_from_candidate(candidate: CrawlProgrammeCandidate) -> CatalogCou
         )
     return CatalogCourseRow(
         courseName=candidate.name or "",
+        universityName=raw_value(
+            "universityName",
+            "university",
+            "institutionName",
+            "providerName",
+        ),
         courseUrl=source_url,
         levelOfStudy=normalized_level,
+        duration=raw_value("duration", "courseDuration"),
+        fees=clean_catalog_fee_values(
+            raw_value("fees", "tuitionFees", "tuition")
+        ),
+        location=raw_value("location", "campus", "studyLocation"),
+        language=raw_value(
+            "language",
+            "languageOfInstruction",
+            "language_of_instruction",
+        ),
+        modeOfStudy=raw_value(
+            "modeOfStudy",
+            "studyMode",
+            "mode",
+            "deliveryMode",
+        ),
     )
 
 
@@ -8206,11 +8243,138 @@ def filter_generic_depth_one_records(
 
 
 def audit_programme_from_candidate(candidate: CrawlProgrammeCandidate) -> ExtractedProgram:
+    raw = candidate.raw if isinstance(candidate.raw, dict) else {}
+
+    def raw_value(*keys: str) -> str:
+        for key in keys:
+            value = raw.get(key)
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                return str(value).strip()
+        return ""
+
     return ExtractedProgram(
         name=candidate.name or "",
         url=candidate.resolvedUrl or candidate.url or "",
         level=candidate.level or "",
+        location=raw_value("location", "campus", "studyLocation"),
+        mode=raw_value(
+            "mode",
+            "modeOfStudy",
+            "studyMode",
+            "deliveryMode",
+        ),
+        duration=raw_value("duration", "courseDuration"),
+        language_of_instruction=raw_value(
+            "language_of_instruction",
+            "languageOfInstruction",
+            "language",
+        ),
+        description=raw_value(
+            "description",
+            "summary",
+            "overview",
+            "listingDescription",
+        ),
     )
+
+
+def build_normal_candidate_fallback_rows(
+    *,
+    candidates: list[CrawlProgrammeCandidate],
+    extraction_mode: str,
+    allow_non_award_short_courses: bool = False,
+) -> tuple[list[ExtractedProgram], list[CatalogCourseRow]]:
+    """Convert eligible discovered candidates into final-schema fallback rows."""
+    eligible_candidates = [
+        candidate
+        for candidate in (candidates or [])
+        if is_depth_one_eligible(
+            candidate,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        ).eligible
+    ]
+    if extraction_mode == "catalog":
+        rows = [
+            catalog_row_from_candidate(candidate)
+            for candidate in eligible_candidates
+        ]
+        return [], rows
+    programmes = [
+        audit_programme_from_candidate(candidate)
+        for candidate in eligible_candidates
+    ]
+    return programmes, []
+
+
+def finalize_normal_extraction_rows(
+    *,
+    extract_details: bool,
+    extraction_mode: str,
+    extracted_programmes: list[ExtractedProgram],
+    extracted_catalog_rows: list[CatalogCourseRow],
+    candidates: list[CrawlProgrammeCandidate],
+    diagnostics: CrawlDiagnostics,
+    warnings: list[str],
+    allow_non_award_short_courses: bool = False,
+) -> tuple[list[ExtractedProgram], list[CatalogCourseRow]]:
+    """
+    Preserve normal model rows, or create final-schema rows from candidates.
+
+    Candidate fallback is intentionally limited to Depth-1-off requests.
+    """
+    model_row_count = len(
+        extracted_catalog_rows
+        if extraction_mode == "catalog"
+        else extracted_programmes
+    )
+    diagnostics.normalExtractionReturnedRows = model_row_count
+    diagnostics.candidateFallbackRowsCreated = 0
+    diagnostics.normalExtractionSucceeded = model_row_count > 0
+
+    if extract_details:
+        return extracted_programmes, extracted_catalog_rows
+
+    diagnostics.candidateDiscoveryOnly = False
+    if model_row_count > 0:
+        diagnostics.finalOutputSource = "seed_listing_model_extraction"
+        diagnostics.baseRowsCreated = model_row_count
+        diagnostics.finalRowsReturned = model_row_count
+        diagnostics.rowPreservationStatus = "complete"
+        return extracted_programmes, extracted_catalog_rows
+
+    fallback_programmes, fallback_catalog_rows = (
+        build_normal_candidate_fallback_rows(
+            candidates=candidates,
+            extraction_mode=extraction_mode,
+            allow_non_award_short_courses=allow_non_award_short_courses,
+        )
+    )
+    fallback_count = len(
+        fallback_catalog_rows
+        if extraction_mode == "catalog"
+        else fallback_programmes
+    )
+    diagnostics.candidateFallbackRowsCreated = fallback_count
+    diagnostics.baseRowsCreated = fallback_count
+    diagnostics.finalRowsReturned = fallback_count
+
+    if fallback_count > 0:
+        diagnostics.finalOutputSource = "candidate_fallback_rows"
+        diagnostics.rowPreservationStatus = "complete"
+        warnings.append(
+            "Normal listing extraction returned no rows, so UniScrape "
+            "created fallback rows from discovered programme links."
+        )
+        return fallback_programmes, fallback_catalog_rows
+
+    if diagnostics.finalOutputSource != "seed_listing_model_extraction_failed":
+        diagnostics.finalOutputSource = "seed_listing_model_extraction_empty"
+    diagnostics.rowPreservationStatus = "not_requested"
+    warnings.append(
+        "Normal listing extraction returned no rows and no eligible "
+        "programme candidates were available for fallback rows."
+    )
+    return extracted_programmes, extracted_catalog_rows
 
 
 def merge_catalog_row(
@@ -15704,6 +15868,22 @@ async def crawl(
                 "row(s) before Depth-1 enrichment."
             )
 
+        (
+            extracted_programmes,
+            extracted_catalog_rows,
+        ) = finalize_normal_extraction_rows(
+            extract_details=bool(request.extract_details),
+            extraction_mode=extraction_mode,
+            extracted_programmes=extracted_programmes,
+            extracted_catalog_rows=extracted_catalog_rows,
+            candidates=programme_candidates,
+            diagnostics=diagnostics,
+            warnings=warnings,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
+        )
+
         if request.extract_details:
             diagnostics.detailExtractionEnabled = True
             diagnostics.detailExtractionAttempted = True
@@ -16188,6 +16368,8 @@ async def crawl(
                 if diagnostics.partialResponse
                 else "depth-1 crawl and detail extraction"
                 if request.extract_details
+                else "seed/listing candidate fallback"
+                if diagnostics.finalOutputSource == "candidate_fallback_rows"
                 else "seed/listing model extraction"
             ),
             debug=request.debug,

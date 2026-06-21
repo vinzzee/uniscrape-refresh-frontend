@@ -1295,6 +1295,8 @@ class DepthOneFoundationTests(unittest.TestCase):
             extractDetailsRequested=False,
             normalExtractionAttempted=True,
             normalExtractionSucceeded=True,
+            normalExtractionReturnedRows=2,
+            candidateFallbackRowsCreated=0,
             candidateDiscoveryAttempted=True,
             candidateDiscoveryOnly=False,
             detailExtractionAttempted=False,
@@ -1311,6 +1313,8 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(summary.depthOneStatus, "not_requested")
         self.assertTrue(summary.normalExtractionAttempted)
         self.assertTrue(summary.normalExtractionSucceeded)
+        self.assertEqual(summary.normalExtractionReturnedRows, 2)
+        self.assertEqual(summary.candidateFallbackRowsCreated, 0)
         self.assertFalse(summary.detailExtractionAttempted)
         self.assertFalse(summary.candidateDiscoveryOnly)
         self.assertEqual(
@@ -1738,6 +1742,230 @@ class DepthOneFoundationTests(unittest.TestCase):
 
 
 class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    def test_normal_rows_take_precedence_over_candidate_fallback(self):
+        model_rows = [
+            CatalogCourseRow(
+                courseName="Illustration BA(Hons)",
+                courseUrl="https://www.falmouth.ac.uk/study/undergraduate/illustration",
+            )
+        ]
+        diagnostics = main.CrawlDiagnostics(
+            normalExtractionAttempted=True,
+        )
+        warnings = []
+
+        programmes, rows = main.finalize_normal_extraction_rows(
+            extract_details=False,
+            extraction_mode="catalog",
+            extracted_programmes=[],
+            extracted_catalog_rows=model_rows,
+            candidates=[
+                detail_candidate(
+                    "Graphic Design BA(Hons)",
+                    "https://www.falmouth.ac.uk/study/undergraduate/graphic-design",
+                )
+            ],
+            diagnostics=diagnostics,
+            warnings=warnings,
+        )
+
+        self.assertEqual(programmes, [])
+        self.assertEqual(rows, model_rows)
+        self.assertEqual(diagnostics.normalExtractionReturnedRows, 1)
+        self.assertEqual(diagnostics.candidateFallbackRowsCreated, 0)
+        self.assertEqual(
+            diagnostics.finalOutputSource,
+            "seed_listing_model_extraction",
+        )
+
+    def test_falmouth_like_catalog_candidates_create_fallback_rows(self):
+        candidates = [
+            CrawlProgrammeCandidate(
+                name="Illustration BA(Hons)",
+                url=(
+                    "https://www.falmouth.ac.uk/study/undergraduate/"
+                    "illustration"
+                ),
+                level="Bachelors",
+                confidence=90,
+                candidateKind="programme_detail",
+                routeKind="course_detail",
+                raw={
+                    "universityName": "Falmouth University",
+                    "duration": "3 years",
+                    "location": "Falmouth",
+                    "modeOfStudy": "Full-time",
+                },
+            ),
+            detail_candidate(
+                "Graphic Design BA(Hons)",
+                "https://www.falmouth.ac.uk/study/undergraduate/graphic-design",
+            ),
+            detail_candidate(
+                "Photography BA(Hons)",
+                "https://www.falmouth.ac.uk/study/undergraduate/photography",
+            ),
+        ]
+        diagnostics = main.CrawlDiagnostics(
+            normalExtractionAttempted=True,
+            candidateDiscoveryAttempted=True,
+        )
+        warnings = []
+
+        programmes, rows = main.finalize_normal_extraction_rows(
+            extract_details=False,
+            extraction_mode="catalog",
+            extracted_programmes=[],
+            extracted_catalog_rows=[],
+            candidates=candidates,
+            diagnostics=diagnostics,
+            warnings=warnings,
+        )
+
+        self.assertEqual(programmes, [])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0].courseName, "Illustration BA(Hons)")
+        self.assertEqual(
+            rows[0].courseUrl,
+            "https://www.falmouth.ac.uk/study/undergraduate/illustration",
+        )
+        self.assertEqual(rows[0].universityName, "Falmouth University")
+        self.assertEqual(rows[0].duration, "3 years")
+        self.assertEqual(diagnostics.normalExtractionReturnedRows, 0)
+        self.assertEqual(diagnostics.candidateFallbackRowsCreated, 3)
+        self.assertEqual(
+            diagnostics.finalOutputSource,
+            "candidate_fallback_rows",
+        )
+        self.assertFalse(diagnostics.candidateDiscoveryOnly)
+        self.assertIn(
+            "created fallback rows from discovered programme links",
+            warnings[-1],
+        )
+        summary = main.build_frontend_diagnostics(
+            extract_details=False,
+            candidates=candidates,
+            diagnostics=diagnostics,
+            final_output_count=len(rows),
+            warnings=warnings,
+        )
+        self.assertEqual(summary.depthOneStatus, "not_requested")
+        self.assertEqual(summary.normalExtractionReturnedRows, 0)
+        self.assertEqual(summary.candidateFallbackRowsCreated, 3)
+        self.assertEqual(
+            summary.finalOutputSource,
+            "candidate_fallback_rows",
+        )
+        payload = CrawlResponse(
+            extractionMode="catalog",
+            catalogRows=rows,
+            catalogRowCount=len(rows),
+            frontendDiagnostics=summary,
+        ).model_dump()
+        self.assertEqual(len(payload["catalogRows"]), 3)
+
+    def test_empty_normal_extraction_without_candidates_stays_empty(self):
+        diagnostics = main.CrawlDiagnostics(
+            normalExtractionAttempted=True,
+            candidateDiscoveryAttempted=True,
+        )
+        warnings = []
+
+        programmes, rows = main.finalize_normal_extraction_rows(
+            extract_details=False,
+            extraction_mode="catalog",
+            extracted_programmes=[],
+            extracted_catalog_rows=[],
+            candidates=[],
+            diagnostics=diagnostics,
+            warnings=warnings,
+        )
+
+        self.assertEqual(programmes, [])
+        self.assertEqual(rows, [])
+        self.assertEqual(diagnostics.candidateFallbackRowsCreated, 0)
+        self.assertEqual(
+            diagnostics.finalOutputSource,
+            "seed_listing_model_extraction_empty",
+        )
+        self.assertIn("no eligible programme candidates", warnings[-1])
+
+    def test_depth_one_on_does_not_create_normal_candidate_fallback(self):
+        diagnostics = main.CrawlDiagnostics(
+            normalExtractionAttempted=True,
+            finalOutputSource="seed_listing_plus_depth_one",
+        )
+        warnings = []
+
+        programmes, rows = main.finalize_normal_extraction_rows(
+            extract_details=True,
+            extraction_mode="catalog",
+            extracted_programmes=[],
+            extracted_catalog_rows=[],
+            candidates=[
+                detail_candidate(
+                    "Illustration BA(Hons)",
+                    "https://www.falmouth.ac.uk/study/undergraduate/illustration",
+                )
+            ],
+            diagnostics=diagnostics,
+            warnings=warnings,
+        )
+
+        self.assertEqual(programmes, [])
+        self.assertEqual(rows, [])
+        self.assertEqual(diagnostics.candidateFallbackRowsCreated, 0)
+        self.assertEqual(
+            diagnostics.finalOutputSource,
+            "seed_listing_plus_depth_one",
+        )
+        self.assertEqual(warnings, [])
+
+    def test_audit_candidates_create_programme_fallback_rows(self):
+        candidate = CrawlProgrammeCandidate(
+            name="Marine Biology BSc(Hons)",
+            url="https://example.edu/courses/marine-biology",
+            level="Bachelors",
+            confidence=90,
+            candidateKind="programme_detail",
+            routeKind="course_detail",
+            raw={
+                "duration": "3 years",
+                "mode": "Full-time",
+                "description": "Study marine ecosystems through fieldwork.",
+            },
+        )
+        diagnostics = main.CrawlDiagnostics(
+            normalExtractionAttempted=True,
+        )
+
+        programmes, rows = main.finalize_normal_extraction_rows(
+            extract_details=False,
+            extraction_mode="audit",
+            extracted_programmes=[],
+            extracted_catalog_rows=[],
+            candidates=[candidate],
+            diagnostics=diagnostics,
+            warnings=[],
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(len(programmes), 1)
+        self.assertEqual(programmes[0].name, "Marine Biology BSc(Hons)")
+        self.assertEqual(
+            programmes[0].url,
+            "https://example.edu/courses/marine-biology",
+        )
+        self.assertEqual(programmes[0].duration, "3 years")
+        self.assertEqual(programmes[0].mode, "Full-time")
+        self.assertIn("marine ecosystems", programmes[0].description)
+        payload = CrawlResponse(
+            extractionMode="audit",
+            programmes=programmes,
+            programmeCount=len(programmes),
+        ).model_dump()
+        self.assertEqual(len(payload["programmes"]), 1)
+
     async def test_normal_seed_extraction_runs_model_without_detail_visits(self):
         class FakeBody:
             async def inner_text(self, timeout=0):

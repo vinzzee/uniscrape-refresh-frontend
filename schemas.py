@@ -555,6 +555,8 @@ class CrawlDiagnostics(BaseModel):
     extractDetailsRequested: bool = False
     normalExtractionAttempted: bool = False
     normalExtractionSucceeded: bool = False
+    normalExtractionReturnedRows: int = 0
+    candidateFallbackRowsCreated: int = 0
     candidateDiscoveryAttempted: bool = False
     candidateDiscoveryOnly: bool = False
     detailExtractionAttempted: bool = False
@@ -1018,6 +1020,8 @@ class CrawlFrontendDiagnostics(BaseModel):
     extractDetailsRequested: bool = False
     normalExtractionAttempted: bool = False
     normalExtractionSucceeded: bool = False
+    normalExtractionReturnedRows: int = 0
+    candidateFallbackRowsCreated: int = 0
     candidateDiscoveryAttempted: bool = False
     candidateDiscoveryOnly: bool = False
     detailExtractionAttempted: bool = False
