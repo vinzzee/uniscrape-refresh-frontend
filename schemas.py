@@ -533,6 +533,13 @@ class CrawlSourceDiscoverySummary(BaseModel):
     secondWaveBestCandidateCount: int = 0
     totalAnalysedSourcePages: int = 0
 class CrawlDiagnostics(BaseModel):
+    extractDetailsRequested: bool = False
+    normalExtractionAttempted: bool = False
+    normalExtractionSucceeded: bool = False
+    candidateDiscoveryAttempted: bool = False
+    candidateDiscoveryOnly: bool = False
+    detailExtractionAttempted: bool = False
+    finalOutputSource: str = ""
     rootPageType: str = ""
     pageType: str = ""
     rawMarkdownChars: int = 0
@@ -953,6 +960,13 @@ class CrawlSearchApiReplayDiagnostic(BaseModel):
 
 
 class CrawlFrontendDiagnostics(BaseModel):
+    extractDetailsRequested: bool = False
+    normalExtractionAttempted: bool = False
+    normalExtractionSucceeded: bool = False
+    candidateDiscoveryAttempted: bool = False
+    candidateDiscoveryOnly: bool = False
+    detailExtractionAttempted: bool = False
+    finalOutputSource: str = ""
     candidateCount: int = 0
     finalCandidateCount: int = 0
     detailRunMode: str = "uncapped"

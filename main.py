@@ -1414,6 +1414,13 @@ def build_frontend_diagnostics(
     ))[:20]
 
     return CrawlFrontendDiagnostics(
+        extractDetailsRequested=diagnostics.extractDetailsRequested,
+        normalExtractionAttempted=diagnostics.normalExtractionAttempted,
+        normalExtractionSucceeded=diagnostics.normalExtractionSucceeded,
+        candidateDiscoveryAttempted=diagnostics.candidateDiscoveryAttempted,
+        candidateDiscoveryOnly=diagnostics.candidateDiscoveryOnly,
+        detailExtractionAttempted=diagnostics.detailExtractionAttempted,
+        finalOutputSource=diagnostics.finalOutputSource,
         candidateCount=len(candidates or []),
         finalCandidateCount=sum(
             1 for candidate in candidates
@@ -12730,6 +12737,136 @@ async def detect_seed_page_type_from_rendered_page(
         return "unknown"
 
 
+async def build_crawl_seed_extraction_markdown(
+    *,
+    page,
+    seed_url: str,
+    page_type: str,
+    filtered_links: list[dict],
+    api_diagnostics: list[CrawlApiDiagnostic],
+) -> tuple[str, dict]:
+    """Build the normal seed/listing extraction input from the crawl render."""
+    html_text = await page.content()
+    try:
+        body_text = await page.locator("body").inner_text(timeout=5000)
+    except Exception:
+        body_text = ""
+
+    program_links = [
+        RenderLink(
+            text=str(link.get("text") or ""),
+            href=str(link.get("href") or ""),
+            title=str(link.get("title") or ""),
+        )
+        for link in (filtered_links or [])[:300]
+        if link.get("text") or link.get("href")
+    ]
+    captured_apis = [
+        CapturedApiResponse(
+            endpointUrl=api.url,
+            contentType=api.contentType,
+            score=api.score,
+            bodyPreview=api.bodyPreview,
+            programCount=api.programCount,
+            hasStrongSignal=api.hasStrongSignal,
+        )
+        for api in (api_diagnostics or [])[:20]
+    ]
+    render_response = RenderResponse(
+        url=seed_url,
+        html=html_text,
+        text=body_text,
+        links=[],
+        programLinks=program_links,
+        programCards=[],
+        capturedApis=captured_apis,
+        stats=RenderStats(
+            htmlLength=len(html_text),
+            textLength=len(body_text),
+            linkCount=len(program_links),
+            programLinkCount=len(program_links),
+            programCardCount=0,
+            capturedApiCount=len(captured_apis),
+            capturedProgramCount=sum(
+                int(api.programCount or 0) for api in captured_apis
+            ),
+            paginationPagesFound=0,
+            renderTimeMs=0,
+        ),
+        warnings=[],
+        source="playwright crawl seed",
+    )
+
+    markdown = build_extraction_markdown(render_response, seed_url)
+    preparser_ran = False
+    if page_type == "detail":
+        markdown = strip_detail_page_listing_context(markdown)
+    elif page_type == "listing":
+        markdown = preparse_program_blocks(markdown)
+        preparser_ran = True
+
+    if page_type == "detail":
+        markdown, compaction = compact_detail_markdown_for_extraction(
+            markdown,
+            max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
+            preserve_description=True,
+        )
+    else:
+        markdown, compaction = compact_markdown_for_extraction(
+            markdown,
+            max_chars=MAX_EXTRACTION_MARKDOWN_CHARS,
+        )
+
+    return markdown, {
+        "pageType": page_type,
+        "preparserRan": preparser_ran,
+        "markdownChars": len(markdown or ""),
+        "compaction": compaction,
+    }
+
+
+async def run_normal_seed_extraction_from_crawl_page(
+    *,
+    page,
+    seed_url: str,
+    page_type: str,
+    extraction_mode: str,
+    filtered_links: list[dict],
+    api_diagnostics: list[CrawlApiDiagnostic],
+) -> tuple[
+    list[ExtractedProgram],
+    list[CatalogCourseRow],
+    str,
+    list[str],
+    dict,
+]:
+    """Run the original seed/listing model extraction without detail visits."""
+    markdown, extraction_debug = await build_crawl_seed_extraction_markdown(
+        page=page,
+        seed_url=seed_url,
+        page_type=page_type,
+        filtered_links=filtered_links,
+        api_diagnostics=api_diagnostics,
+    )
+    if extraction_mode == "catalog":
+        rows, model_used, catalog_debug = await run_catalog_model_extraction(
+            markdown=markdown,
+            source_url=seed_url,
+            page_type=page_type,
+        )
+        extraction_debug["catalog"] = catalog_debug
+        return [], rows, model_used, [], extraction_debug
+
+    programmes, model_used, model_warnings = (
+        await run_programme_model_extraction(
+            markdown=markdown,
+            source_url=seed_url,
+            page_type=page_type,
+        )
+    )
+    return programmes, [], model_used, model_warnings, extraction_debug
+
+
 def clean_card_text(text: str) -> str:
     if not text:
         return ""
@@ -14097,16 +14234,24 @@ async def extract(
             warnings=warnings,
             modelUsed=model_used or OPENROUTER_MODEL,
             source="playwright + openrouter catalog",
-            debug=False,
+            debug=request.debug,
             pageType=page_type,
             preparserRan=preparser_ran,
             markdownCharsBeforePreparser=markdown_chars_before,
             markdownCharsAfterPreparser=markdown_chars_after,
             markdownCharsAfterCompaction=markdown_chars_after_compaction,
-            debugMarkdownCompaction={},
-            debugPipelineFingerprints={},
-            debugExtractionMode={},
-            debugCatalogExtraction={},
+            debugMarkdownCompaction=(
+                markdown_compaction_diagnostics if request.debug else {}
+            ),
+            debugPipelineFingerprints=(
+                debug_pipeline_fingerprints if request.debug else {}
+            ),
+            debugExtractionMode=(
+                debug_extraction_mode if request.debug else {}
+            ),
+            debugCatalogExtraction=(
+                catalog_debug if request.debug else {}
+            ),
         )
 
     try:
@@ -14144,7 +14289,7 @@ async def extract(
         warnings=warnings,
         modelUsed=model_used or OPENROUTER_MODEL,
         source="playwright + openrouter",
-        debug=False,
+        debug=request.debug,
         pageType=page_type,
         preparserRan=preparser_ran,
         markdownCharsBeforePreparser=markdown_chars_before,
@@ -14185,6 +14330,8 @@ async def crawl(
     )
     warnings: list[str] = []
     diagnostics = CrawlDiagnostics()
+    diagnostics.extractDetailsRequested = bool(request.extract_details)
+    diagnostics.candidateDiscoveryOnly = False
     diagnostics.searchApiReplayEnabled = bool(getattr(request, "replay_search_apis", True))
 
     if _browser is None:
@@ -14336,6 +14483,7 @@ async def crawl(
             text_blocks=programme_text_blocks,
             seed_url=url_str,
         )
+        diagnostics.candidateDiscoveryAttempted = True
 
         seed_api_listing_candidates: list[CrawlProgrammeCandidate] = []
         seed_embedded_state_candidates: list[CrawlProgrammeCandidate] = []
@@ -14727,9 +14875,59 @@ async def crawl(
         detail_diagnostics: list[CrawlDetailExtractionDiagnostic] = []
         extracted_programmes: list[ExtractedProgram] = []
         extracted_catalog_rows: list[CatalogCourseRow] = []
+        model_used = OPENROUTER_MODEL
+
+        if not request.extract_details:
+            diagnostics.normalExtractionAttempted = True
+            diagnostics.detailExtractionAttempted = False
+            diagnostics.finalOutputSource = "seed_listing_model_extraction"
+            try:
+                (
+                    extracted_programmes,
+                    extracted_catalog_rows,
+                    model_used,
+                    model_warnings,
+                    seed_extraction_debug,
+                ) = await run_normal_seed_extraction_from_crawl_page(
+                    page=page,
+                    seed_url=url_str,
+                    page_type=root_page_type,
+                    extraction_mode=extraction_mode,
+                    filtered_links=filtered_links,
+                    api_diagnostics=api_diagnostics,
+                )
+                diagnostics.rawMarkdownChars = max(
+                    diagnostics.rawMarkdownChars,
+                    int(seed_extraction_debug.get("markdownChars", 0)),
+                )
+                warnings.extend(model_warnings or [])
+                if request.debug:
+                    warnings.extend(
+                        (
+                            seed_extraction_debug.get("catalog") or {}
+                        ).get("parserWarnings") or []
+                    )
+                diagnostics.normalExtractionSucceeded = bool(
+                    extracted_catalog_rows
+                    if extraction_mode == "catalog"
+                    else extracted_programmes
+                )
+            except Exception as exc:
+                diagnostics.normalExtractionSucceeded = False
+                diagnostics.finalOutputSource = (
+                    "seed_listing_model_extraction_failed"
+                )
+                warnings.append(
+                    "Normal seed/listing extraction returned no final rows: "
+                    f"{str(exc)[:300]}"
+                )
 
         if request.extract_details:
             diagnostics.detailExtractionEnabled = True
+            diagnostics.detailExtractionAttempted = True
+            diagnostics.normalExtractionAttempted = False
+            diagnostics.normalExtractionSucceeded = False
+            diagnostics.finalOutputSource = "depth_one_detail_extraction"
 
             ready_candidates = [
                 c for c in programme_candidates
@@ -15033,7 +15231,9 @@ async def crawl(
                 "Future phases may need sitemap discovery, search-form submission, or deeper source expansion."
             )
 
-        if candidate_quality_summary:
+        if candidate_quality_summary and (
+            request.debug or request.extract_details
+        ):
             if candidate_quality_summary.readyForPhase2 > 0:
                 warnings.append(
                     f"{candidate_quality_summary.readyForPhase2} programme candidates look ready for Phase 2 detail-page processing."
@@ -15099,9 +15299,9 @@ async def crawl(
 
         final_output_count = (
             len(extracted_catalog_rows)
-            if request.extract_details and extraction_mode == "catalog"
+            if extraction_mode == "catalog"
             else len(extracted_programmes)
-            if request.extract_details and extraction_mode == "audit"
+            if extraction_mode == "audit"
             else 0
         )
         frontend_diagnostics = build_frontend_diagnostics(
@@ -15147,32 +15347,30 @@ async def crawl(
                 debug_search_api_replay=response_search_api_replay,
             )
 
-        depth_one_response_fields = {}
-        if request.extract_details:
-            depth_one_response_fields = {
-                "extractionMode": extraction_mode,
-                "catalogRows": (
-                    extracted_catalog_rows
-                    if extraction_mode == "catalog"
-                    else []
-                ),
-                "catalogRowCount": (
-                    len(extracted_catalog_rows)
-                    if extraction_mode == "catalog"
-                    else 0
-                ),
-            }
+        extraction_response_fields = {
+            "extractionMode": extraction_mode,
+            "catalogRows": (
+                extracted_catalog_rows
+                if extraction_mode == "catalog"
+                else []
+            ),
+            "catalogRowCount": (
+                len(extracted_catalog_rows)
+                if extraction_mode == "catalog"
+                else 0
+            ),
+        }
 
         return CrawlResponse(
             seedUrl=url_str,
             programmes=(
                 extracted_programmes
-                if request.extract_details and extraction_mode == "audit"
+                if extraction_mode == "audit"
                 else []
             ),
             programmeCount=(
                 len(extracted_programmes)
-                if request.extract_details and extraction_mode == "audit"
+                if extraction_mode == "audit"
                 else 0
             ),
             programmeCandidates=response_programme_candidates,
@@ -15181,13 +15379,13 @@ async def crawl(
             phase1CandidateCount=len(programme_candidates),
             diagnostics=diagnostics,
             warnings=warnings,
-            modelUsed=OPENROUTER_MODEL,
+            modelUsed=model_used,
             source=(
                 "depth-1 partial response"
                 if diagnostics.partialResponse
                 else "depth-1 crawl and detail extraction"
                 if request.extract_details
-                else "depth-1 candidate discovery"
+                else "seed/listing model extraction"
             ),
             debug=request.debug,
             partial=diagnostics.partialResponse,
@@ -15236,7 +15434,7 @@ async def crawl(
             debugSupportSourceCandidates=(
                 response_support_source_candidates if request.debug else []
             ),
-            **depth_one_response_fields,
+            **extraction_response_fields,
         )
 
     except PlaywrightTimeoutError:

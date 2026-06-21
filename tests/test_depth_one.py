@@ -1160,6 +1160,34 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(summary.shortCoursesRejected, 1)
         self.assertEqual(summary.finalCandidateCount, 0)
 
+    def test_frontend_diagnostics_depth_one_off_reports_normal_extraction(self):
+        diagnostics = main.CrawlDiagnostics(
+            extractDetailsRequested=False,
+            normalExtractionAttempted=True,
+            normalExtractionSucceeded=True,
+            candidateDiscoveryAttempted=True,
+            candidateDiscoveryOnly=False,
+            detailExtractionAttempted=False,
+            finalOutputSource="seed_listing_model_extraction",
+        )
+        summary = main.build_frontend_diagnostics(
+            extract_details=False,
+            candidates=[],
+            diagnostics=diagnostics,
+            final_output_count=2,
+            warnings=[],
+        )
+
+        self.assertEqual(summary.depthOneStatus, "not_requested")
+        self.assertTrue(summary.normalExtractionAttempted)
+        self.assertTrue(summary.normalExtractionSucceeded)
+        self.assertFalse(summary.detailExtractionAttempted)
+        self.assertFalse(summary.candidateDiscoveryOnly)
+        self.assertEqual(
+            summary.finalOutputSource,
+            "seed_listing_model_extraction",
+        )
+
     def test_crawl_response_serializes_frontend_depth_one_contract(self):
         summary = main.CrawlFrontendDiagnostics(
             candidateCount=3,
@@ -1555,6 +1583,108 @@ class DepthOneFoundationTests(unittest.TestCase):
 
 
 class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_normal_seed_extraction_runs_model_without_detail_visits(self):
+        class FakeBody:
+            async def inner_text(self, timeout=0):
+                return (
+                    "Computer Science BSc\nBusiness Management BA\n"
+                    "Duration 3 years"
+                )
+
+        class FakePage:
+            async def content(self):
+                return (
+                    "<main><h1>Courses</h1>"
+                    "<article>Computer Science BSc</article>"
+                    "<article>Business Management BA</article></main>"
+                )
+
+            def locator(self, _selector):
+                return FakeBody()
+
+        original_model = main.run_programme_model_extraction
+        calls = {"normal_model": 0}
+
+        async def fake_model(markdown, source_url, page_type="unknown", **_kwargs):
+            calls["normal_model"] += 1
+            self.assertIn("Computer Science BSc", markdown)
+            self.assertEqual(page_type, "listing")
+            return [
+                ExtractedProgram(
+                    name="Computer Science BSc",
+                    url="https://example.edu/courses/computer-science",
+                )
+            ], "fixture-model", []
+
+        main.run_programme_model_extraction = fake_model
+        try:
+            programmes, rows, model_used, warnings, debug = (
+                await main.run_normal_seed_extraction_from_crawl_page(
+                    page=FakePage(),
+                    seed_url="https://example.edu/courses",
+                    page_type="listing",
+                    extraction_mode="audit",
+                    filtered_links=[{
+                        "text": "Computer Science BSc",
+                        "href": "https://example.edu/courses/computer-science",
+                    }],
+                    api_diagnostics=[],
+                )
+            )
+        finally:
+            main.run_programme_model_extraction = original_model
+
+        self.assertEqual(calls["normal_model"], 1)
+        self.assertEqual(len(programmes), 1)
+        self.assertEqual(rows, [])
+        self.assertEqual(model_used, "fixture-model")
+        self.assertEqual(warnings, [])
+        self.assertGreater(debug["markdownChars"], 0)
+
+    async def test_normal_catalog_seed_extraction_returns_final_rows(self):
+        class FakeBody:
+            async def inner_text(self, timeout=0):
+                return "Data Science MSc\nDuration 1 year\nLondon"
+
+        class FakePage:
+            async def content(self):
+                return "<main><h1>Data Science MSc</h1></main>"
+
+            def locator(self, _selector):
+                return FakeBody()
+
+        original_model = main.run_catalog_model_extraction
+
+        async def fake_catalog(markdown, source_url, page_type="unknown", **_kwargs):
+            self.assertIn("Data Science MSc", markdown)
+            return [
+                CatalogCourseRow(
+                    courseName="Data Science MSc",
+                    courseUrl=source_url,
+                )
+            ], "fixture-model", {"parserWarnings": []}
+
+        main.run_catalog_model_extraction = fake_catalog
+        try:
+            programmes, rows, model_used, warnings, _debug = (
+                await main.run_normal_seed_extraction_from_crawl_page(
+                    page=FakePage(),
+                    seed_url="https://example.edu/courses",
+                    page_type="listing",
+                    extraction_mode="catalog",
+                    filtered_links=[],
+                    api_diagnostics=[],
+                )
+            )
+        finally:
+            main.run_catalog_model_extraction = original_model
+
+        self.assertEqual(programmes, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].courseName, "Data Science MSc")
+        self.assertEqual(model_used, "fixture-model")
+        self.assertEqual(warnings, [])
+
     async def test_uncapped_summary_is_reported_without_hidden_default(self):
         request = CrawlRequest(
             url="https://example.edu/courses",
