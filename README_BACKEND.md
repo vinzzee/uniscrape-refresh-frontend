@@ -94,7 +94,8 @@ You should see:
 
 If you see that, the backend is running correctly.
 
-Now test the render endpoint. Open a new browser tab and go to this URL
+Now test the protected API. Sign in through the UniScrape frontend and copy the
+approved session token it returns, then open:
 (replacing the Railway URL with yours):
 
 ```
@@ -104,16 +105,26 @@ https://YOUR-RAILWAY-URL.up.railway.app/docs
 This opens the automatic API documentation page. You can test the /render endpoint
 directly from this page:
 
-1. Click POST /render
-2. Click Try it out
-3. Paste this into the request body:
+1. Click **Authorize** and enter the session token.
+2. Click POST /render
+3. Click Try it out
+4. Paste this into the request body:
    ```json
    {"url": "https://www.hw.ac.uk/study/postgraduate.htm"}
    ```
-4. Click Execute
-5. Scroll down to see the response
-6. The html field should contain a long string of rendered HTML
-7. If it is long and contains program names, the backend is working perfectly
+5. Click Execute
+6. Scroll down to see the response
+7. The html field should contain a long string of rendered HTML
+8. If it is long and contains program names, the backend is working perfectly
+
+`/render`, `/extract`, and `/crawl` require
+`Authorization: Bearer <session_token>`. Extraction payloads do not require a
+`password`. The `/verify-access` endpoint remains only as a deprecated
+compatibility endpoint for old clients and is not used by current extraction.
+
+Swagger remains enabled by default. Set
+`DISABLE_DOCS_IN_PRODUCTION=true` to disable `/docs`, `/redoc`, and
+`/openapi.json` in a production deployment.
 
 ---
 

@@ -17,8 +17,9 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from urllib.parse import parse_qsl, unquote, urlparse
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
@@ -28,6 +29,7 @@ from config import (
     ADMIN_EMAILS,
     SESSION_SECRET,
     SESSION_DAYS,
+    DISABLE_DOCS_IN_PRODUCTION,
     OPENROUTER_API_KEY,
     OPENROUTER_MODEL,
     OPENROUTER_URL,
@@ -988,13 +990,21 @@ app = FastAPI(
     description="Renders university pages with Playwright and extracts structured program data via OpenRouter.",
     version="4.2.4",
     lifespan=lifespan,
+    docs_url=None if DISABLE_DOCS_IN_PRODUCTION else "/docs",
+    redoc_url=None if DISABLE_DOCS_IN_PRODUCTION else "/redoc",
+    openapi_url=None if DISABLE_DOCS_IN_PRODUCTION else "/openapi.json",
 )
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_methods=["POST", "GET", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+)
+
+bearer_scheme = HTTPBearer(
+    auto_error=False,
+    description="UniScrape session token returned after approved Google sign-in.",
 )
 
 def stable_text_hash(value: str | None) -> str:
@@ -1069,44 +1079,64 @@ def verify_google_id_token(token_str: str) -> Optional[dict]:
         return None
 
 
-async def resolve_request_identity(
-    authorization: str = "",
-    password: str = "",
-) -> dict:
-    """
-    Resolve a Bearer session first, then fall back to SHARED_PASSWORD.
+def _approved_identity_from_token(token: str) -> dict:
+    payload = decode_session_token(token)
+    if not payload:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or invalid.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-    This helper is intentionally not wired into /extract or /crawl yet.
-    """
-    token = ""
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
+    email = str(payload.get("email") or "").lower().strip()
+    if not email:
+        raise HTTPException(
+            status_code=401,
+            detail="Session has no authenticated user.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-    if token:
-        payload = decode_session_token(token)
-        if payload:
-            return {
-                "email": payload.get("email", ""),
-                "name": payload.get("name", ""),
-                "is_admin": bool(payload.get("is_admin", False)),
-                "auth_method": "google",
-            }
+    is_admin = email in ADMIN_EMAILS
+    approved_record = _approved_users.get(email)
+    if not is_admin and not approved_record:
+        raise HTTPException(
+            status_code=403,
+            detail="User is pending approval or no longer approved.",
+        )
 
-    if SHARED_PASSWORD and password == SHARED_PASSWORD:
-        return {
-            "email": "",
-            "name": "Unknown (password auth)",
-            "is_admin": False,
-            "auth_method": "password",
-        }
-
-    raise HTTPException(
-        status_code=401,
-        detail=(
-            "Not authenticated. Sign in with Google or provide a valid "
-            "password."
+    return {
+        "user_id": email,
+        "email": email,
+        "name": str(
+            (approved_record or {}).get("name")
+            or payload.get("name")
+            or ""
         ),
-    )
+        "is_admin": is_admin,
+        "auth_method": "google_session",
+    }
+
+
+async def require_approved_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> dict:
+    """Require a valid session belonging to a currently approved user."""
+    if not credentials or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Bearer session token required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return _approved_identity_from_token(credentials.credentials)
+
+
+async def require_admin_user(
+    user: dict = Depends(require_approved_user),
+) -> dict:
+    """Require an approved user whose email is currently configured as admin."""
+    if not user.get("is_admin"):
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return user
 
 
 class CrawlRuntimeBudget:
@@ -12947,7 +12977,10 @@ async def database_status():
 
 
 @app.post("/render", response_model=RenderResponse)
-async def render(request: RenderRequest):
+async def render(
+    request: RenderRequest,
+    authenticated_user: dict = Depends(require_approved_user),
+):
     """
     Render a university page with Playwright.
 
@@ -13371,6 +13404,7 @@ async def render(request: RenderRequest):
 
 @app.post("/verify-access", response_model=VerifyAccessResponse)
 async def verify_access(request: VerifyAccessRequest):
+    """Legacy shared-access-code check retained only for old clients."""
     require_valid_access_code(
         verify_access_code_from_request(request),
         not_configured_detail="SHARED_PASSWORD not configured.",
@@ -13517,54 +13551,36 @@ async def auth_set_name_with_token(
 
 
 @app.get("/auth/status", response_model=AuthStatusResponse)
-async def auth_status(authorization: str = Header(default="")):
+async def auth_status(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
     """Check whether a stored session token is still valid."""
-    token = ""
-    if authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
-    payload = decode_session_token(token)
-    if not payload:
-        raise HTTPException(
-            status_code=401,
-            detail="Session expired or invalid.",
-        )
+    user = await require_approved_user(credentials)
+    token = credentials.credentials if credentials else ""
     return AuthStatusResponse(
         status="approved",
-        email=payload.get("email", ""),
-        name=payload.get("name", ""),
-        is_admin=bool(payload.get("is_admin", False)),
+        email=user["email"],
+        name=user["name"],
+        is_admin=user["is_admin"],
         session_token=token,
     )
 
 
-def _require_admin(authorization: str) -> dict:
-    token = ""
-    if authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
-    payload = decode_session_token(token)
-    if not payload or not payload.get("is_admin"):
-        raise HTTPException(status_code=403, detail="Admin access required.")
-    return payload
-
-
 @app.get("/admin/pending", response_model=List[PendingUserOut])
-async def admin_list_pending(authorization: str = Header(default="")):
-    _require_admin(authorization)
+async def admin_list_pending(_user: dict = Depends(require_admin_user)):
     return [PendingUserOut(**value) for value in _pending_users.values()]
 
 
 @app.get("/admin/approved", response_model=List[ApprovedUserOut])
-async def admin_list_approved(authorization: str = Header(default="")):
-    _require_admin(authorization)
+async def admin_list_approved(_user: dict = Depends(require_admin_user)):
     return [ApprovedUserOut(**value) for value in _approved_users.values()]
 
 
 @app.post("/admin/approve")
 async def admin_approve(
     request: ApprovalActionRequest,
-    authorization: str = Header(default=""),
+    _user: dict = Depends(require_admin_user),
 ):
-    _require_admin(authorization)
     email = request.email.lower().strip()
     if email not in _pending_users:
         raise HTTPException(
@@ -13584,20 +13600,22 @@ async def admin_approve(
 @app.post("/admin/reject")
 async def admin_reject(
     request: ApprovalActionRequest,
-    authorization: str = Header(default=""),
+    _user: dict = Depends(require_admin_user),
 ):
-    _require_admin(authorization)
     email = request.email.lower().strip()
     _pending_users.pop(email, None)
     return {"status": "rejected", "email": email}
 
 
 @app.post("/extract", response_model=ExtractResponse)
-async def extract(request: ExtractRequest):
+async def extract(
+    request: ExtractRequest,
+    authenticated_user: dict = Depends(require_approved_user),
+):
     """
     Full acquisition + extraction pipeline.
 
-    Secured with SHARED_PASSWORD.
+    Secured with an approved Google/session bearer token.
     Uses the existing /render logic to acquire page data, then builds extraction
     markdown and calls OpenRouter unless debug=True.
     """
@@ -13610,17 +13628,14 @@ async def extract(request: ExtractRequest):
         "usedCatalogMode": extraction_mode == "catalog",
     }
 
-    require_valid_access_code(
-        request.password,
-        not_configured_detail="Server not configured: SHARED_PASSWORD not set.",
-        invalid_detail="Invalid password.",
-    )
-
     if not OPENROUTER_API_KEY and not request.debug:
         raise HTTPException(status_code=503, detail="Server not configured: OPENROUTER_API_KEY not set.")
 
     # Reuse /render as the single source of truth for acquisition.
-    render_data = await render(RenderRequest(url=request.url))
+    render_data = await render(
+        RenderRequest(url=request.url),
+        authenticated_user=authenticated_user,
+    )
     rendered_html = render_data.html or ""
     cleaned_html = (
         text_from_html(
@@ -13809,7 +13824,6 @@ async def extract(request: ExtractRequest):
         try:
             depth_response = await crawl(CrawlRequest(
                 url=request.url,
-                password=request.password,
                 debug=True,
                 extractionMode=extraction_mode,
                 discover_sources=True,
@@ -13827,7 +13841,7 @@ async def extract(request: ExtractRequest):
                 expand_detail_accordions=request.expand_detail_accordions,
                 expand_enrichment_accordions=request.expand_enrichment_accordions,
                 use_scoped_enrichment_cache=request.use_scoped_enrichment_cache,
-            ))
+            ), authenticated_user=authenticated_user)
         except HTTPException as exc:
             warnings.append(
                 "Depth-1 discovery/detail processing failed; returning any seed "
@@ -14086,7 +14100,10 @@ async def extract(request: ExtractRequest):
     response_model=CrawlResponse,
     response_model_exclude_unset=True,
 )
-async def crawl(request: CrawlRequest):
+async def crawl(
+    request: CrawlRequest,
+    authenticated_user: dict = Depends(require_approved_user),
+):
     """
     Phase 1 Depth-1 crawl endpoint.
 
@@ -14103,12 +14120,6 @@ async def crawl(request: CrawlRequest):
     url_str = str(request.url)
     extraction_mode = normalize_extraction_mode(
         getattr(request, "extractionMode", "audit")
-    )
-
-    require_valid_access_code(
-        request.password,
-        not_configured_detail="SHARED_PASSWORD not configured.",
-        invalid_detail="Invalid password.",
     )
 
     if not request.debug:

@@ -73,7 +73,8 @@ class RenderResponse(BaseModel):
 
 class ExtractRequest(BaseModel):
     url: HttpUrl
-    password: str = ""
+    # Deprecated compatibility field. Bearer session auth protects extraction.
+    password: Optional[str] = None
     debug: bool = False
     extractionMode: str = "audit"
     extract_details: bool = Field(
@@ -225,7 +226,8 @@ class ExtractResponse(BaseModel):
 
 class CrawlRequest(BaseModel):
     url: HttpUrl
-    password: str = ""
+    # Deprecated compatibility field. Bearer session auth protects extraction.
+    password: Optional[str] = None
     extractionMode: str = "audit"
     max_pages: int = Field(
         default=CRAWL_DEFAULT_MAX_PAGES,

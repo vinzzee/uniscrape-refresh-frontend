@@ -22,12 +22,14 @@ def _install_import_stubs():
                 return lambda function: function
 
         class DummyHttpException(Exception):
-            def __init__(self, status_code=500, detail=""):
+            def __init__(self, status_code=500, detail="", headers=None):
                 self.status_code = status_code
                 self.detail = detail
+                self.headers = headers
                 super().__init__(detail)
 
         fastapi.FastAPI = DummyApp
+        fastapi.Depends = lambda dependency=None: dependency
         fastapi.Header = lambda default="": default
         fastapi.HTTPException = DummyHttpException
         sys.modules["fastapi"] = fastapi
@@ -37,6 +39,21 @@ def _install_import_stubs():
         cors.CORSMiddleware = object
         sys.modules["fastapi.middleware"] = middleware
         sys.modules["fastapi.middleware.cors"] = cors
+
+        security = types.ModuleType("fastapi.security")
+
+        class DummyCredentials:
+            def __init__(self, scheme="", credentials=""):
+                self.scheme = scheme
+                self.credentials = credentials
+
+        class DummyBearer:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        security.HTTPAuthorizationCredentials = DummyCredentials
+        security.HTTPBearer = DummyBearer
+        sys.modules["fastapi.security"] = security
 
     if "jwt" not in sys.modules:
         jwt = types.ModuleType("jwt")
@@ -177,6 +194,8 @@ class DepthOneFoundationTests(unittest.TestCase):
 
         self.assertFalse(extract_request.extract_details)
         self.assertFalse(crawl_request.extract_details)
+        self.assertIsNone(extract_request.password)
+        self.assertIsNone(crawl_request.password)
         self.assertEqual(extract_request.max_detail_pages, 10)
         self.assertEqual(crawl_request.max_detail_pages, 10)
         self.assertTrue(extract_request.enrich_detail_fields)

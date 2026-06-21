@@ -15,6 +15,12 @@ ADMIN_EMAILS         = set(
 )
 SESSION_SECRET       = os.environ.get("SESSION_SECRET", "")
 SESSION_DAYS         = 7
+DISABLE_DOCS_IN_PRODUCTION = (
+    os.environ.get("DISABLE_DOCS_IN_PRODUCTION", "")
+    .strip()
+    .lower()
+    in {"1", "true", "yes", "on"}
+)
 OPENROUTER_API_KEY   = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL     = os.environ.get("OPENROUTER_MODEL") or "deepseek/deepseek-chat-v3-0324:free"
 OPENROUTER_URL       = "https://openrouter.ai/api/v1/chat/completions"
