@@ -1249,10 +1249,21 @@ class DepthOneFoundationTests(unittest.TestCase):
         summary = main.CrawlFrontendDiagnostics(
             candidateCount=3,
             finalCandidateCount=2,
+            detailRunMode="uncapped",
+            requestMaxRuntimeMs=None,
+            requestMaxDetailRuntimeMs=45000,
             detailsPlanned=2,
             detailsAttempted=2,
             detailsSucceeded=2,
             shortCoursesRejected=1,
+            enrichmentEnabled=False,
+            enrichmentSkipped=True,
+            enrichmentSkippedReason=(
+                "temporarily_disabled_for_depth_one_stabilization"
+            ),
+            enrichmentPagesPlanned=0,
+            enrichmentPagesRendered=0,
+            enrichmentPagesParsed=0,
             depthOneStatus="complete",
             depthOneStatusReason="All planned detail pages produced final records.",
             depthOneReady=True,
@@ -1274,6 +1285,20 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(
             payload["frontendDiagnostics"]["detailsSucceeded"],
             2,
+        )
+        self.assertFalse(
+            payload["frontendDiagnostics"]["enrichmentEnabled"]
+        )
+        self.assertTrue(
+            payload["frontendDiagnostics"]["enrichmentSkipped"]
+        )
+        self.assertEqual(
+            payload["frontendDiagnostics"]["enrichmentPagesRendered"],
+            0,
+        )
+        self.assertEqual(
+            payload["frontendDiagnostics"]["requestMaxDetailRuntimeMs"],
+            45000,
         )
 
     def test_description_selection_downranks_regulatory_notice_and_cta(self):
@@ -1765,6 +1790,222 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.detailPagesPlanned, 0)
         self.assertEqual(tasks, [])
 
+    async def test_backend_default_disables_linked_page_enrichment(self):
+        candidate = detail_candidate(
+            "Graphic Design BA",
+            "https://example.edu/courses/graphic-design-ba",
+        )
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=True,
+            max_detail_pages=None,
+            detail_delay_ms=0,
+        )
+        original_flag = main.ENABLE_DETAIL_ENRICHMENT
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+        calls = {"detail": 0, "enrichment": 0}
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            if url == "https://example.edu/fees":
+                calls["enrichment"] += 1
+                return (
+                    "<main><h1>Fees</h1><p>GBP 20,000.</p></main>",
+                    200,
+                    1,
+                    [],
+                    {"pageTitle": "Fees", "links": []},
+                )
+            calls["detail"] += 1
+            return (
+                "<main><h1>Graphic Design BA</h1>"
+                "<p>Duration: 3 years. Entry requirements: 96 UCAS points.</p>"
+                "</main>",
+                200,
+                1,
+                [],
+                {
+                    "pageTitle": candidate.name,
+                    "links": [{
+                        "text": "Tuition fees",
+                        "href": "https://example.edu/fees",
+                    }],
+                },
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Graphic Design BA\n\nDuration: 3 years. Entry "
+                "requirements: 96 UCAS points. Studio modules and projects."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    duration="3 years",
+                    ucasEntryRequirements="96 UCAS points",
+                )
+            ], "fixture-model", []
+
+        main.ENABLE_DETAIL_ENRICHMENT = False
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_detail_extraction(
+                    context=object(),
+                    candidates=[candidate],
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.ENABLE_DETAIL_ENRICHMENT = original_flag
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(calls["detail"], 1)
+        self.assertEqual(calls["enrichment"], 0)
+        self.assertFalse(summary.enrichmentEnabled)
+        self.assertTrue(summary.enrichmentSkipped)
+        self.assertEqual(
+            summary.enrichmentSkippedReason,
+            "temporarily_disabled_for_depth_one_stabilization",
+        )
+        self.assertEqual(summary.enrichmentPagesPlanned, 0)
+        self.assertEqual(summary.enrichmentPagesRendered, 0)
+        self.assertEqual(summary.enrichmentPagesParsed, 0)
+        self.assertEqual(
+            tasks[0].fieldEnrichmentSkippedReason,
+            "temporarily_disabled_for_depth_one_stabilization",
+        )
+
+    async def test_expired_internal_default_does_not_cap_nine_details(self):
+        candidates = [
+            detail_candidate(
+                f"Creative Programme {index} BA",
+                f"https://example.edu/courses/creative-programme-{index}-ba",
+            )
+            for index in range(9)
+        ]
+        uncapped_request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            max_detail_pages=None,
+            enrich_detail_fields=False,
+            detail_delay_ms=0,
+        )
+        runtime = main.CrawlRuntimeBudget(
+            max_runtime_ms=1,
+            soft_timeout_buffer_ms=1,
+            max_discovery_runtime_ms=1,
+            max_detail_runtime_ms=5000,
+            total_runtime_limit_explicit=False,
+            detail_runtime_limit_explicit=False,
+        )
+        runtime.started_at -= 10
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            return (
+                "<main><h1>Creative Programme BA</h1>"
+                "<p>Duration: 3 years. Entry requirements and modules.</p>"
+                "</main>",
+                200,
+                1,
+                [],
+                {"pageTitle": "", "links": []},
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Creative Programme BA\n\nDuration: 3 years. Entry "
+                "requirements, modules, assessment and final project."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    duration="3 years",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, _tasks = (
+                await main.run_detail_extraction(
+                    context=object(),
+                    candidates=candidates,
+                    request=uncapped_request,
+                    warnings=[],
+                    runtime=runtime,
+                )
+            )
+            capped_request = uncapped_request.model_copy(
+                update={"max_detail_pages": 5}
+            )
+            _programmes, capped_rows, capped_summary, capped_tasks = (
+                await main.run_detail_extraction(
+                    context=object(),
+                    candidates=candidates,
+                    request=capped_request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(len(rows), 9)
+        self.assertEqual(summary.detailRunMode, "uncapped")
+        self.assertEqual(summary.eligibleDetailCandidateCount, 9)
+        self.assertEqual(summary.detailPagesPlanned, 9)
+        self.assertEqual(summary.detailPagesAttempted, 9)
+        self.assertEqual(summary.detailPagesSucceeded, 9)
+        self.assertEqual(summary.finalRowsReturned, 9)
+        self.assertFalse(summary.stoppedByRuntimeBudget)
+        self.assertEqual(summary.detailStopReason, "")
+
+        self.assertEqual(len(capped_rows), 9)
+        self.assertEqual(capped_summary.detailRunMode, "capped")
+        self.assertEqual(capped_summary.detailCapRequested, 5)
+        self.assertEqual(capped_summary.detailCapApplied, 5)
+        self.assertEqual(capped_summary.detailPagesPlanned, 5)
+        self.assertEqual(capped_summary.detailPagesAttempted, 5)
+        self.assertEqual(capped_summary.detailPagesSkipped, 4)
+        self.assertEqual(capped_summary.baseFallbackRowsUsed, 4)
+        self.assertEqual(capped_summary.finalRowsReturned, 9)
+        self.assertEqual(
+            sum("max_detail_pages cap" in task.skipReason for task in capped_tasks),
+            4,
+        )
+
     async def test_uncapped_runtime_stop_marks_remaining_details_skipped(self):
         request = CrawlRequest(
             url="https://example.edu/courses",
@@ -1772,6 +2013,7 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             max_detail_pages=None,
             enrich_detail_fields=False,
             detail_delay_ms=0,
+            max_runtime_ms=15000,
         )
         candidates = [
             detail_candidate(
@@ -1803,6 +2045,10 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.detailPagesPlanned, 3)
         self.assertEqual(summary.detailPagesAttempted, 0)
         self.assertEqual(summary.detailPagesSkipped, 3)
+        self.assertEqual(summary.depthOneStatus, "partial_runtime_stop")
+        self.assertEqual(summary.detailStopReason, "max_runtime_ms_exceeded")
+        self.assertEqual(summary.detailStopSource, "request")
+        self.assertEqual(summary.requestMaxRuntimeMs, 15000)
         self.assertTrue(
             all(task.statusDetail == "runtime_limit" for task in tasks)
         )
@@ -2540,6 +2786,7 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
         original_render = main.render_programme_detail_page_for_markdown
         original_markdown = main.build_detail_markdown_with_diagnostics
         original_extract = main.extract_single_catalog_row_from_detail_markdown
+        original_enrichment_flag = main.ENABLE_DETAIL_ENRICHMENT
         calls = {"detail": 0, "enrichment": 0}
 
         async def fake_render(context, url, warnings, expand_accordions=True):
@@ -2602,6 +2849,7 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
         main.render_programme_detail_page_for_markdown = fake_render
         main.build_detail_markdown_with_diagnostics = fake_markdown
         main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        main.ENABLE_DETAIL_ENRICHMENT = True
         try:
             _programmes, rows, summary, tasks = (
                 await main.run_capped_detail_extraction(
@@ -2615,6 +2863,7 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             main.render_programme_detail_page_for_markdown = original_render
             main.build_detail_markdown_with_diagnostics = original_markdown
             main.extract_single_catalog_row_from_detail_markdown = original_extract
+            main.ENABLE_DETAIL_ENRICHMENT = original_enrichment_flag
 
         self.assertEqual(len(rows), 10)
         self.assertEqual(calls["detail"], 10)
@@ -3141,7 +3390,7 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.fieldEnrichmentAttempted)
         self.assertEqual(
             task.fieldEnrichmentSkippedReason,
-            "enrich_detail_fields disabled",
+            "temporarily_disabled_for_depth_one_stabilization",
         )
         self.assertEqual(summary.detailTotalRenderElapsedMs, 25)
         self.assertEqual(summary.detailTotalModelElapsedMs, 11)

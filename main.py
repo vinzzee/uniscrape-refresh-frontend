@@ -35,6 +35,7 @@ from config import (
     OPENROUTER_URL,
     MAX_EXTRACTION_MARKDOWN_CHARS,
     NORMALIZE_PROGRAM_TITLE_AWARD_ORDER,
+    ENABLE_DETAIL_ENRICHMENT,
     ALLOWED_ORIGINS,
     ALLOWED_ORIGIN_REGEX,
     USER_AGENT,
@@ -1147,6 +1148,9 @@ class CrawlRuntimeBudget:
         soft_timeout_buffer_ms: int,
         max_discovery_runtime_ms: int,
         max_detail_runtime_ms: int,
+        *,
+        total_runtime_limit_explicit: bool = False,
+        detail_runtime_limit_explicit: bool = False,
     ):
         self.started_at = time.monotonic()
         self.discovery_started_at = self.started_at
@@ -1155,6 +1159,12 @@ class CrawlRuntimeBudget:
         self.soft_timeout_buffer_ms = int(soft_timeout_buffer_ms)
         self.max_discovery_runtime_ms = int(max_discovery_runtime_ms)
         self.max_detail_runtime_ms = int(max_detail_runtime_ms)
+        self.total_runtime_limit_explicit = bool(
+            total_runtime_limit_explicit
+        )
+        self.detail_runtime_limit_explicit = bool(
+            detail_runtime_limit_explicit
+        )
 
     def elapsed_ms(self) -> int:
         return int((time.monotonic() - self.started_at) * 1000)
@@ -1164,6 +1174,10 @@ class CrawlRuntimeBudget:
 
     def should_stop(self) -> bool:
         return self.elapsed_ms() >= self.max_runtime_ms
+
+    def should_stop_detail_queue(self) -> bool:
+        """Only explicit request limits may truncate the detail-page queue."""
+        return self.total_runtime_limit_explicit and self.should_stop()
 
     def should_stop_soft(self) -> bool:
         return self.remaining_ms() <= self.soft_timeout_buffer_ms
@@ -1215,6 +1229,14 @@ def runtime_stage_timeout_seconds(runtime: CrawlRuntimeBudget, stage: str = "det
     else:
         return max(1.0, runtime.max_runtime_ms / 1000)
 
+
+def request_field_was_explicitly_set(request, field_name: str) -> bool:
+    fields_set = getattr(request, "model_fields_set", None)
+    if fields_set is None:
+        fields_set = getattr(request, "__fields_set__", set())
+    return field_name in set(fields_set or set())
+
+
 def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRuntimeBudget):
     diagnostics.runtimeElapsedMs = runtime.elapsed_ms()
     diagnostics.runtimeRemainingMs = runtime.remaining_ms()
@@ -1224,6 +1246,7 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
     runtime_reason = " ".join([
         str(diagnostics.partialReason or ""),
         str(diagnostics.stoppedStage or ""),
+        str(diagnostics.detailStopReason or ""),
     ])
     detail_work_complete = bool(
         diagnostics.detailCompletionStatus == "complete"
@@ -1232,9 +1255,12 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
         and diagnostics.detailPagesFailed == 0
     )
     diagnostics.runtimeStoppedExecution = bool(
-        diagnostics.partialResponse
+        (
+            diagnostics.partialResponse
+            or diagnostics.detailStopSource
+        )
         and re.search(
-            r"\bruntime\b|\btime(?:d)? out\b|\btimeout\b",
+            r"runtime|time(?:d)? out|timeout",
             runtime_reason,
             re.IGNORECASE,
         )
@@ -1249,7 +1275,8 @@ def update_runtime_diagnostics(diagnostics: CrawlDiagnostics, runtime: CrawlRunt
         and not diagnostics.runtimeStoppedExecution
     )
     diagnostics.runtimeStopReason = (
-        diagnostics.partialReason
+        diagnostics.detailStopReason
+        or diagnostics.partialReason
         if diagnostics.runtimeStoppedExecution
         else ""
     )
@@ -1381,9 +1408,17 @@ def derive_depth_one_status(
             "incomplete_rows",
             f"{dropped} row(s) were dropped after candidate discovery.",
         )
-    if (
-        attempted < planned
+    if attempted < planned and (
+        diagnostics.detailStopSource
+        or diagnostics.runtimeStoppedExecution
     ):
+        return (
+            "partial_runtime_stop",
+            diagnostics.detailStopReason
+            or diagnostics.runtimeStopReason
+            or f"Runtime stopped detail extraction after {attempted} of {planned} planned pages.",
+        )
+    if attempted < planned:
         return (
             "partial_fields",
             f"Attempted {attempted} of {planned} planned detail pages; base rows were preserved.",
@@ -1422,7 +1457,12 @@ def build_frontend_diagnostics(
     diagnostics.depthOneStatus = depth_status
     diagnostics.depthOneStatusReason = depth_reason
     diagnostics.depthOneReady = bool(
-        depth_status in {"complete", "complete_with_fallbacks", "partial_fields"}
+        depth_status in {
+            "complete",
+            "complete_with_fallbacks",
+            "partial_fields",
+            "partial_runtime_stop",
+        }
         and row_preservation_complete
         and diagnostics.depthOneReady
     )
@@ -1453,6 +1493,12 @@ def build_frontend_diagnostics(
         detailRunMode=diagnostics.detailRunMode,
         detailCapRequested=diagnostics.detailCapRequested,
         detailCapApplied=diagnostics.detailCapApplied,
+        requestMaxRuntimeMs=diagnostics.requestMaxRuntimeMs,
+        requestMaxDetailRuntimeMs=diagnostics.requestMaxDetailRuntimeMs,
+        modelCallCapRequested=diagnostics.modelCallCapRequested,
+        modelCallCapApplied=diagnostics.modelCallCapApplied,
+        detailStopReason=diagnostics.detailStopReason,
+        detailStopSource=diagnostics.detailStopSource,
         eligibleDetailCandidateCount=(
             diagnostics.eligibleDetailCandidateCount
         ),
@@ -1474,7 +1520,11 @@ def build_frontend_diagnostics(
             len(short_rejected),
         ),
         nonProgrammeRejected=non_programme_rejected,
+        enrichmentEnabled=diagnostics.enrichmentEnabled,
+        enrichmentSkipped=diagnostics.enrichmentSkipped,
+        enrichmentSkippedReason=diagnostics.enrichmentSkippedReason,
         enrichmentPagesPlanned=diagnostics.enrichmentPagesPlanned,
+        enrichmentPagesRendered=diagnostics.enrichmentPagesRendered,
         enrichmentPagesParsed=diagnostics.enrichmentPagesParsed,
         enrichmentFieldsFilled=diagnostics.enrichmentFieldsFilled,
         runtimeStoppedExecution=diagnostics.runtimeStoppedExecution,
@@ -1503,6 +1553,12 @@ def build_depth_one_summary_payload(
         "detailRunMode": source.detailRunMode,
         "detailCapRequested": source.detailCapRequested,
         "detailCapApplied": source.detailCapApplied,
+        "requestMaxRuntimeMs": source.requestMaxRuntimeMs,
+        "requestMaxDetailRuntimeMs": source.requestMaxDetailRuntimeMs,
+        "modelCallCapRequested": source.modelCallCapRequested,
+        "modelCallCapApplied": source.modelCallCapApplied,
+        "detailStopReason": source.detailStopReason,
+        "detailStopSource": source.detailStopSource,
         "eligibleDetailCandidateCount": (
             source.eligibleDetailCandidateCount
         ),
@@ -1522,6 +1578,12 @@ def build_depth_one_summary_payload(
         "detailsSkipped": source.detailPagesSkipped,
         "detailSkippedReasons": source.detailSkippedReasons,
         "detailCompletionStatus": source.detailCompletionStatus,
+        "enrichmentEnabled": source.enrichmentEnabled,
+        "enrichmentSkipped": source.enrichmentSkipped,
+        "enrichmentSkippedReason": source.enrichmentSkippedReason,
+        "enrichmentPagesPlanned": source.enrichmentPagesPlanned,
+        "enrichmentPagesRendered": source.enrichmentPagesRendered,
+        "enrichmentPagesParsed": source.enrichmentPagesParsed,
     }
 
 
@@ -9441,6 +9503,13 @@ async def run_detail_extraction(
     """
     if runtime:
         runtime.start_detail_phase()
+        if request_field_was_explicitly_set(request, "max_runtime_ms"):
+            runtime.total_runtime_limit_explicit = True
+        if request_field_was_explicitly_set(
+            request,
+            "max_detail_runtime_ms",
+        ):
+            runtime.detail_runtime_limit_explicit = True
 
     extraction_mode = normalize_extraction_mode(
         getattr(request, "extractionMode", "audit")
@@ -9454,6 +9523,29 @@ async def run_detail_extraction(
     detail_run_mode = (
         "capped" if effective_max_detail_pages is not None else "uncapped"
     )
+    enrichment_active = bool(
+        ENABLE_DETAIL_ENRICHMENT and request.enrich_detail_fields
+    )
+    enrichment_skipped_reason = (
+        "temporarily_disabled_for_depth_one_stabilization"
+        if not ENABLE_DETAIL_ENRICHMENT
+        else "request_disabled"
+        if not request.enrich_detail_fields
+        else ""
+    )
+    request_max_runtime_ms = (
+        int(request.max_runtime_ms)
+        if request_field_was_explicitly_set(request, "max_runtime_ms")
+        else None
+    )
+    request_max_detail_runtime_ms = (
+        int(request.max_detail_runtime_ms)
+        if request_field_was_explicitly_set(
+            request,
+            "max_detail_runtime_ms",
+        )
+        else None
+    )
 
     summary = CrawlDetailExtractionSummary(
         enabled=True,
@@ -9462,8 +9554,15 @@ async def run_detail_extraction(
         detailRunMode=detail_run_mode,
         detailCapRequested=requested_cap,
         detailCapApplied=effective_max_detail_pages,
+        requestMaxRuntimeMs=request_max_runtime_ms,
+        requestMaxDetailRuntimeMs=request_max_detail_runtime_ms,
+        modelCallCapRequested=request.max_model_calls_per_request,
+        modelCallCapApplied=None,
         maxDetailPages=effective_max_detail_pages,
         detailCandidatesFound=len(candidates or []),
+        enrichmentEnabled=enrichment_active,
+        enrichmentSkipped=not enrichment_active,
+        enrichmentSkippedReason=enrichment_skipped_reason,
     )
 
     selected_tasks, diagnostics = build_detail_extraction_tasks(
@@ -9498,9 +9597,98 @@ async def run_detail_extraction(
         for task in diagnostics
         if "non_award_short_course" in (task.qualityFlags or [])
     )
+    if not enrichment_active:
+        for diagnostic in diagnostics:
+            diagnostic.fieldEnrichmentSkippedReason = (
+                enrichment_skipped_reason
+            )
     extracted_programmes: list[ExtractedProgram] = list(base_programmes or [])
     extracted_catalog_rows: list[CatalogCourseRow] = list(base_catalog_rows or [])
     task_record_indices: dict[int, int] = {}
+    base_record_indices_by_key: dict[str, int] = {}
+
+    def candidate_record_key(candidate: CrawlProgrammeCandidate) -> str:
+        candidate_url = candidate.resolvedUrl or candidate.url or ""
+        if candidate_url:
+            return f"url:{normalise_crawl_url(candidate_url)}"
+        return f"name:{normalise_candidate_name(candidate.name or '')}"
+
+    for candidate in candidates or []:
+        if not is_depth_one_eligible(
+            candidate,
+            allow_non_award_short_courses=bool(
+                request.include_non_award_short_courses
+            ),
+        ).eligible:
+            continue
+        if extraction_mode == "catalog":
+            candidate_base = catalog_row_from_candidate(candidate)
+            match_index = next(
+                (
+                    index
+                    for index, row in enumerate(extracted_catalog_rows)
+                    if _records_match(row, candidate_base)
+                ),
+                None,
+            )
+            if match_index is None:
+                extracted_catalog_rows.append(candidate_base)
+                match_index = len(extracted_catalog_rows) - 1
+            else:
+                extracted_catalog_rows[match_index] = merge_catalog_row(
+                    extracted_catalog_rows[match_index],
+                    candidate_base,
+                    source_url=candidate_base.courseUrl,
+                )
+        else:
+            candidate_base = audit_programme_from_candidate(candidate)
+            match_index = next(
+                (
+                    index
+                    for index, programme in enumerate(extracted_programmes)
+                    if _records_match(programme, candidate_base)
+                ),
+                None,
+            )
+            if match_index is None:
+                extracted_programmes.append(candidate_base)
+                match_index = len(extracted_programmes) - 1
+            else:
+                extracted_programmes[match_index] = merge_audit_programme(
+                    extracted_programmes[match_index],
+                    candidate_base,
+                    source_url=candidate_base.url,
+                )
+        base_record_indices_by_key[candidate_record_key(candidate)] = (
+            match_index
+        )
+
+    active_records = (
+        extracted_catalog_rows
+        if extraction_mode == "catalog"
+        else extracted_programmes
+    )
+    for diagnostic in diagnostics:
+        diagnostic_url = (
+            diagnostic.resolvedUrl or diagnostic.candidateUrl or ""
+        )
+        record_key = (
+            f"url:{normalise_crawl_url(diagnostic_url)}"
+            if diagnostic_url
+            else f"name:{normalise_candidate_name(diagnostic.candidateName)}"
+        )
+        record_index = base_record_indices_by_key.get(record_key)
+        if record_index is None:
+            continue
+        task_record_indices[diagnostic.taskIndex] = record_index
+        diagnostic.parsedResult = active_records[record_index].model_dump()
+        if (
+            not diagnostic.selected
+            and "max_detail_pages cap" in diagnostic.skipReason
+        ):
+            diagnostic.detailStatus = "skipped"
+            diagnostic.detailSourceUsed = "base_listing_fallback"
+            diagnostic.baseFallbackUsed = True
 
     for candidate, diagnostic in selected_tasks:
         if extraction_mode == "catalog":
@@ -9678,21 +9866,20 @@ async def run_detail_extraction(
         warnings.append("OPENROUTER_API_KEY is not configured; depth-1 detail model calls will fail.")
 
     for idx, (candidate, diag) in enumerate(selected_tasks):
-        if (
-            effective_max_detail_pages is None
-            and runtime
-            and runtime.should_stop()
-        ):
-            reason = (
-                "runtime limit reached before remaining uncapped detail "
-                "candidates could be attempted"
-            )
+        if runtime and runtime.should_stop_detail_queue():
+            reason = "max_runtime_ms_exceeded"
             for _remaining_candidate, remaining_diag in selected_tasks[idx:]:
                 remaining_diag.status = "skipped"
                 remaining_diag.statusDetail = "runtime_limit"
                 remaining_diag.skipReason = reason
             summary.stoppedByRuntimeBudget = True
             summary.stoppedReason = reason
+            summary.detailStopReason = reason
+            summary.detailStopSource = (
+                "request"
+                if runtime.total_runtime_limit_explicit
+                else "internal_default"
+            )
             break
 
         task_started = time.monotonic()
@@ -10144,7 +10331,7 @@ async def run_detail_extraction(
                     task_record_indices[diag.taskIndex] = record_index
                 else:
                     extracted_catalog_rows[record_index] = merged_row
-                if request.enrich_detail_fields:
+                if enrichment_active:
                     target_fields = critical_detail_fields_missing(
                         merged_row,
                         extraction_mode,
@@ -10172,7 +10359,9 @@ async def run_detail_extraction(
                         merged_row, resolved_url, extraction_mode
                     )
                 else:
-                    diag.fieldEnrichmentSkippedReason = "enrich_detail_fields disabled"
+                    diag.fieldEnrichmentSkippedReason = (
+                        enrichment_skipped_reason
+                    )
                     diag.fieldSources = build_detail_field_sources(
                         merged_row, resolved_url, extraction_mode
                     )
@@ -10225,7 +10414,7 @@ async def run_detail_extraction(
                     task_record_indices[diag.taskIndex] = record_index
                 else:
                     extracted_programmes[record_index] = merged_programme
-                if request.enrich_detail_fields:
+                if enrichment_active:
                     target_fields = critical_detail_fields_missing(
                         merged_programme,
                         extraction_mode,
@@ -10254,7 +10443,9 @@ async def run_detail_extraction(
                         merged_programme, resolved_url, extraction_mode
                     )
                 else:
-                    diag.fieldEnrichmentSkippedReason = "enrich_detail_fields disabled"
+                    diag.fieldEnrichmentSkippedReason = (
+                        enrichment_skipped_reason
+                    )
                     diag.fieldSources = build_detail_field_sources(
                         merged_programme, resolved_url, extraction_mode
                     )
@@ -10279,7 +10470,7 @@ async def run_detail_extraction(
             except Exception:
                 pass
 
-    if request.enrich_detail_fields and pending_enrichment_inputs:
+    if enrichment_active and pending_enrichment_inputs:
         enrichment_started = time.monotonic()
         try:
             plan = build_cross_programme_enrichment_plan(
@@ -10438,7 +10629,7 @@ async def run_detail_extraction(
     else:
         summary.enrichmentCompletionStatus = (
             "skipped"
-            if not request.enrich_detail_fields
+            if not enrichment_active
             else "not_applicable"
         )
         records = (
@@ -10518,7 +10709,7 @@ async def run_detail_extraction(
     summary.detailSkippedReasons = skipped_reasons
     summary.baseFallbackRowsUsed = len({
         task_record_indices[task.taskIndex]
-        for task in selected_diagnostics
+        for task in diagnostics
         if task.taskIndex in task_record_indices
         and task.baseFallbackUsed
     })
@@ -10554,6 +10745,11 @@ async def run_detail_extraction(
         summary.depthOneStatus = "skipped"
     elif summary.rowsDroppedAfterCandidateDiscovery > 0:
         summary.depthOneStatus = "incomplete_rows"
+    elif (
+        summary.stoppedByRuntimeBudget
+        and summary.detailPagesAttempted < summary.detailPagesPlanned
+    ):
+        summary.depthOneStatus = "partial_runtime_stop"
     elif summary.detailPagesFailed > 0 or summary.baseFallbackRowsUsed > 0:
         summary.depthOneStatus = "complete_with_fallbacks"
     elif summary.detailPagesAttempted < summary.detailPagesPlanned:
@@ -14429,6 +14625,12 @@ async def extract(
                 ),
                 "detailCapRequested": request.max_detail_pages,
                 "detailCapApplied": applied_cap,
+                "requestMaxRuntimeMs": None,
+                "requestMaxDetailRuntimeMs": None,
+                "modelCallCapRequested": None,
+                "modelCallCapApplied": None,
+                "detailStopReason": "",
+                "detailStopSource": "",
                 "eligibleDetailCandidateCount": 0,
                 "baseRowsCreated": len(
                     base_catalog_rows
@@ -14451,6 +14653,30 @@ async def extract(
                 "rowsDroppedAfterCandidateDiscovery": 0,
                 "rowDropReasons": {},
                 "rowPreservationStatus": "complete",
+                "enrichmentEnabled": bool(
+                    ENABLE_DETAIL_ENRICHMENT
+                    and request.enrich_detail_fields
+                ),
+                "enrichmentSkipped": bool(
+                    request.extract_details
+                    and not (
+                        ENABLE_DETAIL_ENRICHMENT
+                        and request.enrich_detail_fields
+                    )
+                ),
+                "enrichmentSkippedReason": (
+                    "temporarily_disabled_for_depth_one_stabilization"
+                    if request.extract_details and not ENABLE_DETAIL_ENRICHMENT
+                    else "request_disabled"
+                    if (
+                        request.extract_details
+                        and not request.enrich_detail_fields
+                    )
+                    else ""
+                ),
+                "enrichmentPagesPlanned": 0,
+                "enrichmentPagesRendered": 0,
+                "enrichmentPagesParsed": 0,
             }
         final_depth_rows = (
             merged_catalog_rows
@@ -14672,12 +14898,48 @@ async def crawl(
         soft_timeout_buffer_ms=request.soft_timeout_buffer_ms,
         max_discovery_runtime_ms=request.max_discovery_runtime_ms,
         max_detail_runtime_ms=request.max_detail_runtime_ms,
+        total_runtime_limit_explicit=request_field_was_explicitly_set(
+            request,
+            "max_runtime_ms",
+        ),
+        detail_runtime_limit_explicit=request_field_was_explicitly_set(
+            request,
+            "max_detail_runtime_ms",
+        ),
     )
     warnings: list[str] = []
     diagnostics = CrawlDiagnostics()
     diagnostics.extractDetailsRequested = bool(request.extract_details)
     diagnostics.candidateDiscoveryOnly = False
     diagnostics.searchApiReplayEnabled = bool(getattr(request, "replay_search_apis", True))
+    diagnostics.requestMaxRuntimeMs = (
+        int(request.max_runtime_ms)
+        if request_field_was_explicitly_set(request, "max_runtime_ms")
+        else None
+    )
+    diagnostics.requestMaxDetailRuntimeMs = (
+        int(request.max_detail_runtime_ms)
+        if request_field_was_explicitly_set(
+            request,
+            "max_detail_runtime_ms",
+        )
+        else None
+    )
+    diagnostics.modelCallCapRequested = request.max_model_calls_per_request
+    diagnostics.modelCallCapApplied = None
+    diagnostics.enrichmentEnabled = bool(
+        ENABLE_DETAIL_ENRICHMENT and request.enrich_detail_fields
+    )
+    diagnostics.enrichmentSkipped = bool(
+        request.extract_details and not diagnostics.enrichmentEnabled
+    )
+    diagnostics.enrichmentSkippedReason = (
+        "temporarily_disabled_for_depth_one_stabilization"
+        if request.extract_details and not ENABLE_DETAIL_ENRICHMENT
+        else "request_disabled"
+        if request.extract_details and not request.enrich_detail_fields
+        else ""
+    )
 
     if _browser is None:
         raise HTTPException(
@@ -15353,8 +15615,16 @@ async def crawl(
                         "base rows were preserved."
                     )
                 )
+            if detail_summary.stoppedByRuntimeBudget:
+                mark_partial(
+                    diagnostics=diagnostics,
+                    warnings=warnings,
+                    runtime=runtime,
+                    stage="detail_extraction",
+                    reason=detail_summary.detailStopReason,
+                )
             if (
-                request.enrich_detail_fields
+                detail_summary.enrichmentEnabled
                 and detail_summary.enrichmentPagesPlanned > 0
                 and detail_summary.enrichmentCompletionStatus
                 in {"partial", "skipped"}
@@ -15371,6 +15641,20 @@ async def crawl(
             diagnostics.detailRunMode = detail_summary.detailRunMode
             diagnostics.detailCapRequested = detail_summary.detailCapRequested
             diagnostics.detailCapApplied = detail_summary.detailCapApplied
+            diagnostics.requestMaxRuntimeMs = (
+                detail_summary.requestMaxRuntimeMs
+            )
+            diagnostics.requestMaxDetailRuntimeMs = (
+                detail_summary.requestMaxDetailRuntimeMs
+            )
+            diagnostics.modelCallCapRequested = (
+                detail_summary.modelCallCapRequested
+            )
+            diagnostics.modelCallCapApplied = (
+                detail_summary.modelCallCapApplied
+            )
+            diagnostics.detailStopReason = detail_summary.detailStopReason
+            diagnostics.detailStopSource = detail_summary.detailStopSource
             diagnostics.eligibleDetailCandidateCount = (
                 detail_summary.eligibleDetailCandidateCount
             )
@@ -15399,6 +15683,11 @@ async def crawl(
             diagnostics.detailSkippedReasons = detail_summary.detailSkippedReasons
             diagnostics.detailCompletionStatus = detail_summary.detailCompletionStatus
             diagnostics.depthOneReady = detail_summary.depthOneReady
+            diagnostics.enrichmentEnabled = detail_summary.enrichmentEnabled
+            diagnostics.enrichmentSkipped = detail_summary.enrichmentSkipped
+            diagnostics.enrichmentSkippedReason = (
+                detail_summary.enrichmentSkippedReason
+            )
             diagnostics.enrichmentPagesPlanned = detail_summary.enrichmentPagesPlanned
             diagnostics.enrichmentPagesRendered = detail_summary.enrichmentPagesRendered
             diagnostics.enrichmentPagesParsed = detail_summary.enrichmentPagesParsed

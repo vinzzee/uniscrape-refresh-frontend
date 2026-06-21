@@ -32,6 +32,12 @@ NORMALIZE_PROGRAM_TITLE_AWARD_ORDER = (
     .lower()
     not in {"0", "false", "no", "off"}
 )
+ENABLE_DETAIL_ENRICHMENT = (
+    os.getenv("ENABLE_DETAIL_ENRICHMENT", "0")
+    .strip()
+    .lower()
+    in {"1", "true", "yes", "on"}
+)
 
 
 # ---------------------------------------------------------------------------
