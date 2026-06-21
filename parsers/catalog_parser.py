@@ -6,6 +6,7 @@ from processing.normalization import (
     LEADING_PROGRAM_AWARD_RE,
     AWARD_CANONICAL_CASE,
     canonicalise_program_award,
+    clean_catalog_fee_values,
     normalize_program_title_award_order,
 )
 from parsers.json_recovery import (
@@ -145,7 +146,16 @@ def coerce_catalog_rows_from_payload(
             credits=catalog_row_field_value(item, "credits", "credit"),
             creditsUnit=catalog_row_field_value(item, "creditsUnit", "credits_unit", "creditUnit", "credit_unit"),
             duration=catalog_row_field_value(item, "duration", "length"),
-            fees=catalog_row_field_value(item, "fees", "fee", "tuition", "tuitionFees", "tuition_fees"),
+            fees=clean_catalog_fee_values(
+                catalog_row_field_value(
+                    item,
+                    "fees",
+                    "fee",
+                    "tuition",
+                    "tuitionFees",
+                    "tuition_fees",
+                )
+            ),
             location=catalog_row_field_value(
                 item,
                 "location",

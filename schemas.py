@@ -598,6 +598,12 @@ class CrawlDiagnostics(BaseModel):
     detailCapRequested: Optional[int] = None
     detailCapApplied: Optional[int] = None
     eligibleDetailCandidateCount: int = 0
+    baseRowsCreated: int = 0
+    baseFallbackRowsUsed: int = 0
+    finalRowsReturned: int = 0
+    rowsDroppedAfterCandidateDiscovery: int = 0
+    rowDropReasons: dict = Field(default_factory=dict)
+    rowPreservationStatus: str = "not_requested"
     detailReadyCandidatesAvailable: int = 0
     detailPagesPlanned: int = 0
     detailPagesSelected: int = 0
@@ -767,6 +773,11 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     consistencyReason: str = ""
     status: str = ""  # pending | running | succeeded | failed | skipped
     statusDetail: str = ""
+    detailStatus: str = "not_requested"
+    detailError: str = ""
+    detailSourceUsed: str = "base_listing_fallback"
+    detailFieldsMerged: List[str] = Field(default_factory=list)
+    baseFallbackUsed: bool = False
     httpStatus: int = 0
     pageType: str = "programme_detail"
     rawMarkdownChars: int = 0
@@ -871,6 +882,13 @@ class CrawlDetailExtractionSummary(BaseModel):
     detailCapRequested: Optional[int] = None
     detailCapApplied: Optional[int] = None
     eligibleDetailCandidateCount: int = 0
+    baseRowsCreated: int = 0
+    baseFallbackRowsUsed: int = 0
+    finalRowsReturned: int = 0
+    rowsDroppedAfterCandidateDiscovery: int = 0
+    rowDropReasons: dict = Field(default_factory=dict)
+    rowPreservationStatus: str = "not_requested"
+    depthOneStatus: str = "not_requested"
     nonAwardShortCourseRejectedCount: int = 0
     attempted: int = 0
     extracted: int = 0
@@ -973,6 +991,12 @@ class CrawlFrontendDiagnostics(BaseModel):
     detailCapRequested: Optional[int] = None
     detailCapApplied: Optional[int] = None
     eligibleDetailCandidateCount: int = 0
+    baseRowsCreated: int = 0
+    baseFallbackRowsUsed: int = 0
+    finalRowsReturned: int = 0
+    rowsDroppedAfterCandidateDiscovery: int = 0
+    rowDropReasons: dict = Field(default_factory=dict)
+    rowPreservationStatus: str = "not_requested"
     detailsPlanned: int = 0
     detailsAttempted: int = 0
     detailsSucceeded: int = 0

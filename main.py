@@ -69,6 +69,7 @@ from processing.normalization import (
     LEADING_PROGRAM_AWARD_RE,
     AWARD_CANONICAL_CASE,
     canonicalise_program_award,
+    clean_catalog_fee_values,
     clean_programme_title,
     normalize_program_title_award_order,
 )
@@ -1352,6 +1353,8 @@ def derive_depth_one_status(
     attempted = int(diagnostics.detailPagesAttempted or 0)
     succeeded = int(diagnostics.detailPagesSucceeded or 0)
     failed = int(diagnostics.detailPagesFailed or 0)
+    fallbacks = int(diagnostics.baseFallbackRowsUsed or 0)
+    dropped = int(diagnostics.rowsDroppedAfterCandidateDiscovery or 0)
 
     if planned <= 0:
         if diagnostics.partialResponse and diagnostics.failedStage:
@@ -1365,22 +1368,31 @@ def derive_depth_one_status(
             "No eligible programme detail candidates were available.",
         )
     if attempted <= 0:
-        return "failed", "No planned detail pages were attempted."
-    if succeeded <= 0 or final_output_count <= 0:
-        return "failed", "No programme detail page produced a final record."
+        if final_output_count > 0 and dropped == 0:
+            return (
+                "partial_fields",
+                "No planned detail pages were attempted; base rows were preserved.",
+            )
+        return "failed", "No planned detail pages were attempted and no fallback rows were available."
+    if final_output_count <= 0:
+        return "failed", "No final programme rows were available."
+    if dropped > 0:
+        return (
+            "incomplete_rows",
+            f"{dropped} row(s) were dropped after candidate discovery.",
+        )
     if (
         attempted < planned
-        or failed > 0
-        or diagnostics.partialResponse
     ):
-        reasons = []
-        if attempted < planned:
-            reasons.append(f"attempted {attempted} of {planned} planned pages")
-        if failed:
-            reasons.append(f"{failed} detail page(s) failed")
-        if diagnostics.partialReason:
-            reasons.append(diagnostics.partialReason)
-        return "partial", "; ".join(dict.fromkeys(reasons))
+        return (
+            "partial_fields",
+            f"Attempted {attempted} of {planned} planned detail pages; base rows were preserved.",
+        )
+    if failed > 0 or fallbacks > 0:
+        return (
+            "complete_with_fallbacks",
+            f"All rows were preserved; {fallbacks or failed} row(s) used seed/listing fallback data.",
+        )
     return "complete", "All planned detail pages produced final records."
 
 
@@ -1397,10 +1409,22 @@ def build_frontend_diagnostics(
         diagnostics=diagnostics,
         final_output_count=final_output_count,
     )
+    row_preservation_complete = (
+        diagnostics.rowPreservationStatus == "complete"
+        or (
+            diagnostics.rowPreservationStatus == "not_requested"
+            and diagnostics.rowsDroppedAfterCandidateDiscovery == 0
+            and final_output_count > 0
+        )
+    )
+    if row_preservation_complete and diagnostics.rowPreservationStatus == "not_requested":
+        diagnostics.rowPreservationStatus = "complete"
     diagnostics.depthOneStatus = depth_status
     diagnostics.depthOneStatusReason = depth_reason
     diagnostics.depthOneReady = bool(
-        depth_status == "complete" and diagnostics.depthOneReady
+        depth_status in {"complete", "complete_with_fallbacks", "partial_fields"}
+        and row_preservation_complete
+        and diagnostics.depthOneReady
     )
 
     rejected = [candidate for candidate in candidates if candidate.rejected]
@@ -1432,6 +1456,14 @@ def build_frontend_diagnostics(
         eligibleDetailCandidateCount=(
             diagnostics.eligibleDetailCandidateCount
         ),
+        baseRowsCreated=diagnostics.baseRowsCreated,
+        baseFallbackRowsUsed=diagnostics.baseFallbackRowsUsed,
+        finalRowsReturned=diagnostics.finalRowsReturned,
+        rowsDroppedAfterCandidateDiscovery=(
+            diagnostics.rowsDroppedAfterCandidateDiscovery
+        ),
+        rowDropReasons=diagnostics.rowDropReasons,
+        rowPreservationStatus=diagnostics.rowPreservationStatus,
         detailsPlanned=diagnostics.detailPagesPlanned,
         detailsAttempted=diagnostics.detailPagesAttempted,
         detailsSucceeded=diagnostics.detailPagesSucceeded,
@@ -1474,6 +1506,15 @@ def build_depth_one_summary_payload(
         "eligibleDetailCandidateCount": (
             source.eligibleDetailCandidateCount
         ),
+        "baseRowsCreated": source.baseRowsCreated,
+        "baseFallbackRowsUsed": source.baseFallbackRowsUsed,
+        "finalRowsReturned": source.finalRowsReturned,
+        "rowsDroppedAfterCandidateDiscovery": (
+            source.rowsDroppedAfterCandidateDiscovery
+        ),
+        "rowDropReasons": source.rowDropReasons,
+        "rowPreservationStatus": source.rowPreservationStatus,
+        "depthOneStatus": getattr(source, "depthOneStatus", "not_requested"),
         "detailsPlanned": source.detailPagesPlanned,
         "detailsAttempted": source.detailPagesAttempted,
         "detailsSucceeded": source.detailPagesSucceeded,
@@ -2307,10 +2348,10 @@ Level classification:
 - Use "Other" only when the level cannot fit the categories above.
 
 "department"
-Extract the department, school, academic unit, or subject department if explicitly stated. Use "" if not stated.
+Extract the department, school, academic unit, or subject department only when it is explicitly stated in a labelled field, breadcrumb, heading, metadata, structured record, or clearly associated programme section. Do not infer it from the programme title, subject words, marketing text, or general page content. Do not invent a department. Use "" if not explicitly stated.
 
 "faculty"
-Extract the higher-level faculty, college, institute, or division if explicitly stated. Use "" if not stated.
+Extract the higher-level faculty, college, institute, or division only when it is explicitly stated in a labelled field, breadcrumb, heading, metadata, structured record, or clearly associated programme section. Do not infer it from the programme title, subject words, marketing text, or general page content. Do not invent a faculty. Use "" if not explicitly stated.
 
 "location"
 Extract the physical campus, city, country, or delivery location if stated.
@@ -2552,6 +2593,7 @@ EXTRACTION RULES:
 - Programme-specific page data is stronger than shared enrichment data.
 - If scope is ambiguous, use "" rather than guessing.
 - If a field is not explicitly stated, return "".
+- Do not infer or invent department/faculty. Only extract them when the source explicitly identifies the academic unit.
 - Return every genuine academic programme found in the provided content. Do not arbitrarily truncate the programme list. If the content contains 9 genuine programme links, return 9 programme objects. If it contains 40 genuine programme cards, return 40 programme objects. Only skip duplicated or non-academic items such as navigation links, events, staff pages, blog posts, social media links, or generic admissions pages.
 - For the "description" field, extract source wording verbatim. Never summarize,
   paraphrase, rewrite, shorten, or merge unrelated sections. Use only the
@@ -2772,7 +2814,7 @@ CATALOG FIELDS:
 - credits: numeric or visible credit amount only, e.g. "180", "60", "360". Use "" if not listed.
 - creditsUnit: visible unit, e.g. "ECTS", "UK credits", "US credits", "Credit hours". Use "" if not listed.
 - duration: compact source-style text, e.g. "1 year full-time", "2 years part-time", "36 months". Use "" if not listed.
-- fees: compact visible source-style fee text. Preserve home/international distinctions, currencies, and per-year/per-semester wording. Do not calculate or convert.
+- fees: currency symbol/code plus visible numeric tuition amounts only. Remove labels, fee-status prose, per-year wording, and explanatory text. If multiple tuition amounts are visible, join them with " / ". Do not calculate, convert, or invent amounts. Exclude application, acceptance, reservation, registration, and deposit fees when tuition amounts are separately identifiable.
 - location: extract campus, city, country, delivery location, or study location if visible. Examples: "London", "Madrid", "Dubai Campus", "Main campus", "Online", "Colombo". If multiple locations are visible, preserve compact text such as "London / Online" or "Madrid and Valencia". Do not infer location from the university name unless it is explicitly visible in the source. Use "" if not listed.
 - language: extract language of delivery/instruction if visible. Examples: "English", "Spanish", "Chinese", "English and Spanish". Do not assume English just because the page is written in English. Do not infer language based on country. Use "" if not listed.
 - modeOfStudy: extract delivery/study mode if visible. Normalize clear values where possible: "On-campus", "Online", "Blended", "Hybrid", "Distance learning", or "Unknown". If the source says "face-to-face", "in person", or similar, normalize to "On-campus" if clear. If the source says "online", normalize to "Online". If the source says "blended" or "hybrid", use the matching wording. Do not confuse delivery mode with study load. Full-time/part-time usually belongs in duration unless the source only provides it as a mode field. If only "Full-time" or "Part-time" appears and no campus/online/blended information appears, it is acceptable to put that visible text in modeOfStudy, but do not invent delivery mode. Use "" if not listed.
@@ -2794,7 +2836,7 @@ RULES:
 - Do not include descriptions, intakes, entry requirements, English requirements, scholarships, or application details except scholarship text inseparable from fees.
 - Do not infer missing fees, credits, duration, URLs, location, language, or modeOfStudy. Use "" for missing fields.
 - Do not use unrelated fee/entry/English rows. Do not cross undergraduate/postgraduate, subject, campus, mode, or fee-status scopes.
-- Preserve fee status labels and never apply home/UK fees as international fees or vice versa.
+- Keep each visible tuition amount, but omit fee-status labels from the returned value.
 - If a value is ambiguous, use "".
 - If the page contains multiple courses/programmes, return one row per visible course.
 - If the page is a single course page, return one row.
@@ -2842,6 +2884,67 @@ def build_catalog_model_prompt_hash(
     )
 
     return stable_text_hash(f"system:{system_prompt}\n\nuser:{user_content}")
+
+
+def _normalise_academic_unit_evidence_text(value: str) -> str:
+    text = html.unescape(str(value or ""))
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def has_explicit_academic_unit_evidence(
+    source_content: str,
+    value: str,
+    field_name: str,
+) -> bool:
+    unit = _normalise_academic_unit_evidence_text(value)
+    source = _normalise_academic_unit_evidence_text(source_content)
+    if not unit or not source or unit not in source:
+        return False
+
+    labels = (
+        r"(?:department|school|academic\s+unit|subject\s+department)"
+        if field_name == "department"
+        else r"(?:faculty|college|institute|division)"
+    )
+    escaped_unit = re.escape(unit)
+    separator = r"[\s:|\"'`=_-]{0,20}"
+    if re.search(
+        rf"\b{labels}\b{separator}(?:of\s+)?{escaped_unit}\b",
+        source,
+    ):
+        return True
+    if re.search(
+        rf"\b{escaped_unit}\b{separator}\b{labels}\b",
+        source,
+    ):
+        return True
+
+    return bool(
+        re.search(labels, unit)
+        and re.search(rf"\b{escaped_unit}\b", source)
+    )
+
+
+def enforce_explicit_academic_units(
+    programmes: list[ExtractedProgram],
+    source_content: str,
+) -> tuple[list[ExtractedProgram], int]:
+    rejected = 0
+    for programme in programmes or []:
+        for field_name in ("department", "faculty"):
+            value = str(getattr(programme, field_name, "") or "").strip()
+            if value and not has_explicit_academic_unit_evidence(
+                source_content,
+                value,
+                field_name,
+            ):
+                setattr(programme, field_name, "")
+                rejected += 1
+    return programmes, rejected
+
 
 async def run_catalog_model_extraction(
     markdown: str,
@@ -2986,6 +3089,15 @@ async def run_programme_model_extraction(
         raw_programs,
         max_programmes=max_programmes,
     )
+    programmes, rejected_academic_units = enforce_explicit_academic_units(
+        programmes,
+        markdown,
+    )
+    if rejected_academic_units:
+        extraction_warnings.append(
+            f"Removed {rejected_academic_units} department/faculty value(s) "
+            "without explicit source evidence."
+        )
     programmes, rejected_descriptions = enforce_verbatim_programme_descriptions(
         programmes,
         markdown,
@@ -7994,7 +8106,19 @@ def merge_catalog_row(
         str(merged.get("levelOfStudy") or ""),
         str(merged.get("courseName") or ""),
     )
+    merged["fees"] = clean_catalog_fee_values(str(merged.get("fees") or ""))
     return CatalogCourseRow(**merged)
+
+
+def merged_detail_field_names(base, merged) -> list[str]:
+    base_data = _model_to_dict(base)
+    merged_data = _model_to_dict(merged)
+    return [
+        field_name
+        for field_name, value in merged_data.items()
+        if str(value or "").strip()
+        and str(value or "").strip() != str(base_data.get(field_name) or "").strip()
+    ]
 
 
 def _records_match(base, detail) -> bool:
@@ -8357,6 +8481,8 @@ def apply_scoped_enrichment_rules(
             "sourceTextSnippet": best_rule.sourceTextSnippet,
         }
 
+    if extraction_mode == "catalog":
+        data["fees"] = clean_catalog_fee_values(str(data.get("fees") or ""))
     model = CatalogCourseRow(**data) if extraction_mode == "catalog" else ExtractedProgram(**data)
     return model, field_sources, {
         "rulesMatched": matched_count,
@@ -9299,6 +9425,8 @@ async def run_detail_extraction(
     request: CrawlRequest,
     warnings: list[str],
     runtime: Optional[CrawlRuntimeBudget] = None,
+    base_programmes: Optional[list[ExtractedProgram]] = None,
+    base_catalog_rows: Optional[list[CatalogCourseRow]] = None,
 ) -> tuple[
     list[ExtractedProgram],
     list[CatalogCourseRow],
@@ -9370,8 +9498,64 @@ async def run_detail_extraction(
         for task in diagnostics
         if "non_award_short_course" in (task.qualityFlags or [])
     )
-    extracted_programmes: list[ExtractedProgram] = []
-    extracted_catalog_rows: list[CatalogCourseRow] = []
+    extracted_programmes: list[ExtractedProgram] = list(base_programmes or [])
+    extracted_catalog_rows: list[CatalogCourseRow] = list(base_catalog_rows or [])
+    task_record_indices: dict[int, int] = {}
+
+    for candidate, diagnostic in selected_tasks:
+        if extraction_mode == "catalog":
+            candidate_base = catalog_row_from_candidate(candidate)
+            match_index = next(
+                (
+                    index
+                    for index, row in enumerate(extracted_catalog_rows)
+                    if _records_match(row, candidate_base)
+                ),
+                None,
+            )
+            if match_index is None:
+                extracted_catalog_rows.append(candidate_base)
+                match_index = len(extracted_catalog_rows) - 1
+            else:
+                extracted_catalog_rows[match_index] = merge_catalog_row(
+                    extracted_catalog_rows[match_index],
+                    candidate_base,
+                    source_url=candidate_base.courseUrl,
+                )
+            base_record = extracted_catalog_rows[match_index]
+        else:
+            candidate_base = audit_programme_from_candidate(candidate)
+            match_index = next(
+                (
+                    index
+                    for index, programme in enumerate(extracted_programmes)
+                    if _records_match(programme, candidate_base)
+                ),
+                None,
+            )
+            if match_index is None:
+                extracted_programmes.append(candidate_base)
+                match_index = len(extracted_programmes) - 1
+            else:
+                extracted_programmes[match_index] = merge_audit_programme(
+                    extracted_programmes[match_index],
+                    candidate_base,
+                    source_url=candidate_base.url,
+                )
+            base_record = extracted_programmes[match_index]
+
+        task_record_indices[diagnostic.taskIndex] = match_index
+        diagnostic.detailStatus = "not_requested"
+        diagnostic.detailSourceUsed = "base_listing_fallback"
+        diagnostic.baseFallbackUsed = True
+        diagnostic.parsedResult = base_record.model_dump()
+
+    active_records = (
+        extracted_catalog_rows
+        if extraction_mode == "catalog"
+        else extracted_programmes
+    )
+    summary.baseRowsCreated = len(active_records)
     field_enrichment_cache: dict = {}
     pending_enrichment_inputs: list[dict] = []
     active_context = context
@@ -9379,6 +9563,21 @@ async def run_detail_extraction(
 
     def finalize_task(diag: CrawlDetailExtractionDiagnostic, started: float):
         diag.taskElapsedMs = int((time.monotonic() - started) * 1000)
+        if diag.status == "succeeded":
+            if diag.detailStatus == "not_requested":
+                diag.detailStatus = "success"
+            diag.detailError = ""
+        elif diag.status == "failed":
+            diag.detailStatus = "failed"
+            diag.detailError = diag.errorMessage or diag.error
+            diag.detailSourceUsed = "base_listing_fallback"
+            diag.baseFallbackUsed = True
+        elif diag.status == "skipped":
+            diag.detailStatus = "skipped"
+            diag.detailError = diag.skipReason or diag.errorMessage or diag.error
+            if diag.selected:
+                diag.detailSourceUsed = "base_listing_fallback"
+                diag.baseFallbackUsed = True
 
     def record_recoverable_error(
         *,
@@ -9897,9 +10096,23 @@ async def run_detail_extraction(
                 detail_record.ucasEntryRequirements = ucas_value
 
             merge_started = time.monotonic()
+            record_index = task_record_indices.get(diag.taskIndex)
             if extraction_mode == "catalog":
+                base_row = (
+                    extracted_catalog_rows[record_index]
+                    if record_index is not None
+                    and 0 <= record_index < len(extracted_catalog_rows)
+                    else catalog_row_from_candidate(candidate_for_merge)
+                )
+                if (
+                    page_title
+                    and candidate_for_merge.name == page_title
+                    and normalise_candidate_name(base_row.courseName)
+                    == normalise_candidate_name(candidate.name)
+                ):
+                    base_row.courseName = page_title
                 merged_row = merge_catalog_row(
-                    catalog_row_from_candidate(candidate_for_merge),
+                    base_row,
                     detail_record,
                     source_url=resolved_url,
                 )
@@ -9914,6 +10127,23 @@ async def run_detail_extraction(
                     diag.cleanedTitle = cleaned_name
                     diag.titleCleanupReason = cleanup_reason
                 diag.mergeElapsedMs = int((time.monotonic() - merge_started) * 1000)
+                diag.detailFieldsMerged = merged_detail_field_names(
+                    base_row,
+                    merged_row,
+                )
+                diag.detailStatus = (
+                    "success" if diag.detailFieldsMerged else "partial"
+                )
+                diag.detailSourceUsed = (
+                    "merged" if diag.detailFieldsMerged else "detail_page"
+                )
+                diag.baseFallbackUsed = False
+                if record_index is None:
+                    extracted_catalog_rows.append(merged_row)
+                    record_index = len(extracted_catalog_rows) - 1
+                    task_record_indices[diag.taskIndex] = record_index
+                else:
+                    extracted_catalog_rows[record_index] = merged_row
                 if request.enrich_detail_fields:
                     target_fields = critical_detail_fields_missing(
                         merged_row,
@@ -9928,11 +10158,11 @@ async def run_detail_extraction(
                         mode=merged_row.modeOfStudy,
                     )
                     pending_enrichment_inputs.append({
-                        "programmeKey": f"catalog:{len(extracted_catalog_rows)}:{resolved_url}",
+                        "programmeKey": f"catalog:{record_index}:{resolved_url}",
                         "programmeName": merged_row.courseName,
                         "programmeUrl": resolved_url,
                         "record": merged_row,
-                        "recordIndex": len(extracted_catalog_rows),
+                        "recordIndex": record_index,
                         "targetFields": target_fields,
                         "links": list(render_meta.get("links") or []),
                         "programmeContext": programme_context,
@@ -9946,12 +10176,24 @@ async def run_detail_extraction(
                     diag.fieldSources = build_detail_field_sources(
                         merged_row, resolved_url, extraction_mode
                     )
-                extracted_catalog_rows.append(merged_row)
                 diag.extractedProgrammeName = merged_row.courseName
                 diag.parsedResult = merged_row.model_dump()
             else:
+                base_programme = (
+                    extracted_programmes[record_index]
+                    if record_index is not None
+                    and 0 <= record_index < len(extracted_programmes)
+                    else audit_programme_from_candidate(candidate_for_merge)
+                )
+                if (
+                    page_title
+                    and candidate_for_merge.name == page_title
+                    and normalise_candidate_name(base_programme.name)
+                    == normalise_candidate_name(candidate.name)
+                ):
+                    base_programme.name = page_title
                 merged_programme = merge_audit_programme(
-                    audit_programme_from_candidate(candidate_for_merge),
+                    base_programme,
                     detail_record,
                     source_url=resolved_url,
                 )
@@ -9966,6 +10208,23 @@ async def run_detail_extraction(
                     diag.cleanedTitle = cleaned_name
                     diag.titleCleanupReason = cleanup_reason
                 diag.mergeElapsedMs = int((time.monotonic() - merge_started) * 1000)
+                diag.detailFieldsMerged = merged_detail_field_names(
+                    base_programme,
+                    merged_programme,
+                )
+                diag.detailStatus = (
+                    "success" if diag.detailFieldsMerged else "partial"
+                )
+                diag.detailSourceUsed = (
+                    "merged" if diag.detailFieldsMerged else "detail_page"
+                )
+                diag.baseFallbackUsed = False
+                if record_index is None:
+                    extracted_programmes.append(merged_programme)
+                    record_index = len(extracted_programmes) - 1
+                    task_record_indices[diag.taskIndex] = record_index
+                else:
+                    extracted_programmes[record_index] = merged_programme
                 if request.enrich_detail_fields:
                     target_fields = critical_detail_fields_missing(
                         merged_programme,
@@ -9981,11 +10240,11 @@ async def run_detail_extraction(
                         broad_subject=merged_programme.broad_subject,
                     )
                     pending_enrichment_inputs.append({
-                        "programmeKey": f"audit:{len(extracted_programmes)}:{resolved_url}",
+                        "programmeKey": f"audit:{record_index}:{resolved_url}",
                         "programmeName": merged_programme.name,
                         "programmeUrl": resolved_url,
                         "record": merged_programme,
-                        "recordIndex": len(extracted_programmes),
+                        "recordIndex": record_index,
                         "targetFields": target_fields,
                         "links": list(render_meta.get("links") or []),
                         "programmeContext": programme_context,
@@ -9999,7 +10258,6 @@ async def run_detail_extraction(
                     diag.fieldSources = build_detail_field_sources(
                         merged_programme, resolved_url, extraction_mode
                     )
-                extracted_programmes.append(merged_programme)
                 diag.extractedProgrammeName = merged_programme.name
                 diag.parsedResult = merged_programme.model_dump()
 
@@ -10199,6 +10457,22 @@ async def run_detail_extraction(
                 extraction_mode,
             )
 
+    for diagnostic in diagnostics:
+        if diagnostic.status == "skipped":
+            diagnostic.detailStatus = "skipped"
+            diagnostic.detailError = (
+                diagnostic.skipReason
+                or diagnostic.errorMessage
+                or diagnostic.error
+            )
+            if diagnostic.selected:
+                diagnostic.detailSourceUsed = "base_listing_fallback"
+                diagnostic.baseFallbackUsed = True
+
+    if extraction_mode == "catalog":
+        for row in extracted_catalog_rows:
+            row.fees = clean_catalog_fee_values(row.fees)
+
     summary.detailTotalTaskElapsedMs = sum(task.taskElapsedMs for task in diagnostics)
     summary.detailTotalRenderElapsedMs = sum(task.renderElapsedMs for task in diagnostics)
     summary.detailTotalAccordionExpansionElapsedMs = sum(
@@ -10242,6 +10516,33 @@ async def run_detail_extraction(
         reason = task.skipReason or task.statusDetail or "unspecified"
         skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
     summary.detailSkippedReasons = skipped_reasons
+    summary.baseFallbackRowsUsed = len({
+        task_record_indices[task.taskIndex]
+        for task in selected_diagnostics
+        if task.taskIndex in task_record_indices
+        and task.baseFallbackUsed
+    })
+    final_records = (
+        extracted_catalog_rows
+        if extraction_mode == "catalog"
+        else extracted_programmes
+    )
+    summary.finalRowsReturned = len(final_records)
+    summary.rowsDroppedAfterCandidateDiscovery = sum(
+        1
+        for _candidate, task in selected_tasks
+        if task.taskIndex not in task_record_indices
+    )
+    summary.rowDropReasons = (
+        {"missing base row": summary.rowsDroppedAfterCandidateDiscovery}
+        if summary.rowsDroppedAfterCandidateDiscovery
+        else {}
+    )
+    summary.rowPreservationStatus = (
+        "complete"
+        if summary.rowsDroppedAfterCandidateDiscovery == 0
+        else "incomplete"
+    )
 
     if summary.detailPagesPlanned <= 0:
         summary.detailCompletionStatus = "failed"
@@ -10249,20 +10550,19 @@ async def run_detail_extraction(
         summary.detailCompletionStatus = "partial"
     else:
         summary.detailCompletionStatus = "complete"
+    if summary.detailPagesPlanned <= 0:
+        summary.depthOneStatus = "skipped"
+    elif summary.rowsDroppedAfterCandidateDiscovery > 0:
+        summary.depthOneStatus = "incomplete_rows"
+    elif summary.detailPagesFailed > 0 or summary.baseFallbackRowsUsed > 0:
+        summary.depthOneStatus = "complete_with_fallbacks"
+    elif summary.detailPagesAttempted < summary.detailPagesPlanned:
+        summary.depthOneStatus = "partial_fields"
+    else:
+        summary.depthOneStatus = "complete"
     summary.depthOneReady = bool(
-        summary.detailCompletionStatus == "complete"
-        and summary.detailPagesFailed == 0
-        and (
-            (
-                request.enrich_detail_fields
-                and summary.enrichmentCompletionStatus
-                in {"complete", "not_applicable"}
-            )
-            or (
-                not request.enrich_detail_fields
-                and summary.enrichmentCompletionStatus == "skipped"
-            )
-        )
+        summary.rowPreservationStatus == "complete"
+        and summary.finalRowsReturned >= summary.baseRowsCreated
     )
     closed_context_ids: set[int] = set()
     for recovery_context in recovery_contexts:
@@ -14103,6 +14403,8 @@ async def extract(
             base_catalog_rows,
             detail_catalog_rows,
         )
+        for row in merged_catalog_rows:
+            row.fees = clean_catalog_fee_values(row.fees)
 
         depth_summary = build_depth_one_summary_payload(
             summary=(
@@ -14128,6 +14430,12 @@ async def extract(
                 "detailCapRequested": request.max_detail_pages,
                 "detailCapApplied": applied_cap,
                 "eligibleDetailCandidateCount": 0,
+                "baseRowsCreated": len(
+                    base_catalog_rows
+                    if extraction_mode == "catalog"
+                    else base_programmes
+                ),
+                "baseFallbackRowsUsed": 0,
                 "detailsPlanned": 0,
                 "detailsAttempted": 0,
                 "detailsSucceeded": 0,
@@ -14135,7 +14443,44 @@ async def extract(
                 "detailsSkipped": 0,
                 "detailSkippedReasons": {},
                 "detailCompletionStatus": "failed",
+                "finalRowsReturned": len(
+                    merged_catalog_rows
+                    if extraction_mode == "catalog"
+                    else merged_programmes
+                ),
+                "rowsDroppedAfterCandidateDiscovery": 0,
+                "rowDropReasons": {},
+                "rowPreservationStatus": "complete",
             }
+        final_depth_rows = (
+            merged_catalog_rows
+            if extraction_mode == "catalog"
+            else merged_programmes
+        )
+        depth_summary["baseRowsCreated"] = max(
+            int(depth_summary.get("baseRowsCreated", 0) or 0),
+            len(base_catalog_rows if extraction_mode == "catalog" else base_programmes),
+        )
+        depth_summary["finalRowsReturned"] = len(final_depth_rows)
+        depth_summary["rowsDroppedAfterCandidateDiscovery"] = max(
+            0,
+            int(depth_summary.get("baseRowsCreated", 0) or 0)
+            - len(final_depth_rows),
+        )
+        depth_summary["rowDropReasons"] = (
+            {
+                "missing final fallback row": (
+                    depth_summary["rowsDroppedAfterCandidateDiscovery"]
+                )
+            }
+            if depth_summary["rowsDroppedAfterCandidateDiscovery"]
+            else {}
+        )
+        depth_summary["rowPreservationStatus"] = (
+            "complete"
+            if depth_summary["rowsDroppedAfterCandidateDiscovery"] == 0
+            else "incomplete"
+        )
         depth_debug = {}
         if request.debug:
             depth_debug = {
@@ -14877,57 +15222,85 @@ async def crawl(
         extracted_catalog_rows: list[CatalogCourseRow] = []
         model_used = OPENROUTER_MODEL
 
-        if not request.extract_details:
-            diagnostics.normalExtractionAttempted = True
-            diagnostics.detailExtractionAttempted = False
-            diagnostics.finalOutputSource = "seed_listing_model_extraction"
-            try:
-                (
-                    extracted_programmes,
-                    extracted_catalog_rows,
-                    model_used,
-                    model_warnings,
-                    seed_extraction_debug,
-                ) = await run_normal_seed_extraction_from_crawl_page(
-                    page=page,
-                    seed_url=url_str,
-                    page_type=root_page_type,
-                    extraction_mode=extraction_mode,
-                    filtered_links=filtered_links,
-                    api_diagnostics=api_diagnostics,
+        diagnostics.normalExtractionAttempted = True
+        diagnostics.detailExtractionAttempted = False
+        diagnostics.finalOutputSource = (
+            "seed_listing_plus_depth_one"
+            if request.extract_details
+            else "seed_listing_model_extraction"
+        )
+        try:
+            (
+                extracted_programmes,
+                extracted_catalog_rows,
+                model_used,
+                model_warnings,
+                seed_extraction_debug,
+            ) = await run_normal_seed_extraction_from_crawl_page(
+                page=page,
+                seed_url=url_str,
+                page_type=root_page_type,
+                extraction_mode=extraction_mode,
+                filtered_links=filtered_links,
+                api_diagnostics=api_diagnostics,
+            )
+            diagnostics.rawMarkdownChars = max(
+                diagnostics.rawMarkdownChars,
+                int(seed_extraction_debug.get("markdownChars", 0)),
+            )
+            warnings.extend(model_warnings or [])
+            if request.debug:
+                warnings.extend(
+                    (
+                        seed_extraction_debug.get("catalog") or {}
+                    ).get("parserWarnings") or []
                 )
-                diagnostics.rawMarkdownChars = max(
-                    diagnostics.rawMarkdownChars,
-                    int(seed_extraction_debug.get("markdownChars", 0)),
-                )
-                warnings.extend(model_warnings or [])
-                if request.debug:
-                    warnings.extend(
-                        (
-                            seed_extraction_debug.get("catalog") or {}
-                        ).get("parserWarnings") or []
-                    )
-                diagnostics.normalExtractionSucceeded = bool(
-                    extracted_catalog_rows
-                    if extraction_mode == "catalog"
-                    else extracted_programmes
-                )
-            except Exception as exc:
-                diagnostics.normalExtractionSucceeded = False
-                diagnostics.finalOutputSource = (
-                    "seed_listing_model_extraction_failed"
-                )
-                warnings.append(
-                    "Normal seed/listing extraction returned no final rows: "
-                    f"{str(exc)[:300]}"
-                )
+            diagnostics.normalExtractionSucceeded = bool(
+                extracted_catalog_rows
+                if extraction_mode == "catalog"
+                else extracted_programmes
+            )
+        except Exception as exc:
+            diagnostics.normalExtractionSucceeded = False
+            diagnostics.finalOutputSource = (
+                "seed_listing_plus_depth_one_fallback"
+                if request.extract_details
+                else "seed_listing_model_extraction_failed"
+            )
+            warnings.append(
+                "Normal seed/listing extraction returned no final rows: "
+                f"{str(exc)[:300]}"
+            )
+
+        extracted_programmes, rejected_base_programmes = (
+            filter_generic_depth_one_records(
+                extracted_programmes,
+                allow_non_award_short_courses=bool(
+                    request.include_non_award_short_courses
+                ),
+            )
+        )
+        extracted_catalog_rows, rejected_base_catalog_rows = (
+            filter_generic_depth_one_records(
+                extracted_catalog_rows,
+                allow_non_award_short_courses=bool(
+                    request.include_non_award_short_courses
+                ),
+            )
+        )
+        rejected_base_rows = (
+            rejected_base_programmes + rejected_base_catalog_rows
+        )
+        if rejected_base_rows:
+            warnings.append(
+                f"Rejected {rejected_base_rows} generic/non-programme base "
+                "row(s) before Depth-1 enrichment."
+            )
 
         if request.extract_details:
             diagnostics.detailExtractionEnabled = True
             diagnostics.detailExtractionAttempted = True
-            diagnostics.normalExtractionAttempted = False
-            diagnostics.normalExtractionSucceeded = False
-            diagnostics.finalOutputSource = "depth_one_detail_extraction"
+            diagnostics.finalOutputSource = "seed_listing_plus_depth_one"
 
             ready_candidates = [
                 c for c in programme_candidates
@@ -14957,57 +15330,41 @@ async def crawl(
                 request=request,
                 warnings=warnings,
                 runtime=runtime,
+                base_programmes=extracted_programmes,
+                base_catalog_rows=extracted_catalog_rows,
             )
 
             if detail_summary.detailPagesFailed > 0:
-                mark_partial(
-                    diagnostics=diagnostics,
-                    warnings=warnings,
-                    runtime=runtime,
-                    stage="detail_extraction",
-                    reason=(
-                        f"{detail_summary.detailPagesFailed} of "
-                        f"{detail_summary.detailPagesPlanned} planned detail "
-                        "page(s) failed to produce a final record."
-                    ),
+                warnings.append(
+                    f"{detail_summary.detailPagesFailed} detail page(s) failed; "
+                    "their seed/listing fallback rows were preserved."
                 )
-            elif detail_summary.detailCompletionStatus == "partial":
-                mark_partial(
-                    diagnostics=diagnostics,
-                    warnings=warnings,
-                    runtime=runtime,
-                    stage="detail_extraction",
-                    reason=(
-                        (
-                            "Depth-1 detail extraction stopped because the "
-                            f"{detail_summary.stoppedReason}."
-                        )
-                        if detail_summary.stoppedByRuntimeBudget
-                        else (
-                            "Depth-1 detail extraction was partial: "
-                            f"attempted {detail_summary.detailPagesAttempted} "
-                            f"of {detail_summary.detailPagesPlanned} planned "
-                            "pages."
-                        )
-                    ),
+            if detail_summary.detailCompletionStatus == "partial":
+                warnings.append(
+                    (
+                        "Depth-1 detail fields are partial because the runtime "
+                        f"limit stopped detail work: {detail_summary.stoppedReason}."
+                    )
+                    if detail_summary.stoppedByRuntimeBudget
+                    else (
+                        "Depth-1 detail fields are partial: attempted "
+                        f"{detail_summary.detailPagesAttempted} of "
+                        f"{detail_summary.detailPagesPlanned} planned pages; "
+                        "base rows were preserved."
+                    )
                 )
-            elif (
+            if (
                 request.enrich_detail_fields
                 and detail_summary.enrichmentPagesPlanned > 0
                 and detail_summary.enrichmentCompletionStatus
                 in {"partial", "skipped"}
             ):
-                mark_partial(
-                    diagnostics=diagnostics,
-                    warnings=warnings,
-                    runtime=runtime,
-                    stage="field_enrichment",
-                    reason=(
-                        "Depth-1 enrichment was "
-                        f"{detail_summary.enrichmentCompletionStatus}: parsed "
-                        f"{detail_summary.enrichmentPagesParsed} of "
-                        f"{detail_summary.enrichmentPagesPlanned} planned pages."
-                    ),
+                warnings.append(
+                    "Depth-1 field enrichment was "
+                    f"{detail_summary.enrichmentCompletionStatus}: parsed "
+                    f"{detail_summary.enrichmentPagesParsed} of "
+                    f"{detail_summary.enrichmentPagesPlanned} planned pages; "
+                    "existing row fields were preserved."
                 )
 
             diagnostics.detailPagesPlanned = detail_summary.detailPagesPlanned
@@ -15016,6 +15373,18 @@ async def crawl(
             diagnostics.detailCapApplied = detail_summary.detailCapApplied
             diagnostics.eligibleDetailCandidateCount = (
                 detail_summary.eligibleDetailCandidateCount
+            )
+            diagnostics.baseRowsCreated = detail_summary.baseRowsCreated
+            diagnostics.baseFallbackRowsUsed = (
+                detail_summary.baseFallbackRowsUsed
+            )
+            diagnostics.finalRowsReturned = detail_summary.finalRowsReturned
+            diagnostics.rowsDroppedAfterCandidateDiscovery = (
+                detail_summary.rowsDroppedAfterCandidateDiscovery
+            )
+            diagnostics.rowDropReasons = detail_summary.rowDropReasons
+            diagnostics.rowPreservationStatus = (
+                detail_summary.rowPreservationStatus
             )
             diagnostics.detailPagesSelected = detail_summary.detailPagesSelected
             diagnostics.detailPagesAttempted = detail_summary.detailPagesAttempted

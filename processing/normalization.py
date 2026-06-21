@@ -2,6 +2,77 @@ import re
 
 from config import NORMALIZE_PROGRAM_TITLE_AWARD_ORDER
 
+CATALOG_FEE_AMOUNT_RE = re.compile(
+    r"""
+    (?:
+        (?P<prefix>
+            GBP|USD|EUR|AUD|CAD|SGD|MYR|JPY|INR|NZD|HKD|RM|
+            US\$|A\$|C\$|S\$|NZ\$|HK\$|£|€|¥|₹|\$
+        )
+        \s*
+        (?P<amount>\d+(?:[,\s]\d{3})*(?:\.\d{1,2})?)
+    )
+    |
+    (?:
+        (?P<suffix_amount>\d+(?:[,\s]\d{3})*(?:\.\d{1,2})?)
+        \s*
+        (?P<suffix>GBP|USD|EUR|AUD|CAD|SGD|MYR|JPY|INR|NZD|HKD)
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+CATALOG_NON_TUITION_FEE_RE = re.compile(
+    r"\b(application|acceptance|reservation|registration|enrolment|enrollment|"
+    r"deposit|booking|administration|admin)\s+fee\b",
+    re.IGNORECASE,
+)
+
+
+def clean_catalog_fee_values(value: str) -> str:
+    """
+    Reduce catalog fee prose to visible currency amounts without calculating.
+
+    Audit mode keeps its richer, separately scoped fee fields; this helper is
+    intentionally for the lightweight catalog ``fees`` column only.
+    """
+    text = " ".join(str(value or "").replace("\n", " | ").split()).strip()
+    if not text:
+        return ""
+
+    values: list[str] = []
+    seen: set[str] = set()
+    for match in CATALOG_FEE_AMOUNT_RE.finditer(text):
+        context_start = max(
+            text.rfind("|", 0, match.start()),
+            text.rfind(";", 0, match.start()),
+            text.rfind(".", 0, match.start()),
+        )
+        local_prefix = text[context_start + 1:match.start()]
+        nearest_label = local_prefix[-80:]
+        if (
+            CATALOG_NON_TUITION_FEE_RE.search(nearest_label)
+            and not re.search(r"\b(tuition|course)\s+fees?\b", nearest_label, re.IGNORECASE)
+        ):
+            continue
+
+        currency = match.group("prefix") or match.group("suffix") or ""
+        amount = match.group("amount") or match.group("suffix_amount") or ""
+        currency = currency.upper()
+        symbol_currency = currency in {"£", "€", "¥", "₹", "$"} or currency.endswith("$")
+        cleaned = (
+            f"{currency}{amount}"
+            if symbol_currency
+            else f"{currency} {amount}"
+        )
+        dedupe_key = cleaned.lower()
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        values.append(cleaned)
+
+    return " / ".join(values)
+
 TRAILING_PROGRAM_AWARD_RE = re.compile(
     r"""
     ^(?P<subject>.+?)

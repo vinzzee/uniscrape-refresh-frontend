@@ -409,7 +409,59 @@ class DepthOneFoundationTests(unittest.TestCase):
         self.assertEqual(merged.levelOfStudy, "Bachelors")
         self.assertEqual(merged.location, "London")
         self.assertEqual(merged.duration, "3 years full-time")
-        self.assertEqual(merged.fees, "GBP 18,000 per year")
+        self.assertEqual(merged.fees, "GBP 18,000")
+
+    def test_catalog_fee_cleaning_keeps_only_currency_amounts(self):
+        self.assertEqual(
+            main.clean_catalog_fee_values(
+                "June Fees: UK/EU citizens – £9,535 per annum | "
+                "October Fees: UK/EU citizens £9,790 per annum"
+            ),
+            "£9,535 / £9,790",
+        )
+        self.assertEqual(
+            main.clean_catalog_fee_values(
+                "UK £12,744 (Full Time), £6,372 (Part Time) "
+                "International £24,952 (Full Time), £12,476 (Part Time)"
+            ),
+            "£12,744 / £6,372 / £24,952 / £12,476",
+        )
+        self.assertEqual(
+            main.clean_catalog_fee_values(
+                "Local RM 62,820 International RM 73,935"
+            ),
+            "RM 62,820 / RM 73,935",
+        )
+
+    def test_unlabelled_department_and_faculty_are_removed(self):
+        programmes, rejected = main.enforce_explicit_academic_units(
+            [
+                ExtractedProgram(
+                    name="Business Management BA",
+                    department="Business",
+                    faculty="Creative Arts",
+                )
+            ],
+            "# Business Management BA\n\nBuild practical management skills.",
+        )
+        self.assertEqual(programmes[0].department, "")
+        self.assertEqual(programmes[0].faculty, "")
+        self.assertEqual(rejected, 2)
+
+    def test_explicit_academic_unit_evidence_is_preserved(self):
+        programmes, rejected = main.enforce_explicit_academic_units(
+            [
+                ExtractedProgram(
+                    name="Business Management BA",
+                    department="Business",
+                    faculty="Arts and Humanities",
+                )
+            ],
+            "School of Business | Faculty: Arts and Humanities",
+        )
+        self.assertEqual(programmes[0].department, "Business")
+        self.assertEqual(programmes[0].faculty, "Arts and Humanities")
+        self.assertEqual(rejected, 0)
 
     def test_catalog_merge_preserves_foundation_level_and_url(self):
         source_url = "https://example.edu/courses/foundation-art"
@@ -1108,6 +1160,9 @@ class DepthOneFoundationTests(unittest.TestCase):
             detailPagesSkipped=0,
             detailCompletionStatus="complete",
             depthOneReady=True,
+            baseRowsCreated=2,
+            finalRowsReturned=2,
+            rowPreservationStatus="complete",
         )
         summary = main.build_frontend_diagnostics(
             extract_details=True,
@@ -1125,19 +1180,21 @@ class DepthOneFoundationTests(unittest.TestCase):
 
         diagnostics.detailPagesSucceeded = 1
         diagnostics.detailPagesFailed = 1
-        diagnostics.partialResponse = True
-        diagnostics.partialReason = "1 detail page failed."
-        diagnostics.depthOneReady = False
+        diagnostics.baseFallbackRowsUsed = 1
         partial_summary = main.build_frontend_diagnostics(
             extract_details=True,
             candidates=candidates,
             diagnostics=diagnostics,
-            final_output_count=1,
+            final_output_count=2,
             warnings=[],
         )
-        self.assertEqual(partial_summary.depthOneStatus, "partial")
-        self.assertTrue(partial_summary.partial)
-        self.assertFalse(partial_summary.depthOneReady)
+        self.assertEqual(
+            partial_summary.depthOneStatus,
+            "complete_with_fallbacks",
+        )
+        self.assertFalse(partial_summary.partial)
+        self.assertTrue(partial_summary.depthOneReady)
+        self.assertEqual(partial_summary.baseFallbackRowsUsed, 1)
 
     def test_frontend_diagnostics_skips_when_no_eligible_candidates(self):
         short_course = detail_candidate(
@@ -1985,17 +2042,164 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             main.build_detail_markdown_with_diagnostics = original_markdown
             main.extract_single_catalog_row_from_detail_markdown = original_extract
 
-        self.assertEqual(
-            len(rows),
-            1,
-            [(task.status, task.statusDetail, task.errorMessage) for task in tasks],
-        )
+        self.assertEqual(len(rows), 3)
         self.assertEqual(summary.detailModelFailureCount, 1)
         self.assertEqual(summary.detailJsonParseFailureCount, 1)
         self.assertEqual(summary.detailPagesAttempted, 3)
         self.assertEqual(summary.detailCompletionStatus, "complete")
+        self.assertEqual(summary.baseRowsCreated, 3)
+        self.assertEqual(summary.baseFallbackRowsUsed, 2)
+        self.assertEqual(summary.finalRowsReturned, 3)
+        self.assertEqual(summary.rowsDroppedAfterCandidateDiscovery, 0)
+        self.assertEqual(summary.rowPreservationStatus, "complete")
         self.assertEqual([task.status for task in tasks].count("failed"), 2)
         self.assertEqual([task.status for task in tasks].count("succeeded"), 1)
+        failed_tasks = [task for task in tasks if task.status == "failed"]
+        self.assertTrue(all(task.baseFallbackUsed for task in failed_tasks))
+        self.assertTrue(all(task.detailStatus == "failed" for task in failed_tasks))
+
+    async def test_nine_candidates_with_five_detail_successes_return_nine_rows(self):
+        candidates = [
+            detail_candidate(
+                f"Creative Programme {index} BA",
+                f"https://example.edu/courses/creative-programme-{index}-ba",
+            )
+            for index in range(9)
+        ]
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            max_detail_pages=None,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+        original_markdown = main.build_detail_markdown_with_diagnostics
+        original_extract = main.extract_single_catalog_row_from_detail_markdown
+
+        async def fake_render(context, url, warnings, expand_accordions=True):
+            return (
+                "<main><h1>Creative Programme BA</h1>"
+                "<p>Duration: 3 years. Course modules and entry requirements.</p></main>",
+                200,
+                1,
+                [],
+                {"pageTitle": "", "links": []},
+            )
+
+        def fake_markdown(html, url, preserve_description=False):
+            markdown = (
+                "# Creative Programme BA\n\nDuration: 3 years. "
+                "Course modules, assessment, entry requirements and project work."
+            )
+            return markdown, {
+                "sourceUsed": "rendered",
+                "markdownCharsBeforeCompaction": len(markdown),
+                "markdownCharsAfterCompaction": len(markdown),
+                "compaction": {},
+            }
+
+        async def fake_extract(markdown, url, candidate, timing_diagnostics=None):
+            index = int(url.rsplit("-", 2)[1])
+            if index >= 5:
+                raise ValueError("invalid JSON response")
+            return [
+                CatalogCourseRow(
+                    courseName=candidate.name,
+                    duration="3 years",
+                )
+            ], "fixture-model", []
+
+        main.render_programme_detail_page_for_markdown = fake_render
+        main.build_detail_markdown_with_diagnostics = fake_markdown
+        main.extract_single_catalog_row_from_detail_markdown = fake_extract
+        try:
+            _programmes, rows, summary, tasks = (
+                await main.run_detail_extraction(
+                    context=object(),
+                    candidates=candidates,
+                    request=request,
+                    warnings=[],
+                )
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+            main.build_detail_markdown_with_diagnostics = original_markdown
+            main.extract_single_catalog_row_from_detail_markdown = original_extract
+
+        self.assertEqual(len(rows), 9)
+        self.assertEqual(summary.eligibleDetailCandidateCount, 9)
+        self.assertEqual(summary.baseRowsCreated, 9)
+        self.assertEqual(summary.detailPagesPlanned, 9)
+        self.assertEqual(summary.detailPagesAttempted, 9)
+        self.assertEqual(summary.detailPagesSucceeded, 5)
+        self.assertEqual(summary.detailPagesFailed, 4)
+        self.assertEqual(summary.baseFallbackRowsUsed, 4)
+        self.assertEqual(summary.finalRowsReturned, 9)
+        self.assertEqual(summary.rowsDroppedAfterCandidateDiscovery, 0)
+        self.assertEqual(summary.rowPreservationStatus, "complete")
+        self.assertEqual(summary.depthOneStatus, "complete_with_fallbacks")
+        self.assertEqual(
+            [task.detailStatus for task in tasks].count("failed"),
+            4,
+        )
+
+    async def test_normal_listing_rows_remain_when_detail_render_fails(self):
+        candidate = detail_candidate(
+            "Architecture BA(Hons)",
+            "https://example.edu/courses/architecture-ba",
+        )
+        base_rows = [
+            CatalogCourseRow(
+                courseName="Architecture BA(Hons)",
+                courseUrl=candidate.url,
+                levelOfStudy="Bachelors",
+                location="London",
+            ),
+            CatalogCourseRow(
+                courseName="Illustration BA(Hons)",
+                courseUrl="https://example.edu/courses/illustration-ba",
+                levelOfStudy="Bachelors",
+            ),
+            CatalogCourseRow(
+                courseName="Photography BA(Hons)",
+                courseUrl="https://example.edu/courses/photography-ba",
+                levelOfStudy="Bachelors",
+            ),
+        ]
+        request = CrawlRequest(
+            url="https://example.edu/courses",
+            extractionMode="catalog",
+            extract_details=True,
+            enrich_detail_fields=False,
+            detail_delay_ms=0,
+        )
+        original_render = main.render_programme_detail_page_for_markdown
+
+        async def failing_render(context, url, warnings, expand_accordions=True):
+            raise RuntimeError("fixture detail render failure")
+
+        main.render_programme_detail_page_for_markdown = failing_render
+        try:
+            _programmes, rows, summary, tasks = await main.run_detail_extraction(
+                context=object(),
+                candidates=[candidate],
+                request=request,
+                warnings=[],
+                base_catalog_rows=base_rows,
+            )
+        finally:
+            main.render_programme_detail_page_for_markdown = original_render
+
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0].location, "London")
+        self.assertEqual(summary.baseRowsCreated, 3)
+        self.assertEqual(summary.baseFallbackRowsUsed, 1)
+        self.assertEqual(summary.finalRowsReturned, 3)
+        self.assertEqual(summary.rowsDroppedAfterCandidateDiscovery, 0)
+        self.assertTrue(tasks[0].baseFallbackUsed)
+        self.assertEqual(tasks[0].detailSourceUsed, "base_listing_fallback")
 
     async def test_healthy_seed_candidates_short_circuit_source_rendering(self):
         candidates = [
@@ -2308,7 +2512,7 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             main.build_detail_markdown_with_diagnostics = original_markdown
             main.extract_single_catalog_row_from_detail_markdown = original_extract
 
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 2)
         self.assertEqual(summary.detailPagesFailed, 1)
         crashed = next(task for task in tasks if "Crashed" in task.candidateName)
         self.assertTrue(crashed.renderCrash)
@@ -2653,8 +2857,11 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             main.build_detail_markdown_with_diagnostics = original_markdown
             main.extract_single_catalog_row_from_detail_markdown = original_extract
 
-        self.assertEqual(rows, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].courseName, candidate.name)
         self.assertEqual(summary.detailPagesFailed, 1)
+        self.assertEqual(summary.baseFallbackRowsUsed, 1)
+        self.assertEqual(summary.rowsDroppedAfterCandidateDiscovery, 0)
         self.assertEqual(tasks[0].statusDetail, "generic_detail_result")
 
     async def test_one_failed_detail_task_does_not_stop_remaining_tasks(self):
@@ -2734,11 +2941,14 @@ class DepthOneFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             main.build_detail_markdown_with_diagnostics = original_markdown
             main.extract_single_programme_from_detail_markdown = original_extract
 
-        self.assertEqual(len(programmes), 2)
+        self.assertEqual(len(programmes), 3)
         self.assertEqual(catalog_rows, [])
         self.assertEqual(summary.detailPagesVisited, 3)
         self.assertEqual(summary.detailPagesSucceeded, 2)
         self.assertEqual(summary.detailPagesFailed, 1)
+        self.assertEqual(summary.baseFallbackRowsUsed, 1)
+        self.assertEqual(summary.finalRowsReturned, 3)
+        self.assertEqual(summary.rowsDroppedAfterCandidateDiscovery, 0)
         self.assertEqual(
             [task.status for task in tasks].count("succeeded"),
             2,
