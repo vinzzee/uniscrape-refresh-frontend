@@ -122,6 +122,12 @@ directly from this page:
 `password`. The `/verify-access` endpoint remains only as a deprecated
 compatibility endpoint for old clients and is not used by current extraction.
 
+`POST /extract` is the primary full extraction route for the frontend.
+`POST /crawl` is the direct crawl/detail route used internally by Depth-1 and
+for crawl diagnostics. Both routes pass their final rows through the same
+response-contract finalizer and return `catalogRows` in catalog mode plus both
+`programmes` and `programs` in audit mode.
+
 Swagger remains enabled by default. Set
 `DISABLE_DOCS_IN_PRODUCTION=true` to disable `/docs`, `/redoc`, and
 `/openapi.json` in a production deployment.

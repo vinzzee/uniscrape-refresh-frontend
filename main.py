@@ -180,7 +180,7 @@ from schemas import (
 )
 
 
-TERMINAL_CANDIDATE_FALLBACK_PATCH = "backend_response_contract_audit_v2"
+TERMINAL_CANDIDATE_FALLBACK_PATCH = "backend_live_response_trace_v1"
 
 
 # URL patterns that suggest a network response may contain course/programme data
@@ -1615,6 +1615,8 @@ def mark_partial(
 
 def build_extraction_response_meta(
     *,
+    route_name: str = "",
+    handler_name: str = "",
     source_seed_url: str,
     canonical_seed_url: str,
     extraction_mode: str,
@@ -1644,6 +1646,8 @@ def build_extraction_response_meta(
         else programme_count
     )
     return ExtractionResponseMeta(
+        routeName=route_name,
+        handlerName=handler_name,
         sourceSeedUrl=source_seed_url,
         canonicalSeedUrl=canonical_seed_url or source_seed_url,
         extractionMode=extraction_mode,
@@ -1811,6 +1815,7 @@ def build_empty_partial_crawl_response(
         _partial_terminal_info,
     ) = finalize_extraction_response(
         route_name="/crawl",
+        handler_name="crawl",
         request_url=seed_url,
         canonical_seed_url=canonical_seed_url,
         extraction_mode=extraction_mode,
@@ -8748,6 +8753,7 @@ def apply_terminal_candidate_fallback(
 def finalize_extraction_response(
     *,
     route_name: str,
+    handler_name: str,
     request_url: str,
     canonical_seed_url: str,
     extraction_mode: str,
@@ -8850,6 +8856,8 @@ def finalize_extraction_response(
         else len(response_candidates)
     )
     response_meta = build_extraction_response_meta(
+        route_name=route_name,
+        handler_name=handler_name,
         source_seed_url=request_url,
         canonical_seed_url=canonical_seed_url,
         extraction_mode=mode,
@@ -8931,6 +8939,7 @@ def finalize_extraction_response(
         "finalOutputSource": resolved_output_source,
         "responseMeta": response_meta,
         "responseAudit": response_audit,
+        "debugRowContract": response_audit,
     }
     return programmes, catalog_rows, response_fields, terminal_info
 
@@ -15289,6 +15298,7 @@ async def extract(
                 _security_terminal_info,
             ) = finalize_extraction_response(
                 route_name="/extract",
+                handler_name="extract",
                 request_url=url_str,
                 canonical_seed_url=canonical_seed_url,
                 extraction_mode=extraction_mode,
@@ -15625,6 +15635,7 @@ async def extract(
             depth_terminal_info,
         ) = finalize_extraction_response(
             route_name="/extract",
+            handler_name="extract",
             request_url=url_str,
             canonical_seed_url=canonical_seed_url,
             extraction_mode=extraction_mode,
@@ -15770,6 +15781,7 @@ async def extract(
             terminal_fallback_info,
         ) = finalize_extraction_response(
             route_name="/extract",
+            handler_name="extract",
             request_url=url_str,
             canonical_seed_url=canonical_seed_url,
             extraction_mode="catalog",
@@ -15894,6 +15906,7 @@ async def extract(
         terminal_fallback_info,
     ) = finalize_extraction_response(
         route_name="/extract",
+        handler_name="extract",
         request_url=url_str,
         canonical_seed_url=canonical_seed_url,
         extraction_mode="audit",
@@ -17080,6 +17093,7 @@ async def crawl(
             terminal_fallback_info,
         ) = finalize_extraction_response(
             route_name="/crawl",
+            handler_name="crawl",
             request_url=url_str,
             canonical_seed_url=canonical_seed_url,
             extraction_mode=extraction_mode,

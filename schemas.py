@@ -215,6 +215,8 @@ class CatalogCourseRow(BaseModel):
 
 
 class ExtractionResponseMeta(BaseModel):
+    routeName: Optional[str] = None
+    handlerName: Optional[str] = None
     sourceSeedUrl: Optional[str] = None
     canonicalSeedUrl: Optional[str] = None
     extractionMode: Optional[str] = None
@@ -286,6 +288,7 @@ class ExtractResponse(BaseModel):
     depthOneSummary: Optional[dict] = None
     responseMeta: Optional[ExtractionResponseMeta] = None
     responseAudit: Optional[ResponseContractAudit] = None
+    debugRowContract: Optional[ResponseContractAudit] = None
     partial: bool = False
     normalExtractionAttempted: bool = False
     normalExtractionReturnedRows: int = 0
@@ -1143,6 +1146,7 @@ class CrawlResponse(BaseModel):
     )
     responseMeta: Optional[ExtractionResponseMeta] = None
     responseAudit: Optional[ResponseContractAudit] = None
+    debugRowContract: Optional[ResponseContractAudit] = None
     finalOutputSource: str = ""
 
     # Phase 1 debug outputs
