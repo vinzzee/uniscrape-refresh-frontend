@@ -243,6 +243,7 @@ class ResponseContractAudit(BaseModel):
     normalExtractionAttempted: bool = False
     normalExtractionRowsBeforeParsing: int = 0
     normalExtractionRowsAfterParsing: int = 0
+    normalExtractionRowsCreated: int = 0
     candidateFallbackAttempted: bool = False
     candidateFallbackRowsCreated: int = 0
     baseRowsCreated: int = 0
