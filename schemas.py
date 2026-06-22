@@ -147,6 +147,11 @@ class ApprovalActionRequest(BaseModel):
 class ExtractedProgram(BaseModel):
     name: str = ""
     url: str = ""
+    programName: str = ""
+    programmeName: str = ""
+    universityName: str = ""
+    programUrl: str = ""
+    programmeUrl: str = ""
     level: str = ""
     department: str = ""
     faculty: str = ""
@@ -191,6 +196,9 @@ class ExtractedProgram(BaseModel):
     interview: str = ""
     narrow_subject: str = ""
     broad_subject: str = ""
+    fees: str = ""
+    entryRequirements: str = ""
+    englishRequirements: str = ""
 class CatalogCourseRow(BaseModel):
     courseName: str = ""
     universityName: str = ""
@@ -223,9 +231,39 @@ class ExtractionResponseMeta(BaseModel):
     backendPatch: Optional[str] = None
 
 
+class ResponseContractAudit(BaseModel):
+    routeName: str = ""
+    requestUrl: str = ""
+    extractionMode: str = "audit"
+    debugRequested: bool = False
+    extractDetailsRequested: bool = False
+    candidateDiscoveryAttempted: bool = False
+    programmeCandidatesFound: int = 0
+    finalCandidatesFound: int = 0
+    normalExtractionAttempted: bool = False
+    normalExtractionRowsBeforeParsing: int = 0
+    normalExtractionRowsAfterParsing: int = 0
+    candidateFallbackAttempted: bool = False
+    candidateFallbackRowsCreated: int = 0
+    baseRowsCreated: int = 0
+    detailPagesPlanned: int = 0
+    detailPagesAttempted: int = 0
+    detailPagesSucceeded: int = 0
+    detailRowsCreated: int = 0
+    mergedRowsCreated: int = 0
+    baseFallbackRowsUsed: int = 0
+    catalogRowsBeforeReturn: int = 0
+    programmesBeforeReturn: int = 0
+    programsBeforeReturn: int = 0
+    responseMetaRowCount: int = 0
+    finalOutputSource: str = ""
+
+
 class ExtractResponse(BaseModel):
     programs: List[ExtractedProgram] = Field(default_factory=list)
     programCount: int = 0
+    programmes: List[ExtractedProgram] = Field(default_factory=list)
+    programmeCount: int = 0
     extractionMode: str = "audit"
     catalogRows: List[CatalogCourseRow] = Field(default_factory=list)
     catalogRowCount: int = 0
@@ -246,6 +284,8 @@ class ExtractResponse(BaseModel):
     debugCatalogExtraction: dict = Field(default_factory=dict)
     depthOneSummary: Optional[dict] = None
     responseMeta: Optional[ExtractionResponseMeta] = None
+    responseAudit: Optional[ResponseContractAudit] = None
+    partial: bool = False
     normalExtractionAttempted: bool = False
     normalExtractionReturnedRows: int = 0
     candidateFallbackRowsCreated: int = 0
@@ -1079,6 +1119,8 @@ class CrawlResponse(BaseModel):
     extractionMode: str = "audit"
     programmes: List[ExtractedProgram] = Field(default_factory=list)
     programmeCount: int = 0
+    programs: List[ExtractedProgram] = Field(default_factory=list)
+    programCount: int = 0
     catalogRows: List[CatalogCourseRow] = Field(default_factory=list)
     catalogRowCount: int = 0
     programmeCandidates: List[CrawlProgrammeCandidate] = Field(default_factory=list)
@@ -1099,6 +1141,8 @@ class CrawlResponse(BaseModel):
         default_factory=CrawlFrontendDiagnostics
     )
     responseMeta: Optional[ExtractionResponseMeta] = None
+    responseAudit: Optional[ResponseContractAudit] = None
+    finalOutputSource: str = ""
 
     # Phase 1 debug outputs
     debugFilteredLinks: List[dict] = Field(default_factory=list)

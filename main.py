@@ -153,6 +153,7 @@ from schemas import (
     ExtractedProgram,
     CatalogCourseRow,
     ExtractionResponseMeta,
+    ResponseContractAudit,
     ExtractResponse,
     CrawlRequest,
     CrawlSearchFormDiagnostic,
@@ -179,7 +180,7 @@ from schemas import (
 )
 
 
-TERMINAL_CANDIDATE_FALLBACK_PATCH = "terminal_candidate_fallback_v1"
+TERMINAL_CANDIDATE_FALLBACK_PATCH = "response_contract_audit_v1"
 
 
 # URL patterns that suggest a network response may contain course/programme data
@@ -1667,6 +1668,102 @@ def build_extraction_response_meta(
     )
 
 
+def build_response_contract_audit(
+    *,
+    route_name: str,
+    request_url: str,
+    extraction_mode: str,
+    debug_requested: bool,
+    extract_details_requested: bool,
+    catalog_rows: Optional[list] = None,
+    programmes: Optional[list] = None,
+    programs: Optional[list] = None,
+    candidates: Optional[list[CrawlProgrammeCandidate]] = None,
+    candidate_count: Optional[int] = None,
+    final_candidate_count: Optional[int] = None,
+    candidate_discovery_attempted: Optional[bool] = None,
+    normal_extraction_attempted: bool = False,
+    normal_rows_before_parsing: int = 0,
+    normal_rows_after_parsing: int = 0,
+    candidate_fallback_attempted: bool = False,
+    candidate_fallback_rows_created: int = 0,
+    base_rows_created: int = 0,
+    detail_pages_planned: int = 0,
+    detail_pages_attempted: int = 0,
+    detail_pages_succeeded: int = 0,
+    detail_rows_created: int = 0,
+    merged_rows_created: int = 0,
+    base_fallback_rows_used: int = 0,
+    final_output_source: str = "",
+) -> ResponseContractAudit:
+    """Capture the final row lifecycle immediately before serialization."""
+    catalog_rows = list(catalog_rows or [])
+    programmes = list(programmes or [])
+    programs = list(programs or [])
+    candidates = list(candidates or [])
+    discovered_count = (
+        max(0, int(candidate_count))
+        if candidate_count is not None
+        else len(candidates)
+    )
+    if final_candidate_count is None:
+        final_candidate_count = sum(
+            1
+            for candidate in candidates
+            if bool(getattr(candidate, "finalCandidateEligible", False))
+        )
+        if candidates and final_candidate_count == 0:
+            final_candidate_count = len(candidates)
+    row_count = (
+        len(catalog_rows)
+        if extraction_mode == "catalog"
+        else len(programmes or programs)
+    )
+    if candidate_discovery_attempted is None:
+        candidate_discovery_attempted = bool(
+            candidates or discovered_count or candidate_fallback_attempted
+        )
+    return ResponseContractAudit(
+        routeName=route_name,
+        requestUrl=request_url,
+        extractionMode=extraction_mode,
+        debugRequested=bool(debug_requested),
+        extractDetailsRequested=bool(extract_details_requested),
+        candidateDiscoveryAttempted=bool(candidate_discovery_attempted),
+        programmeCandidatesFound=discovered_count,
+        finalCandidatesFound=max(0, int(final_candidate_count or 0)),
+        normalExtractionAttempted=bool(normal_extraction_attempted),
+        normalExtractionRowsBeforeParsing=max(
+            0,
+            int(normal_rows_before_parsing or 0),
+        ),
+        normalExtractionRowsAfterParsing=max(
+            0,
+            int(normal_rows_after_parsing or 0),
+        ),
+        candidateFallbackAttempted=bool(candidate_fallback_attempted),
+        candidateFallbackRowsCreated=max(
+            0,
+            int(candidate_fallback_rows_created or 0),
+        ),
+        baseRowsCreated=max(0, int(base_rows_created or 0)),
+        detailPagesPlanned=max(0, int(detail_pages_planned or 0)),
+        detailPagesAttempted=max(0, int(detail_pages_attempted or 0)),
+        detailPagesSucceeded=max(0, int(detail_pages_succeeded or 0)),
+        detailRowsCreated=max(0, int(detail_rows_created or 0)),
+        mergedRowsCreated=max(0, int(merged_rows_created or 0)),
+        baseFallbackRowsUsed=max(
+            0,
+            int(base_fallback_rows_used or 0),
+        ),
+        catalogRowsBeforeReturn=len(catalog_rows),
+        programmesBeforeReturn=len(programmes),
+        programsBeforeReturn=len(programs),
+        responseMetaRowCount=row_count,
+        finalOutputSource=final_output_source,
+    )
+
+
 def build_empty_partial_crawl_response(
     seed_url: str,
     canonical_seed_url: str,
@@ -1708,6 +1805,10 @@ def build_empty_partial_crawl_response(
         seedUrl=seed_url,
         programmes=[],
         programmeCount=0,
+        programs=[],
+        programCount=0,
+        catalogRows=[],
+        catalogRowCount=0,
         programmeCandidates=[],
         discoveredProgrammeCount=0,
         debugProgrammeCandidateCount=0,
@@ -1723,6 +1824,7 @@ def build_empty_partial_crawl_response(
         depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
         depthOneReady=frontend_diagnostics.depthOneReady,
         frontendDiagnostics=frontend_diagnostics,
+        finalOutputSource="partial_structured_response",
         responseMeta=build_extraction_response_meta(
             source_seed_url=seed_url,
             canonical_seed_url=canonical_seed_url,
@@ -1735,6 +1837,22 @@ def build_empty_partial_crawl_response(
             candidate_count=diagnostics.programmeCandidateCount,
             started_at=started_at or datetime.now(timezone.utc),
             started_monotonic=runtime.started_at,
+        ),
+        responseAudit=build_response_contract_audit(
+            route_name="/crawl",
+            request_url=seed_url,
+            extraction_mode=extraction_mode,
+            debug_requested=debug_requested,
+            extract_details_requested=extract_details,
+            normal_extraction_attempted=(
+                diagnostics.normalExtractionAttempted
+            ),
+            candidate_discovery_attempted=(
+                diagnostics.candidateDiscoveryAttempted
+            ),
+            candidate_count=diagnostics.programmeCandidateCount,
+            final_candidate_count=diagnostics.finalCandidateCount,
+            final_output_source="partial_structured_response",
         ),
         debugFilteredLinks=[],
         debugRejectedLinks=[],
@@ -3157,6 +3275,24 @@ async def run_catalog_model_extraction(
 
     try:
         payload = extract_json_payload_from_model_text(raw_text)
+        if isinstance(payload, list):
+            rows_before_parsing = len(payload)
+        elif isinstance(payload, dict):
+            rows_before_parsing = 1
+            for key in [
+                "catalogRows",
+                "catalog_rows",
+                "rows",
+                "courses",
+                "programmes",
+                "programs",
+            ]:
+                value = payload.get(key)
+                if isinstance(value, list):
+                    rows_before_parsing = len(value)
+                    break
+        else:
+            rows_before_parsing = 0
         rows, parser_warnings, deduped = coerce_catalog_rows_from_payload(
             payload,
             source_url=source_url,
@@ -3167,6 +3303,7 @@ async def run_catalog_model_extraction(
             raw_text,
             source_url=source_url,
         )
+        rows_before_parsing = len(rows) + int(deduped or 0)
         parser_warnings.insert(
             0,
             f"Strict catalog JSON parse failed; used recovery parser. Error: {recovery_error}",
@@ -3187,6 +3324,8 @@ async def run_catalog_model_extraction(
         )
     diagnostics = {
         "rowCount": len(rows),
+        "rowsBeforeParsing": rows_before_parsing,
+        "rowsAfterParsing": len(rows),
         "parserWarnings": parser_warnings,
         "dedupedRows": deduped,
         "promptType": "catalog",
@@ -3217,6 +3356,8 @@ async def run_programme_model_extraction(
         max_programmes=max_programmes,
         timing_diagnostics=timing_diagnostics,
     )
+    if timing_diagnostics is not None:
+        timing_diagnostics["rowsBeforeParsing"] = len(raw_programs or [])
 
     raw_programs, detail_filter_applied = enforce_single_program_for_detail_page(
         raw_programs,
@@ -3253,6 +3394,9 @@ async def run_programme_model_extraction(
             f"Removed {rejected_descriptions} audit description(s) because the wording "
             "was not a verbatim extract from the supplied website content."
         )
+
+    if timing_diagnostics is not None:
+        timing_diagnostics["rowsAfterParsing"] = len(programmes or [])
 
     return programmes, OPENROUTER_MODEL, extraction_warnings
 
@@ -8256,9 +8400,21 @@ def audit_programme_from_candidate(candidate: CrawlProgrammeCandidate) -> Extrac
                 return str(value).strip()
         return ""
 
+    programme_name = candidate.name or ""
+    programme_url = candidate.resolvedUrl or candidate.url or ""
     return ExtractedProgram(
-        name=candidate.name or "",
-        url=candidate.resolvedUrl or candidate.url or "",
+        name=programme_name,
+        url=programme_url,
+        programName=programme_name,
+        programmeName=programme_name,
+        universityName=raw_value(
+            "universityName",
+            "university",
+            "institutionName",
+            "providerName",
+        ),
+        programUrl=programme_url,
+        programmeUrl=programme_url,
         level=candidate.level or "",
         location=raw_value("location", "campus", "studyLocation"),
         mode=raw_value(
@@ -8279,7 +8435,65 @@ def audit_programme_from_candidate(candidate: CrawlProgrammeCandidate) -> Extrac
             "overview",
             "listingDescription",
         ),
+        fees=raw_value("fees", "tuitionFees", "tuition"),
+        entryRequirements=raw_value(
+            "entryRequirements",
+            "entry_requirements",
+            "entryRequirementsGeneral",
+        ),
+        englishRequirements=raw_value(
+            "englishRequirements",
+            "english_requirements",
+        ),
     )
+
+
+def synchronize_audit_row_compatibility(
+    programmes: list[ExtractedProgram],
+) -> list[ExtractedProgram]:
+    """Populate stable audit aliases without inventing unavailable values."""
+    for programme in programmes or []:
+        programme.programName = programme.programName or programme.name
+        programme.programmeName = (
+            programme.programmeName or programme.name
+        )
+        programme.programUrl = programme.programUrl or programme.url
+        programme.programmeUrl = programme.programmeUrl or programme.url
+        if not programme.fees:
+            programme.fees = next(
+                (
+                    value
+                    for value in [
+                        programme.fee_international,
+                        programme.fee_domestic,
+                        programme.fee_eu,
+                        programme.fee_state,
+                        programme.fee_out_of_state,
+                    ]
+                    if str(value or "").strip()
+                ),
+                "",
+            )
+        programme.entryRequirements = (
+            programme.entryRequirements
+            or programme.entry_requirements_general
+            or programme.entry_requirements_international
+        )
+        if not programme.englishRequirements:
+            english_values = [
+                programme.entry_ielts,
+                programme.entry_toefl,
+                programme.entry_pte,
+                programme.entry_duolingo,
+                programme.entry_cambridge,
+                programme.entry_other_english,
+            ]
+            programme.englishRequirements = "; ".join(
+                str(value).strip()
+                for value in english_values
+                if str(value or "").strip()
+            )
+    return programmes
 
 
 def build_normal_candidate_fallback_rows(
@@ -13744,14 +13958,29 @@ async def run_normal_seed_extraction_from_crawl_page(
             page_type=page_type,
         )
         extraction_debug["catalog"] = catalog_debug
+        extraction_debug["rowsBeforeParsing"] = int(
+            catalog_debug.get("rowsBeforeParsing", len(rows))
+        )
+        extraction_debug["rowsAfterParsing"] = int(
+            catalog_debug.get("rowsAfterParsing", len(rows))
+        )
         return [], rows, model_used, [], extraction_debug
 
+    audit_timing: dict = {}
     programmes, model_used, model_warnings = (
         await run_programme_model_extraction(
             markdown=markdown,
             source_url=seed_url,
             page_type=page_type,
+            timing_diagnostics=audit_timing,
         )
+    )
+    extraction_debug["audit"] = audit_timing
+    extraction_debug["rowsBeforeParsing"] = int(
+        audit_timing.get("rowsBeforeParsing", len(programmes))
+    )
+    extraction_debug["rowsAfterParsing"] = int(
+        audit_timing.get("rowsAfterParsing", len(programmes))
     )
     return programmes, [], model_used, model_warnings, extraction_debug
 
@@ -14726,6 +14955,8 @@ async def extract(
         "normalized": extraction_mode,
         "usedCatalogMode": extraction_mode == "catalog",
     }
+    normal_rows_before_parsing = 0
+    normal_rows_after_parsing = 0
 
     if not OPENROUTER_API_KEY:
         raise HTTPException(status_code=503, detail="Server not configured: OPENROUTER_API_KEY not set.")
@@ -14866,6 +15097,8 @@ async def extract(
             return ExtractResponse(
                 programs=[],
                 programCount=0,
+                programmes=[],
+                programmeCount=0,
                 extractionMode=extraction_mode,
                 catalogRows=[],
                 catalogRowCount=0,
@@ -14903,6 +15136,18 @@ async def extract(
                     started_at=response_started_at,
                     started_monotonic=response_started_monotonic,
                 ),
+                responseAudit=build_response_contract_audit(
+                    route_name="/extract",
+                    request_url=url_str,
+                    extraction_mode=extraction_mode,
+                    debug_requested=True,
+                    extract_details_requested=bool(
+                        request.extract_details
+                    ),
+                    candidate_discovery_attempted=False,
+                    final_output_source="security_challenge",
+                ),
+                finalOutputSource="security_challenge",
             )
 
         raise HTTPException(
@@ -14914,6 +15159,7 @@ async def extract(
         base_programmes: list[ExtractedProgram] = []
         base_catalog_rows: list[CatalogCourseRow] = []
         base_catalog_debug: dict = {}
+        base_audit_debug: dict = {}
         model_used = OPENROUTER_MODEL
 
         if OPENROUTER_API_KEY:
@@ -14928,6 +15174,13 @@ async def extract(
                         source_url=url_str,
                         page_type=page_type,
                     )
+                    normal_rows_before_parsing = int(
+                        base_catalog_debug.get(
+                            "rowsBeforeParsing",
+                            len(base_catalog_rows),
+                        )
+                    )
+                    normal_rows_after_parsing = len(base_catalog_rows)
                 else:
                     (
                         base_programmes,
@@ -14937,8 +15190,16 @@ async def extract(
                         markdown=markdown,
                         source_url=url_str,
                         page_type=page_type,
+                        timing_diagnostics=base_audit_debug,
                     )
                     warnings.extend(base_model_warnings or [])
+                    normal_rows_before_parsing = int(
+                        base_audit_debug.get(
+                            "rowsBeforeParsing",
+                            len(base_programmes),
+                        )
+                    )
+                    normal_rows_after_parsing = len(base_programmes)
             except Exception as exc:
                 warnings.append(
                     "Seed/listing extraction failed; continuing with independent "
@@ -15023,6 +15284,9 @@ async def extract(
         merged_programmes = merge_audit_programme_collections(
             base_programmes,
             detail_programmes,
+        )
+        merged_programmes = synchronize_audit_row_compatibility(
+            merged_programmes
         )
         merged_catalog_rows = merge_catalog_row_collections(
             base_catalog_rows,
@@ -15161,9 +15425,20 @@ async def extract(
                 "Depth-1 detail extraction was explicitly enabled in uncapped mode."
             )
 
+        audit_programmes = (
+            merged_programmes if extraction_mode == "audit" else []
+        )
+        audit_final_output_source = "depth_one_detail_merge"
+        depth_candidate_count = (
+            depth_response.discoveredProgrammeCount
+            if depth_response
+            else 0
+        )
         return ExtractResponse(
-            programs=merged_programmes if extraction_mode == "audit" else [],
-            programCount=len(merged_programmes) if extraction_mode == "audit" else 0,
+            programs=audit_programmes,
+            programCount=len(audit_programmes),
+            programmes=audit_programmes,
+            programmeCount=len(audit_programmes),
             extractionMode=extraction_mode,
             catalogRows=merged_catalog_rows if extraction_mode == "catalog" else [],
             catalogRowCount=len(merged_catalog_rows) if extraction_mode == "catalog" else 0,
@@ -15195,6 +15470,13 @@ async def extract(
                 else {}
             ),
             depthOneSummary=depth_summary,
+            partial=bool(
+                depth_one_failed
+                or (depth_response and depth_response.partial)
+            ),
+            finalOutputSource=audit_final_output_source,
+            normalExtractionAttempted=True,
+            normalExtractionReturnedRows=normal_rows_after_parsing,
             responseMeta=build_extraction_response_meta(
                 source_seed_url=url_str,
                 canonical_seed_url=canonical_seed_url,
@@ -15208,12 +15490,62 @@ async def extract(
                 catalog_rows=merged_catalog_rows,
                 programmes=merged_programmes,
                 candidate_count=(
-                    depth_response.discoveredProgrammeCount
-                    if depth_response
-                    else 0
+                    depth_candidate_count
                 ),
                 started_at=response_started_at,
                 started_monotonic=response_started_monotonic,
+            ),
+            responseAudit=build_response_contract_audit(
+                route_name="/extract",
+                request_url=url_str,
+                extraction_mode=extraction_mode,
+                debug_requested=bool(request.debug),
+                extract_details_requested=True,
+                catalog_rows=(
+                    merged_catalog_rows
+                    if extraction_mode == "catalog"
+                    else []
+                ),
+                programmes=audit_programmes,
+                programs=audit_programmes,
+                candidate_count=depth_candidate_count,
+                candidate_discovery_attempted=True,
+                final_candidate_count=(
+                    depth_response.diagnostics.finalCandidateCount
+                    if depth_response and depth_response.diagnostics
+                    else depth_candidate_count
+                ),
+                normal_extraction_attempted=True,
+                normal_rows_before_parsing=normal_rows_before_parsing,
+                normal_rows_after_parsing=normal_rows_after_parsing,
+                base_rows_created=int(
+                    depth_summary.get("baseRowsCreated", 0) or 0
+                ),
+                detail_pages_planned=int(
+                    depth_summary.get("detailsPlanned", 0)
+                    or depth_summary.get("detailPagesPlanned", 0)
+                    or 0
+                ),
+                detail_pages_attempted=int(
+                    depth_summary.get("detailsAttempted", 0)
+                    or depth_summary.get("detailPagesAttempted", 0)
+                    or 0
+                ),
+                detail_pages_succeeded=int(
+                    depth_summary.get("detailsSucceeded", 0)
+                    or depth_summary.get("detailPagesSucceeded", 0)
+                    or 0
+                ),
+                detail_rows_created=int(
+                    depth_summary.get("detailsSucceeded", 0)
+                    or depth_summary.get("detailPagesSucceeded", 0)
+                    or 0
+                ),
+                merged_rows_created=len(final_depth_rows),
+                base_fallback_rows_used=int(
+                    depth_summary.get("baseFallbackRowsUsed", 0) or 0
+                ),
+                final_output_source=audit_final_output_source,
             ),
         )
 
@@ -15229,6 +15561,10 @@ async def extract(
                 source_url=url_str,
                 page_type=page_type,
             )
+            normal_rows_before_parsing = int(
+                catalog_debug.get("rowsBeforeParsing", len(catalog_rows))
+            )
+            normal_rows_after_parsing = len(catalog_rows)
         except ValueError as exc:
             catalog_error = exc
         except httpx.HTTPStatusError as exc:
@@ -15289,6 +15625,8 @@ async def extract(
         return ExtractResponse(
             programs=[],
             programCount=0,
+            programmes=[],
+            programmeCount=0,
             extractionMode="catalog",
             catalogRows=catalog_rows,
             catalogRowCount=len(catalog_rows),
@@ -15332,6 +15670,32 @@ async def extract(
                 started_at=response_started_at,
                 started_monotonic=response_started_monotonic,
             ),
+            responseAudit=build_response_contract_audit(
+                route_name="/extract",
+                request_url=url_str,
+                extraction_mode="catalog",
+                debug_requested=bool(request.debug),
+                extract_details_requested=False,
+                catalog_rows=catalog_rows,
+                candidates=terminal_candidates,
+                candidate_discovery_attempted=True,
+                normal_extraction_attempted=True,
+                normal_rows_before_parsing=normal_rows_before_parsing,
+                normal_rows_after_parsing=normal_rows_after_parsing,
+                candidate_fallback_attempted=(
+                    normal_rows_after_parsing == 0
+                ),
+                candidate_fallback_rows_created=(
+                    terminal_fallback_info[
+                        "candidateFallbackRowsCreated"
+                    ]
+                ),
+                base_rows_created=len(catalog_rows),
+                merged_rows_created=len(catalog_rows),
+                final_output_source=terminal_fallback_info[
+                    "finalOutputSource"
+                ],
+            ),
             normalExtractionAttempted=True,
             normalExtractionReturnedRows=terminal_fallback_info[
                 "normalExtractionReturnedRows"
@@ -15347,13 +15711,22 @@ async def extract(
 
     validated: list[ExtractedProgram] = []
     audit_error: Optional[Exception] = None
+    audit_extraction_debug: dict = {}
     try:
         validated, model_used, model_warnings = await run_programme_model_extraction(
             markdown=markdown,
             source_url=url_str,
             page_type=page_type,
+            timing_diagnostics=audit_extraction_debug,
         )
         warnings.extend(model_warnings or [])
+        normal_rows_before_parsing = int(
+            audit_extraction_debug.get(
+                "rowsBeforeParsing",
+                len(validated),
+            )
+        )
+        normal_rows_after_parsing = len(validated)
     except ValueError as exc:
         audit_error = exc
     except httpx.HTTPStatusError as exc:
@@ -15397,6 +15770,7 @@ async def extract(
             request.include_non_award_short_courses
         ),
     )
+    validated = synchronize_audit_row_compatibility(validated)
 
     if not validated:
         raise HTTPException(
@@ -15411,6 +15785,8 @@ async def extract(
     return ExtractResponse(
         programs=validated,
         programCount=len(validated),
+        programmes=validated,
+        programmeCount=len(validated),
         extractionMode="audit",
         catalogRows=[],
         catalogRowCount=0,
@@ -15445,6 +15821,33 @@ async def extract(
             candidate_count=len(terminal_candidates),
             started_at=response_started_at,
             started_monotonic=response_started_monotonic,
+        ),
+        responseAudit=build_response_contract_audit(
+            route_name="/extract",
+            request_url=url_str,
+            extraction_mode="audit",
+            debug_requested=bool(request.debug),
+            extract_details_requested=False,
+            programmes=validated,
+            programs=validated,
+            candidates=terminal_candidates,
+            candidate_discovery_attempted=True,
+            normal_extraction_attempted=True,
+            normal_rows_before_parsing=normal_rows_before_parsing,
+            normal_rows_after_parsing=normal_rows_after_parsing,
+            candidate_fallback_attempted=(
+                normal_rows_after_parsing == 0
+            ),
+            candidate_fallback_rows_created=(
+                terminal_fallback_info[
+                    "candidateFallbackRowsCreated"
+                ]
+            ),
+            base_rows_created=len(validated),
+            merged_rows_created=len(validated),
+            final_output_source=terminal_fallback_info[
+                "finalOutputSource"
+            ],
         ),
         normalExtractionAttempted=True,
         normalExtractionReturnedRows=terminal_fallback_info[
@@ -16073,6 +16476,7 @@ async def crawl(
         extracted_programmes: list[ExtractedProgram] = []
         extracted_catalog_rows: list[CatalogCourseRow] = []
         model_used = OPENROUTER_MODEL
+        seed_extraction_debug: dict = {}
 
         diagnostics.normalExtractionAttempted = True
         diagnostics.detailExtractionAttempted = False
@@ -16364,6 +16768,7 @@ async def crawl(
             )
             diagnostics.failedStage = detail_summary.failedStage
             diagnostics.failedTaskUrl = detail_summary.failedTaskUrl
+            diagnostics.finalOutputSource = "depth_one_detail_merge"
 
         if root_page_type == "detail":
             if is_probable_homepage_url(url_str):
@@ -16602,6 +17007,9 @@ async def crawl(
             if partial_warning not in warnings:
                 warnings.append(partial_warning)
 
+        extracted_programmes = synchronize_audit_row_compatibility(
+            extracted_programmes
+        )
         final_output_count = (
             len(extracted_catalog_rows)
             if extraction_mode == "catalog"
@@ -16665,19 +17073,28 @@ async def crawl(
                 else 0
             ),
         }
+        audit_programmes = (
+            extracted_programmes
+            if extraction_mode == "audit"
+            else []
+        )
+        normal_rows_before_parsing = int(
+            seed_extraction_debug.get("rowsBeforeParsing", 0) or 0
+        )
+        normal_rows_after_parsing = int(
+            seed_extraction_debug.get(
+                "rowsAfterParsing",
+                diagnostics.normalExtractionReturnedRows,
+            )
+            or 0
+        )
 
         return CrawlResponse(
             seedUrl=url_str,
-            programmes=(
-                extracted_programmes
-                if extraction_mode == "audit"
-                else []
-            ),
-            programmeCount=(
-                len(extracted_programmes)
-                if extraction_mode == "audit"
-                else 0
-            ),
+            programmes=audit_programmes,
+            programmeCount=len(audit_programmes),
+            programs=audit_programmes,
+            programCount=len(audit_programmes),
             programmeCandidates=response_programme_candidates,
             discoveredProgrammeCount=len(programme_candidates),
             debugProgrammeCandidateCount=len(programme_candidates),
@@ -16705,6 +17122,7 @@ async def crawl(
             depthOneStatusReason=frontend_diagnostics.depthOneStatusReason,
             depthOneReady=frontend_diagnostics.depthOneReady,
             frontendDiagnostics=frontend_diagnostics,
+            finalOutputSource=diagnostics.finalOutputSource,
             responseMeta=build_extraction_response_meta(
                 source_seed_url=url_str,
                 canonical_seed_url=canonical_seed_url,
@@ -16717,6 +17135,50 @@ async def crawl(
                 candidate_count=len(programme_candidates),
                 started_at=response_started_at,
                 started_monotonic=runtime.started_at,
+            ),
+            responseAudit=build_response_contract_audit(
+                route_name="/crawl",
+                request_url=url_str,
+                extraction_mode=extraction_mode,
+                debug_requested=bool(request.debug),
+                extract_details_requested=bool(
+                    request.extract_details
+                ),
+                catalog_rows=(
+                    extracted_catalog_rows
+                    if extraction_mode == "catalog"
+                    else []
+                ),
+                programmes=audit_programmes,
+                programs=audit_programmes,
+                candidates=programme_candidates,
+                candidate_count=len(programme_candidates),
+                final_candidate_count=diagnostics.finalCandidateCount,
+                candidate_discovery_attempted=(
+                    diagnostics.candidateDiscoveryAttempted
+                ),
+                normal_extraction_attempted=(
+                    diagnostics.normalExtractionAttempted
+                ),
+                normal_rows_before_parsing=normal_rows_before_parsing,
+                normal_rows_after_parsing=normal_rows_after_parsing,
+                candidate_fallback_attempted=bool(
+                    not request.extract_details
+                    and normal_rows_after_parsing == 0
+                ),
+                candidate_fallback_rows_created=(
+                    diagnostics.candidateFallbackRowsCreated
+                ),
+                base_rows_created=diagnostics.baseRowsCreated,
+                detail_pages_planned=diagnostics.detailPagesPlanned,
+                detail_pages_attempted=diagnostics.detailPagesAttempted,
+                detail_pages_succeeded=diagnostics.detailPagesSucceeded,
+                detail_rows_created=diagnostics.detailPagesExtracted,
+                merged_rows_created=final_output_count,
+                base_fallback_rows_used=(
+                    diagnostics.baseFallbackRowsUsed
+                ),
+                final_output_source=diagnostics.finalOutputSource,
             ),
             debugFilteredLinks=filtered_links if request.debug else [],
             debugRejectedLinks=(
