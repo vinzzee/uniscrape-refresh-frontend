@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 from config import (
     CRAWL_DEFAULT_MAX_PAGES,
     CRAWL_HARD_MAX_PAGES,
@@ -145,6 +145,10 @@ class ApprovalActionRequest(BaseModel):
     email: str
 
 class ExtractedProgram(BaseModel):
+    # Source-specific connectors may attach traceable fields without adding
+    # those fields to the universal programme schema.
+    model_config = ConfigDict(extra="allow")
+
     name: str = ""
     url: str = ""
     programName: str = ""
@@ -200,6 +204,10 @@ class ExtractedProgram(BaseModel):
     entryRequirements: str = ""
     englishRequirements: str = ""
 class CatalogCourseRow(BaseModel):
+    # UCAS-specific deterministic fields are intentionally carried as extras.
+    # Generic catalog rows therefore retain their existing serialized shape.
+    model_config = ConfigDict(extra="allow")
+
     courseName: str = ""
     universityName: str = ""
     courseUrl: str = ""
@@ -263,6 +271,10 @@ class ResponseContractAudit(BaseModel):
 
 
 class ExtractResponse(BaseModel):
+    # Allows isolated source connectors to return their own diagnostics while
+    # leaving the universal response fields and non-source routes unchanged.
+    model_config = ConfigDict(extra="allow")
+
     programs: List[ExtractedProgram] = Field(default_factory=list)
     programCount: int = 0
     programmes: List[ExtractedProgram] = Field(default_factory=list)
@@ -1119,6 +1131,10 @@ class CrawlFrontendDiagnostics(BaseModel):
 
 
 class CrawlResponse(BaseModel):
+    # Source connectors may attach isolated diagnostics without changing the
+    # universal crawl response for normal university sites.
+    model_config = ConfigDict(extra="allow")
+
     seedUrl: str = ""
     extractionMode: str = "audit"
     programmes: List[ExtractedProgram] = Field(default_factory=list)

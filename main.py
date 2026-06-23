@@ -120,6 +120,12 @@ from processing.page_type import (
     _looks_like_specific_program_slug,
     infer_url_page_kind,
 )
+from processing.ucas import (
+    build_ucas_crawl_response,
+    build_ucas_extract_response,
+    extract_ucas,
+    is_ucas_url,
+)
 from parsers.catalog_parser import (
     normalize_catalog_level_of_study,
     catalog_row_field_value,
@@ -15146,6 +15152,21 @@ async def extract(
     response_started_monotonic = time.monotonic()
     url_str = str(request.url)
     requested_extraction_mode = getattr(request, "extractionMode", "audit")
+
+    # UCAS is an explicit deterministic source connector. Route it before
+    # model configuration, Playwright rendering, generic discovery, or depth-1.
+    if is_ucas_url(url_str):
+        ucas_result = await extract_ucas(url_str)
+        return build_ucas_extract_response(
+            ucas_result,
+            seed_url=url_str,
+            requested_mode=requested_extraction_mode,
+            debug_requested=bool(request.debug),
+            extract_details_requested=bool(request.extract_details),
+            started_at=response_started_at,
+            started_monotonic=response_started_monotonic,
+        )
+
     extraction_mode = normalize_extraction_mode(requested_extraction_mode)
     debug_extraction_mode = {
         "requested": requested_extraction_mode,
@@ -15989,10 +16010,31 @@ async def crawl(
     Debug only controls the size of diagnostic output.
     """
     response_started_at = datetime.now(timezone.utc)
+    response_started_monotonic = time.monotonic()
     url_str = str(request.url)
     canonical_seed_url = url_str
+    requested_extraction_mode = getattr(
+        request,
+        "extractionMode",
+        "audit",
+    )
+
+    # Keep UCAS out of generic discovery/depth-1 even when callers use the
+    # lower-level public crawl endpoint directly.
+    if is_ucas_url(url_str):
+        ucas_result = await extract_ucas(url_str)
+        return build_ucas_crawl_response(
+            ucas_result,
+            seed_url=url_str,
+            requested_mode=requested_extraction_mode,
+            debug_requested=bool(request.debug),
+            extract_details_requested=bool(request.extract_details),
+            started_at=response_started_at,
+            started_monotonic=response_started_monotonic,
+        )
+
     extraction_mode = normalize_extraction_mode(
-        getattr(request, "extractionMode", "audit")
+        requested_extraction_mode
     )
 
     runtime = CrawlRuntimeBudget(

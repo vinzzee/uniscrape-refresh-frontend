@@ -74,6 +74,24 @@ MAX_RESPONSE_BODY_CHARS = int(
 MAX_PAGINATION_PAGES    = 5    # max extra pages to follow during pagination
 
 
+# ---- UCAS deterministic connector config ----
+
+# UCAS is intentionally handled by a source-specific static HTTP connector.
+# These limits do not affect generic UniScrape rendering, discovery, or depth-1.
+UCAS_MAX_PAGES = int(os.getenv("UCAS_MAX_PAGES", "5"))
+UCAS_MAX_COURSES = int(os.getenv("UCAS_MAX_COURSES", "100"))
+UCAS_HTTP_TIMEOUT_SECONDS = float(
+    os.getenv("UCAS_HTTP_TIMEOUT_SECONDS", "20")
+)
+UCAS_HTTP_RETRIES = int(os.getenv("UCAS_HTTP_RETRIES", "2"))
+UCAS_MAX_CONSECUTIVE_FAILURES = int(
+    os.getenv("UCAS_MAX_CONSECUTIVE_FAILURES", "2")
+)
+UCAS_DETAIL_CONCURRENCY = int(
+    os.getenv("UCAS_DETAIL_CONCURRENCY", "4")
+)
+
+
 # ---- Depth-1 crawl config: Phase 1 link analysis only ----
 
 CRAWL_DEFAULT_MAX_PAGES = 20
