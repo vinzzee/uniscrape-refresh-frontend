@@ -18,6 +18,7 @@ from processing.ucas import (
     deduplicate_ucas_rows,
     extract_ucas,
     is_ucas_url,
+    parse_ucas_expected_result_count,
     parse_ucas_fee_page,
     parse_ucas_listing_page,
     parse_ucas_tariff,
@@ -83,6 +84,21 @@ class UcasDetectionAndPaginationTests(unittest.TestCase):
 
 
 class UcasListingParserTests(unittest.TestCase):
+    def test_expected_result_count_parser_handles_ucas_wording(self):
+        cases = [
+            ("337 results", 337),
+            ("Show 337 Courses", 337),
+            ("Showing 1 - 24 of 337", 337),
+            ("Showing 25 to 48 of 1,204", 1204),
+            ("Page 2 of 17", None),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    parse_ucas_expected_result_count(text),
+                    expected,
+                )
+
     def test_listing_parser_extracts_multiple_rows(self):
         parsed = parse_ucas_listing_page(
             fixture("ucas_listing.html"),
@@ -100,6 +116,17 @@ class UcasListingParserTests(unittest.TestCase):
         self.assertEqual(parsed.current_page, 2)
         self.assertEqual(parsed.last_page, 4)
 
+    def test_twenty_four_card_fixture_produces_exactly_twenty_four_rows(self):
+        parsed = parse_ucas_listing_page(
+            fixture("ucas_listing_24.html"),
+            "https://www.ucas.com/explore/search/courses?page=1",
+            1,
+        )
+        self.assertEqual(parsed.cards_seen, 24)
+        self.assertEqual(len(parsed.rows), 24)
+        self.assertEqual(parsed.cards_without_rows, 0)
+        self.assertEqual(parsed.expected_result_count, 24)
+
     def test_tariff_raw_text_and_safe_numeric_range_are_preserved(self):
         parsed = parse_ucas_listing_page(
             fixture("ucas_listing.html"),
@@ -111,9 +138,39 @@ class UcasListingParserTests(unittest.TestCase):
         self.assertEqual(row.ucas_tariff_min, 96)
         self.assertEqual(row.ucas_tariff_max, 120)
         self.assertEqual(parse_ucas_tariff("96 points"), (96, 96))
+        self.assertEqual(parse_ucas_tariff("0"), (0, 0))
         self.assertEqual(parse_ucas_tariff("112-128"), (112, 128))
         self.assertEqual(parse_ucas_tariff("N/A"), (None, None))
         self.assertEqual(parse_ucas_tariff("around 112 points"), (None, None))
+
+    def test_tariff_raw_zero_and_na_are_preserved_exactly(self):
+        html = """
+        <article class="card--course">
+          <a href="/explore/courses/zero/zero" title="Zero Tariff"></a>
+          <div class="course-display">
+            <p class="header__text">Zero Tariff</p>
+            <button class="course-display__tariff">UCAS Tariff: 0</button>
+          </div>
+        </article>
+        <article class="card--course">
+          <a href="/explore/courses/na/na" title="NA Tariff"></a>
+          <div class="course-display">
+            <p class="header__text">NA Tariff</p>
+            <button class="course-display__tariff">UCAS Tariff: N/A</button>
+          </div>
+        </article>
+        """
+        parsed = parse_ucas_listing_page(
+            html,
+            "https://www.ucas.com/explore/search/courses?page=1",
+            1,
+        )
+        self.assertEqual(parsed.rows[0].ucas_tariff_raw, "0")
+        self.assertEqual(parsed.rows[0].ucas_tariff_min, 0)
+        self.assertEqual(parsed.rows[0].ucas_tariff_max, 0)
+        self.assertEqual(parsed.rows[1].ucas_tariff_raw, "N/A")
+        self.assertIsNone(parsed.rows[1].ucas_tariff_min)
+        self.assertIsNone(parsed.rows[1].ucas_tariff_max)
 
     def test_ordinary_page_links_are_not_a_last_page_signal(self):
         html = """
@@ -177,7 +234,7 @@ class UcasFeeParserTests(unittest.TestCase):
         fee = parse_ucas_fee_page(
             fixture("ucas_fee_scholarship_only.html")
         )
-        self.assertEqual(fee.fee_status, "no_fee_found")
+        self.assertEqual(fee.fee_status, "fee_parse_failed")
         self.assertEqual(fee.raw_fee_rows, [])
         self.assertIsNone(fee.preferred_fee_amount)
 
@@ -192,9 +249,12 @@ class UcasFeeParserTests(unittest.TestCase):
             </section>
             """
         )
-        self.assertEqual(fee.fee_status, "fallback_fee")
+        self.assertEqual(fee.fee_status, "home_fee_fallback")
         self.assertEqual(fee.preferred_fee_amount, 9535)
-        self.assertEqual(fee.preferred_fee_type, "fallback:Home")
+        self.assertEqual(
+            fee.preferred_fee_type,
+            "home_fee_fallback:Home",
+        )
 
 
 class _FakeResponse:
@@ -225,6 +285,71 @@ class _FakeUcasClient:
 
 
 class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_twenty_four_rows_reconcile_and_validate_complete(self):
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                fixture("ucas_listing_24.html")
+                if "/explore/search/" in url
+                else fixture("ucas_fee_none.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=provider",
+            client=client,
+            max_pages=2,
+            max_courses=30,
+        )
+        self.assertEqual(len(result.rows), 24)
+        self.assertFalse(result.partial)
+        self.assertTrue(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "complete",
+        )
+        self.assertEqual(result.diagnostics["expectedResultCount"], 24)
+        self.assertEqual(result.diagnostics["listingCardsParsed"], 24)
+        self.assertEqual(result.diagnostics["rowsOutput"], 24)
+        self.assertEqual(result.diagnostics["feeDetailsAttempted"], 24)
+        self.assertEqual(result.diagnostics["noFeeProvidedCount"], 24)
+
+    async def test_missing_mandatory_field_marks_validation_incomplete(self):
+        listing_html = """
+        <p>1 result</p>
+        <article class="card--course">
+          <a href="/explore/courses/missing-name/course"></a>
+          <div class="course-display">
+            <button class="course-display__tariff">UCAS Tariff: N/A</button>
+          </div>
+        </article>
+        """
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                listing_html
+                if "/explore/search/" in url
+                else fixture("ucas_fee_none.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=missing",
+            client=client,
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertEqual(len(result.rows), 1)
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "missing_required_fields",
+        )
+        self.assertEqual(
+            result.diagnostics["missingProgramNameCount"],
+            1,
+        )
+        self.assertIn(
+            "missing_program_name",
+            result.rows[0].validation_errors,
+        )
+
     async def test_detail_fee_failure_returns_partial_row(self):
         listing_html = fixture("ucas_listing.html").replace(
             "Page 2 of 4",
@@ -255,6 +380,173 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
             result.diagnostics["feeFetchFailureCount"],
             1,
         )
+        self.assertFalse(result.diagnostics["ucasComplete"])
+
+    async def test_one_fee_fetch_failure_preserves_all_rows_and_fails_validation(self):
+        listing_html = "<p>2 results</p>" + fixture("ucas_listing.html")
+
+        def handler(url):
+            if "/explore/search/" in url:
+                return _FakeResponse(listing_html)
+            if "course-two" in url:
+                return httpx.ConnectError(
+                    "detail unavailable",
+                    request=httpx.Request("GET", url),
+                )
+            return _FakeResponse(fixture("ucas_fee_none.html"))
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=computing",
+            client=_FakeUcasClient(handler),
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertEqual(len(result.rows), 2)
+        self.assertTrue(result.partial)
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "fee_failures",
+        )
+        self.assertEqual(result.diagnostics["feeFetchFailedCount"], 1)
+        self.assertEqual(
+            [row.fee.fee_status for row in result.rows],
+            ["no_fee_provided", "fee_fetch_failed"],
+        )
+
+    async def test_fee_parse_failure_marks_run_incomplete(self):
+        listing_html = """
+        <p>1 result</p>
+        <article class="card--course">
+          <a href="/explore/courses/one/course" title="Course One"></a>
+          <div class="course-display">
+            <p class="header__text">Course One</p>
+            <button class="course-display__tariff">UCAS Tariff: 96 points</button>
+          </div>
+        </article>
+        """
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                listing_html
+                if "/explore/search/" in url
+                else fixture("ucas_fee_scholarship_only.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=one",
+            client=client,
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertEqual(
+            result.rows[0].fee.fee_status,
+            "fee_parse_failed",
+        )
+        self.assertEqual(result.diagnostics["feeParseFailedCount"], 1)
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "fee_failures",
+        )
+
+    async def test_no_fee_and_option_required_are_valid_fee_outcomes(self):
+        listing_html = "<p>2 results</p>" + fixture("ucas_listing.html")
+
+        def handler(url):
+            if "/explore/search/" in url:
+                return _FakeResponse(listing_html)
+            if "course-one" in url:
+                return _FakeResponse(fixture("ucas_fee_none.html"))
+            return _FakeResponse(fixture("ucas_fee_option_required.html"))
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=computing",
+            client=_FakeUcasClient(handler),
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertTrue(result.diagnostics["ucasComplete"])
+        self.assertEqual(result.diagnostics["noFeeProvidedCount"], 1)
+        self.assertEqual(result.diagnostics["optionRequiredCount"], 1)
+        self.assertEqual(result.diagnostics["feeParseFailedCount"], 0)
+
+    async def test_capped_pagination_is_incomplete(self):
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                fixture("ucas_listing_24.html")
+                if "/explore/search/" in url
+                else fixture("ucas_fee_none.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=provider",
+            client=client,
+            max_pages=1,
+            max_courses=5,
+        )
+        self.assertEqual(len(result.rows), 5)
+        self.assertTrue(result.partial)
+        self.assertTrue(result.diagnostics["paginationCapped"])
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "max_course_cap_reached",
+        )
+
+    async def test_expected_count_mismatch_has_explicit_status(self):
+        listing_html = "<p>3 results</p>" + fixture("ucas_listing.html")
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                listing_html
+                if "/explore/search/" in url
+                else fixture("ucas_fee_none.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=computing",
+            client=client,
+            max_pages=1,
+            max_courses=10,
+        )
+        self.assertEqual(result.diagnostics["expectedResultCount"], 3)
+        self.assertEqual(result.diagnostics["rowsOutput"], 2)
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "count_mismatch",
+        )
+        self.assertFalse(result.diagnostics["ucasComplete"])
+
+    async def test_zero_cards_before_known_last_page_is_incomplete(self):
+        page_one = """
+        <p>Page 1 of 3</p>
+        <article class="card--course">
+          <a href="/explore/courses/one/course" title="Course One"></a>
+          <div class="course-display">
+            <p class="header__text">Course One</p>
+            <button class="course-display__tariff">UCAS Tariff: N/A</button>
+          </div>
+        </article>
+        """
+        page_two = "<p>Page 2 of 3</p><main>No course cards</main>"
+
+        def handler(url):
+            if "/explore/search/" not in url:
+                return _FakeResponse(fixture("ucas_fee_none.html"))
+            return _FakeResponse(page_two if "page=2" in url else page_one)
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=gap",
+            client=_FakeUcasClient(handler),
+            max_pages=3,
+            max_courses=10,
+        )
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "premature_empty_page",
+        )
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "incomplete",
+        )
+        self.assertFalse(result.diagnostics["ucasComplete"])
 
     async def test_direct_detail_url_returns_fee_only_partial_catalog_row(self):
         client = _FakeUcasClient(
@@ -274,6 +566,11 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result.diagnostics["paginationStoppedReason"],
             "direct_detail",
+        )
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            result.diagnostics["ucasValidationStatus"],
+            "missing_required_fields",
         )
 
 
@@ -325,6 +622,8 @@ class UcasRouteTests(unittest.IsolatedAsyncioTestCase):
             "staticOnly": True,
             "llmUsed": False,
             "playwrightUsed": False,
+            "ucasComplete": True,
+            "ucasValidationStatus": "complete",
             "listingPagesFetched": 1,
             "listingRowsFound": 1,
             "uniqueCourses": 1,
@@ -379,6 +678,8 @@ class UcasRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.programmes, response.programs)
         self.assertFalse(response.llmUsed)
         self.assertFalse(response.playwrightUsed)
+        self.assertTrue(response.ucasComplete)
+        self.assertFalse(response.partial)
         self.assertTrue(response.ucasDiagnostics["ucasMode"])
         self.assertEqual(
             response.catalogRows[0].preferred_fee_amount,

@@ -82,6 +82,30 @@ FEE_AMOUNT_RE = re.compile(
     r"(?:£|GBP\s*)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
     re.IGNORECASE,
 )
+UCAS_REQUIRED_LISTING_FIELDS = (
+    "program_name",
+    "program_url",
+    "ucas_tariff_raw",
+)
+UCAS_EXPECTED_LISTING_FIELDS = (
+    "university_name",
+    "qualification",
+    "duration",
+    "study_mode",
+    "start_date_or_month",
+    "location",
+)
+UCAS_NON_FAILURE_FEE_STATUSES = {
+    "international_fee_found",
+    "same_across_listed_regions",
+    "home_fee_fallback",
+    "no_fee_provided",
+    "option_required",
+}
+UCAS_FEE_FAILURE_STATUSES = {
+    "fee_fetch_failed",
+    "fee_parse_failed",
+}
 
 
 def _clean_text(value: str) -> str:
@@ -226,6 +250,47 @@ def parse_ucas_tariff(raw_text: str) -> tuple[Optional[int], Optional[int]]:
     if minimum > maximum:
         return None, None
     return minimum, maximum
+
+
+def parse_ucas_expected_result_count(text_or_html: str) -> Optional[int]:
+    """
+    Parse an exact UCAS result count from visible result-count wording.
+
+    Patterns are deliberately narrow to avoid confusing unrelated numbers
+    such as tuition amounts, years, or navigation counts with course totals.
+    """
+    parser = _PageSignalParser()
+    parser.feed(str(text_or_html or ""))
+    visible_text = _clean_text(" ".join(parser.text_parts))
+    if not visible_text:
+        visible_text = _clean_text(str(text_or_html or ""))
+
+    patterns = (
+        r"\bShowing\s+\d[\d,]*\s*(?:-|–|—|to)\s*\d[\d,]*\s+of\s+(\d[\d,]*)\b",
+        r"\bShow\s+(\d[\d,]*)\s+Courses?\b",
+        r"\b(\d[\d,]*)\s+results?\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, visible_text, flags=re.IGNORECASE)
+        if not match:
+            continue
+        try:
+            return int(match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+    for text_part in parser.text_parts:
+        match = re.fullmatch(
+            r"\s*(\d[\d,]*)\s+Courses?\s*",
+            text_part,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            continue
+        try:
+            return int(match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+    return None
 
 
 @dataclass
@@ -410,10 +475,11 @@ class UcasFeeData:
     preferred_fee_raw: str = ""
     preferred_fee_amount: Optional[float] = None
     preferred_fee_type: str = ""
-    fee_status: str = "no_fee_found"
+    fee_status: str = "fee_parse_failed"
     fee_basis: str = ""
     fee_notes: str = ""
     raw_fee_rows: list[dict] = field(default_factory=list)
+    parser_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -431,6 +497,10 @@ class UcasCourseRecord:
     ucas_tariff_max: Optional[int] = None
     listing_page_number: Optional[int] = None
     source_listing_url: str = ""
+    detail_url: str = ""
+    fee_fetch_status: str = "not_attempted"
+    validation_errors: list[str] = field(default_factory=list)
+    validation_warnings: list[str] = field(default_factory=list)
     fee: UcasFeeData = field(default_factory=UcasFeeData)
 
     def to_catalog_row(self) -> CatalogCourseRow:
@@ -446,6 +516,8 @@ class UcasCourseRecord:
             "ucas_tariff_max": self.ucas_tariff_max,
             "listing_page_number": self.listing_page_number,
             "source_listing_url": self.source_listing_url,
+            "detail_url": self.detail_url or self.program_url,
+            "fee_fetch_status": self.fee_fetch_status,
             "international_fee_raw": self.fee.international_fee_raw,
             "international_fee_amount": self.fee.international_fee_amount,
             "home_fee_raw": self.fee.home_fee_raw,
@@ -457,6 +529,13 @@ class UcasCourseRecord:
             "fee_basis": self.fee.fee_basis,
             "fee_notes": self.fee.fee_notes,
             "raw_fee_rows": self.fee.raw_fee_rows,
+            "fee_parser_warnings": self.fee.parser_warnings,
+            "parser_warnings": (
+                list(self.validation_warnings)
+                + list(self.fee.parser_warnings)
+            ),
+            "ucas_validation_errors": self.validation_errors,
+            "ucas_validation_warnings": self.validation_warnings,
         }
         return CatalogCourseRow(
             courseName=self.program_name,
@@ -515,6 +594,10 @@ class UcasListingParseResult:
     rows: list[UcasCourseRecord] = field(default_factory=list)
     current_page: Optional[int] = None
     last_page: Optional[int] = None
+    expected_result_count: Optional[int] = None
+    cards_seen: int = 0
+    cards_without_rows: int = 0
+    parser_errors: list[str] = field(default_factory=list)
 
 
 def parse_ucas_listing_page(
@@ -526,10 +609,25 @@ def parse_ucas_listing_page(
     parser = _ArticleTreeParser()
     parser.feed(str(html or ""))
     rows: list[UcasCourseRecord] = []
+    cards_seen = 0
+    cards_without_rows = 0
+    parser_errors: list[str] = []
 
-    for article in parser.articles:
+    for article_index, article in enumerate(parser.articles, start=1):
         href, linked_title = _course_link_from_article(article)
+        looks_like_course_card = bool(
+            href
+            or _nodes_with_class(article, "course-display")
+            or _nodes_with_class(article, "card--course")
+        )
+        if not looks_like_course_card:
+            continue
+        cards_seen += 1
         if not href:
+            cards_without_rows += 1
+            parser_errors.append(
+                f"Course card {article_index} did not contain a UCAS course URL."
+            )
             continue
         program_name = (
             _first_text_by_class(article, "header__text")
@@ -562,6 +660,7 @@ def parse_ucas_listing_page(
                 ucas_tariff_max=tariff_max,
                 listing_page_number=page_number,
                 source_listing_url=source_url,
+                detail_url=normalize_ucas_course_url(href, source_url),
             )
         )
 
@@ -603,6 +702,10 @@ def parse_ucas_listing_page(
         rows=rows,
         current_page=current_page,
         last_page=last_page,
+        expected_result_count=parse_ucas_expected_result_count(html),
+        cards_seen=cards_seen,
+        cards_without_rows=cards_without_rows,
+        parser_errors=parser_errors,
     )
 
 
@@ -824,8 +927,9 @@ def parse_ucas_fee_page(html: str) -> UcasFeeData:
     root = _fee_section_root(html)
     if root is None:
         return UcasFeeData(
-            fee_status="no_fee_section",
+            fee_status="fee_parse_failed",
             fee_notes="Fees and funding section was not found.",
+            parser_warnings=["Fees and funding section was not found."],
         )
 
     section_text = root.text()
@@ -893,24 +997,27 @@ def parse_ucas_fee_page(html: str) -> UcasFeeData:
         result.fee_status = "international_fee_found"
         return result
 
-    if concrete_rows:
-        preferred = concrete_rows[0]
-        result.preferred_fee_raw = preferred.get("fee_raw", "")
-        result.preferred_fee_amount = preferred.get("fee_amount")
+    if home:
+        result.preferred_fee_raw = home.get("fee_raw", "")
+        result.preferred_fee_amount = home.get("fee_amount")
         result.preferred_fee_type = (
-            f"fallback:{_clean_text(preferred.get('label', ''))}"
-            if _clean_text(preferred.get("label", ""))
-            else "fallback"
+            f"home_fee_fallback:{_clean_text(home.get('label', ''))}"
+            if _clean_text(home.get("label", ""))
+            else "home_fee_fallback"
         )
-        result.fee_status = "fallback_fee"
+        result.fee_status = "home_fee_fallback"
         result.fee_notes = (
-            "No international-like fee row was listed; used the first concrete "
-            "fee as a non-inferred fallback."
+            "No international-like fee row was listed; used the concrete "
+            "home/UK fee as a non-inferred fallback."
         )
         return result
 
-    result.fee_status = "no_fee_found"
-    result.fee_notes = "No concrete fee row was found in the Fees and funding section."
+    result.fee_status = "fee_parse_failed"
+    result.fee_notes = (
+        "The Fees and funding section was fetched, but no supported fee "
+        "status or safely classified fee row could be determined."
+    )
+    result.parser_warnings.append(result.fee_notes)
     return result
 
 
@@ -957,53 +1064,325 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "ucasDetected": True,
         "ucasSeedType": seed_type,
         "seedUrl": seed_url,
+        "providerSearchUrl": seed_url,
         "staticOnly": True,
         "llmUsed": False,
         "playwrightUsed": False,
+        "ucasComplete": False,
+        "ucasValidationStatus": "incomplete",
+        "expectedResultCount": None,
+        "expectedCountConfidence": "unknown",
         "listingPagesFetched": 0,
+        "listingPageNumbersAttempted": [],
+        "listingPageDiagnostics": [],
+        "listingCardsSeen": 0,
+        "listingCardsParsed": 0,
+        "listingCardsWithoutRows": 0,
         "listingRowsFound": 0,
+        "rowsOutput": 0,
+        "uniqueCourseUrls": 0,
         "uniqueCourses": 0,
+        "duplicateRowsSkipped": 0,
+        "rowsExcludedByCap": 0,
+        "missingProgramNameCount": 0,
+        "missingProgramUrlCount": 0,
+        "missingTariffRawCount": 0,
         "detailFeePagesAttempted": 0,
         "detailFeePagesFetched": 0,
+        "feeDetailsAttempted": 0,
+        "feeDetailsSucceeded": 0,
+        "feeFoundCount": 0,
         "feesFound": 0,
         "sameAcrossListedRegionsCount": 0,
+        "internationalFeeFoundCount": 0,
         "internationalFeesFound": 0,
+        "homeFeeFallbackCount": 0,
         "fallbackFeesUsed": 0,
         "noFeeProvidedCount": 0,
         "optionRequiredCount": 0,
+        "feeFetchFailedCount": 0,
         "feeFetchFailureCount": 0,
+        "feeParseFailedCount": 0,
+        "paginationCapped": False,
+        "paginationTraversalComplete": False,
         "paginationStoppedReason": "",
+        "validationErrors": [],
+        "validationWarnings": [],
         "errors": [],
         "warnings": [],
     }
 
 
 def _update_fee_diagnostics(diagnostics: dict, rows: list[UcasCourseRecord]):
-    diagnostics["feesFound"] = sum(
+    fee_found_count = sum(
         1 for row in rows if row.fee.preferred_fee_raw
     )
+    diagnostics["feeFoundCount"] = fee_found_count
+    diagnostics["feesFound"] = fee_found_count
     diagnostics["sameAcrossListedRegionsCount"] = sum(
         1
         for row in rows
         if row.fee.fee_status == "same_across_listed_regions"
     )
-    diagnostics["internationalFeesFound"] = sum(
+    international_count = sum(
         1
         for row in rows
         if row.fee.fee_status == "international_fee_found"
         or bool(row.fee.international_fee_raw)
     )
-    diagnostics["fallbackFeesUsed"] = sum(
-        1 for row in rows if row.fee.fee_status == "fallback_fee"
+    diagnostics["internationalFeeFoundCount"] = international_count
+    diagnostics["internationalFeesFound"] = international_count
+    home_fallback_count = sum(
+        1 for row in rows if row.fee.fee_status == "home_fee_fallback"
     )
+    diagnostics["homeFeeFallbackCount"] = home_fallback_count
+    diagnostics["fallbackFeesUsed"] = home_fallback_count
     diagnostics["noFeeProvidedCount"] = sum(
         1 for row in rows if row.fee.fee_status == "no_fee_provided"
     )
     diagnostics["optionRequiredCount"] = sum(
         1 for row in rows if row.fee.fee_status == "option_required"
     )
-    diagnostics["feeFetchFailureCount"] = sum(
+    fee_fetch_failed_count = sum(
         1 for row in rows if row.fee.fee_status == "fee_fetch_failed"
+    )
+    diagnostics["feeFetchFailedCount"] = fee_fetch_failed_count
+    diagnostics["feeFetchFailureCount"] = fee_fetch_failed_count
+    diagnostics["feeParseFailedCount"] = sum(
+        1 for row in rows if row.fee.fee_status == "fee_parse_failed"
+    )
+    diagnostics["feeDetailsAttempted"] = int(
+        diagnostics.get("detailFeePagesAttempted", 0) or 0
+    )
+    diagnostics["feeDetailsSucceeded"] = sum(
+        1
+        for row in rows
+        if row.fee.fee_status in UCAS_NON_FAILURE_FEE_STATUSES
+    )
+
+
+def validate_ucas_completeness(
+    rows: list[UcasCourseRecord],
+    diagnostics: dict,
+) -> dict:
+    """
+    Validate that a UCAS run reconciles counts, rows, fees, and pagination.
+
+    Useful rows are always retained. This validator only decides whether the
+    connector may truthfully describe the run as complete.
+    """
+    validation_errors: list[str] = []
+    validation_warnings: list[str] = []
+    seed_type = diagnostics.get("ucasSeedType", "listing")
+
+    missing_program_name = 0
+    missing_program_url = 0
+    missing_tariff_raw = 0
+    for index, row in enumerate(rows, start=1):
+        row.validation_errors.clear()
+        row.validation_warnings.clear()
+        if not _clean_text(row.program_name):
+            missing_program_name += 1
+            row.validation_errors.append("missing_program_name")
+        if not _clean_text(row.program_url):
+            missing_program_url += 1
+            row.validation_errors.append("missing_program_url")
+        if row.ucas_tariff_raw == "":
+            missing_tariff_raw += 1
+            row.validation_errors.append("missing_ucas_tariff_raw")
+        if not _clean_text(row.fee.fee_status):
+            row.validation_errors.append("missing_fee_status")
+        elif row.fee.fee_status in UCAS_FEE_FAILURE_STATUSES:
+            row.validation_errors.append(row.fee.fee_status)
+        elif row.fee.fee_status not in UCAS_NON_FAILURE_FEE_STATUSES:
+            row.validation_errors.append(
+                f"unsupported_fee_status:{row.fee.fee_status}"
+            )
+
+        if seed_type == "listing":
+            for field_name in UCAS_EXPECTED_LISTING_FIELDS:
+                if not _clean_text(getattr(row, field_name, "")):
+                    row.validation_warnings.append(
+                        f"missing_expected_listing_field:{field_name}"
+                    )
+        if row.validation_errors:
+            validation_errors.append(
+                f"Row {index} ({row.program_url or 'missing URL'}): "
+                + ", ".join(row.validation_errors)
+            )
+        if row.validation_warnings:
+            validation_warnings.append(
+                f"Row {index} ({row.program_url or 'missing URL'}): "
+                + ", ".join(row.validation_warnings)
+            )
+
+    rows_output = len(rows)
+    unique_urls = len(
+        {
+            normalize_ucas_course_url(row.program_url)
+            for row in rows
+            if row.program_url
+        }
+    )
+    diagnostics["rowsOutput"] = rows_output
+    diagnostics["uniqueCourseUrls"] = unique_urls
+    diagnostics["uniqueCourses"] = unique_urls
+    diagnostics["missingProgramNameCount"] = missing_program_name
+    diagnostics["missingProgramUrlCount"] = missing_program_url
+    diagnostics["missingTariffRawCount"] = missing_tariff_raw
+
+    expected_count = diagnostics.get("expectedResultCount")
+    count_mismatch = (
+        seed_type == "listing"
+        and expected_count is not None
+        and rows_output != expected_count
+    )
+    if count_mismatch:
+        validation_errors.append(
+            f"Expected {expected_count} UCAS result row(s), but output "
+            f"{rows_output} unique row(s)."
+        )
+
+    cards_without_rows = int(
+        diagnostics.get("listingCardsWithoutRows", 0) or 0
+    )
+    if cards_without_rows:
+        validation_errors.append(
+            f"{cards_without_rows} UCAS listing card(s) did not produce rows."
+        )
+
+    cards_parsed = int(diagnostics.get("listingCardsParsed", 0) or 0)
+    duplicate_rows = int(diagnostics.get("duplicateRowsSkipped", 0) or 0)
+    rows_excluded_by_cap = int(diagnostics.get("rowsExcludedByCap", 0) or 0)
+    if duplicate_rows:
+        validation_warnings.append(
+            f"{duplicate_rows} repeated UCAS course URL row(s) were skipped."
+        )
+    if (
+        seed_type == "listing"
+        and cards_parsed
+        != rows_output + duplicate_rows + rows_excluded_by_cap
+    ):
+        validation_errors.append(
+            "Parsed listing card accounting did not reconcile with output, "
+            "duplicates, and cap exclusions."
+        )
+
+    fee_attempted = int(diagnostics.get("feeDetailsAttempted", 0) or 0)
+    if fee_attempted != rows_output:
+        validation_errors.append(
+            f"Fee details were attempted for {fee_attempted} of "
+            f"{rows_output} output row(s)."
+        )
+
+    fee_failures = int(diagnostics.get("feeFetchFailedCount", 0) or 0) + int(
+        diagnostics.get("feeParseFailedCount", 0) or 0
+    )
+    fee_succeeded = int(diagnostics.get("feeDetailsSucceeded", 0) or 0)
+    if fee_succeeded + fee_failures != rows_output:
+        validation_errors.append(
+            "Fee outcome accounting did not reconcile with output rows."
+        )
+    if fee_failures:
+        validation_errors.append(
+            f"{fee_failures} row(s) had fee fetch or parse failures."
+        )
+
+    pagination_reason = diagnostics.get("paginationStoppedReason", "")
+    capped = pagination_reason in {
+        "max_page_cap_reached",
+        "max_course_cap_reached",
+    }
+    diagnostics["paginationCapped"] = capped
+    if capped:
+        validation_errors.append(
+            f"UCAS pagination was capped: {pagination_reason}."
+        )
+
+    if pagination_reason in {
+        "repeated_fetch_failures",
+        "page_url_repeated",
+        "course_urls_repeated",
+        "premature_empty_page",
+    }:
+        validation_errors.append(
+            f"UCAS pagination stopped incompletely: {pagination_reason}."
+        )
+
+    for error in diagnostics.get("errors", []) or []:
+        if error not in validation_errors:
+            validation_errors.append(str(error))
+
+    reliable_pagination = bool(
+        diagnostics.get("paginationTraversalComplete", False)
+    )
+    expected_count_known = expected_count is not None
+    if (
+        seed_type == "listing"
+        and not expected_count_known
+        and not reliable_pagination
+    ):
+        validation_warnings.append(
+            "UCAS did not expose a reliable exact result count or a fully "
+            "traversed last-page signal."
+        )
+
+    missing_required = bool(
+        missing_program_name
+        or missing_program_url
+        or missing_tariff_raw
+        or any(
+            "missing_fee_status" in row.validation_errors
+            for row in rows
+        )
+        or cards_without_rows
+    )
+
+    if count_mismatch:
+        validation_status = "count_mismatch"
+    elif missing_required:
+        validation_status = "missing_required_fields"
+    elif fee_failures:
+        validation_status = "fee_failures"
+    elif validation_errors:
+        validation_status = "incomplete"
+    elif (
+        seed_type == "listing"
+        and not expected_count_known
+        and not reliable_pagination
+    ):
+        validation_status = "unknown_expected_count"
+    else:
+        validation_status = "complete"
+
+    ucas_complete = validation_status == "complete"
+    diagnostics["ucasComplete"] = ucas_complete
+    diagnostics["ucasValidationStatus"] = validation_status
+    diagnostics["validationErrors"] = validation_errors
+    diagnostics["validationWarnings"] = validation_warnings
+    return diagnostics
+
+
+def _finalize_ucas_result(
+    rows: list[UcasCourseRecord],
+    diagnostics: dict,
+    warnings: list[str],
+) -> UcasExtractionResult:
+    _update_fee_diagnostics(diagnostics, rows)
+    validate_ucas_completeness(rows, diagnostics)
+    if not diagnostics["ucasComplete"]:
+        summary = (
+            "UCAS completeness validation marked this run incomplete: "
+            f"{diagnostics['ucasValidationStatus']}."
+        )
+        if summary not in warnings:
+            warnings.append(summary)
+    diagnostics["warnings"] = list(warnings)
+    return UcasExtractionResult(
+        rows=rows,
+        diagnostics=diagnostics,
+        warnings=warnings,
+        partial=not diagnostics["ucasComplete"],
     )
 
 
@@ -1047,12 +1426,24 @@ async def extract_ucas(
             diagnostics["detailFeePagesAttempted"] = 1
             row = UcasCourseRecord(
                 program_url=normalize_ucas_course_url(seed_url),
+                detail_url=normalize_ucas_course_url(seed_url),
             )
             try:
                 detail_html = await fetch_ucas_html(client, seed_url)
                 diagnostics["detailFeePagesFetched"] = 1
-                row.fee = parse_ucas_fee_page(detail_html)
+                row.fee_fetch_status = "fetched"
+                try:
+                    row.fee = parse_ucas_fee_page(detail_html)
+                except Exception as exc:
+                    row.fee = UcasFeeData(
+                        fee_status="fee_parse_failed",
+                        fee_notes=str(exc)[:300],
+                        parser_warnings=[
+                            f"Unexpected UCAS fee parser failure: {str(exc)[:300]}"
+                        ],
+                    )
             except Exception as exc:
+                row.fee_fetch_status = "failed"
                 row.fee = UcasFeeData(
                     fee_status="fee_fetch_failed",
                     fee_notes=str(exc)[:300],
@@ -1063,24 +1454,22 @@ async def extract_ucas(
             diagnostics["uniqueCourses"] = 1
             diagnostics["paginationStoppedReason"] = "direct_detail"
             rows = [row]
-            _update_fee_diagnostics(diagnostics, rows)
-            diagnostics["warnings"] = warnings
-            return UcasExtractionResult(
-                rows=rows,
-                diagnostics=diagnostics,
-                warnings=warnings,
-                partial=bool(diagnostics["errors"]),
-            )
+            return _finalize_ucas_result(rows, diagnostics, warnings)
 
         all_rows: list[UcasCourseRecord] = []
         seen_page_urls: set[str] = set()
         seen_course_urls: set[str] = set()
         page_number = initial_ucas_page(seed_url)
+        initial_page_number = page_number
+        diagnostics["initialPageNumber"] = initial_page_number
         consecutive_failures = 0
         last_page_signal: Optional[int] = None
+        fetched_page_numbers: list[int] = []
+        page_limit = max(1, int(max_pages))
+        course_limit = max(1, int(max_courses))
 
-        while diagnostics["listingPagesFetched"] < max(1, int(max_pages)):
-            if len(all_rows) >= max(1, int(max_courses)):
+        while diagnostics["listingPagesFetched"] < page_limit:
+            if len(all_rows) >= course_limit:
                 diagnostics["paginationStoppedReason"] = "max_course_cap_reached"
                 break
             page_url = build_ucas_page_url(seed_url, page_number)
@@ -1089,11 +1478,30 @@ async def extract_ucas(
                 diagnostics["paginationStoppedReason"] = "page_url_repeated"
                 break
             seen_page_urls.add(normalized_page_url)
+            diagnostics["listingPageNumbersAttempted"].append(page_number)
+            page_diagnostic = {
+                "pageNumber": page_number,
+                "pageUrl": page_url,
+                "fetchStatus": "attempted",
+                "cardsSeen": 0,
+                "cardsParsed": 0,
+                "cardsWithoutRows": 0,
+                "newUniqueRows": 0,
+                "duplicateCourseUrls": 0,
+                "rowsExcludedByCap": 0,
+                "expectedResultCount": None,
+                "lastPage": None,
+                "parserErrors": [],
+            }
+            diagnostics["listingPageDiagnostics"].append(page_diagnostic)
 
             try:
                 listing_html = await fetch_ucas_html(client, page_url)
                 consecutive_failures = 0
+                page_diagnostic["fetchStatus"] = "fetched"
             except Exception as exc:
+                page_diagnostic["fetchStatus"] = "failed"
+                page_diagnostic["error"] = str(exc)[:300]
                 consecutive_failures += 1
                 message = (
                     f"UCAS listing page {page_number} fetch failed: "
@@ -1113,55 +1521,162 @@ async def extract_ucas(
                 continue
 
             diagnostics["listingPagesFetched"] += 1
+            fetched_page_numbers.append(page_number)
             parsed = parse_ucas_listing_page(
                 listing_html,
                 page_url,
                 page_number,
             )
+            page_diagnostic.update(
+                {
+                    "cardsSeen": parsed.cards_seen,
+                    "cardsParsed": len(parsed.rows),
+                    "cardsWithoutRows": parsed.cards_without_rows,
+                    "expectedResultCount": parsed.expected_result_count,
+                    "lastPage": parsed.last_page,
+                    "parserErrors": list(parsed.parser_errors),
+                }
+            )
+            diagnostics["listingCardsSeen"] += parsed.cards_seen
+            diagnostics["listingCardsParsed"] += len(parsed.rows)
+            diagnostics["listingCardsWithoutRows"] += (
+                parsed.cards_without_rows
+            )
             diagnostics["listingRowsFound"] += len(parsed.rows)
-            if not parsed.rows:
-                diagnostics["paginationStoppedReason"] = "no_valid_course_rows"
-                break
+            if parsed.parser_errors:
+                diagnostics["errors"].extend(parsed.parser_errors)
+
             if parsed.last_page is not None:
                 last_page_signal = parsed.last_page
+                diagnostics["lastPageDetected"] = last_page_signal
+
+            if parsed.expected_result_count is not None:
+                existing_expected = diagnostics.get("expectedResultCount")
+                if existing_expected is None:
+                    diagnostics["expectedResultCount"] = (
+                        parsed.expected_result_count
+                    )
+                    diagnostics["expectedProviderResultCount"] = (
+                        parsed.expected_result_count
+                    )
+                    diagnostics["expectedCountConfidence"] = (
+                        "visible_result_count"
+                    )
+                elif existing_expected != parsed.expected_result_count:
+                    warning = (
+                        "UCAS result count changed between listing pages: "
+                        f"{existing_expected} then "
+                        f"{parsed.expected_result_count}."
+                    )
+                    diagnostics["warnings"].append(warning)
+                    warnings.append(warning)
+
+            if not parsed.rows:
+                expected_count = diagnostics.get("expectedResultCount")
+                if expected_count == 0 and not all_rows:
+                    diagnostics["paginationStoppedReason"] = (
+                        "expected_zero_results"
+                    )
+                    diagnostics["paginationTraversalComplete"] = True
+                elif (
+                    expected_count is not None
+                    and len(all_rows) == expected_count
+                ):
+                    diagnostics["paginationStoppedReason"] = (
+                        "expected_count_reached"
+                    )
+                    diagnostics["paginationTraversalComplete"] = True
+                elif expected_count is not None or (
+                    last_page_signal is not None
+                    and page_number <= last_page_signal
+                ):
+                    diagnostics["paginationStoppedReason"] = (
+                        "premature_empty_page"
+                    )
+                else:
+                    diagnostics["paginationStoppedReason"] = (
+                        "no_valid_course_rows"
+                    )
+                break
 
             new_rows = []
+            duplicate_rows_on_page = 0
+            rows_excluded_by_cap = 0
             for row in parsed.rows:
                 normalized_course_url = normalize_ucas_course_url(
                     row.program_url,
                     page_url,
                 )
                 if normalized_course_url in seen_course_urls:
+                    duplicate_rows_on_page += 1
                     continue
                 seen_course_urls.add(normalized_course_url)
                 row.program_url = normalized_course_url
+                row.detail_url = normalized_course_url
+                if len(all_rows) + len(new_rows) >= course_limit:
+                    rows_excluded_by_cap += 1
+                    continue
                 new_rows.append(row)
-                if len(all_rows) + len(new_rows) >= max(
-                    1,
-                    int(max_courses),
-                ):
-                    break
+
+            diagnostics["duplicateRowsSkipped"] += duplicate_rows_on_page
+            diagnostics["rowsExcludedByCap"] += rows_excluded_by_cap
+            page_diagnostic["newUniqueRows"] = len(new_rows)
+            page_diagnostic["duplicateCourseUrls"] = duplicate_rows_on_page
+            page_diagnostic["rowsExcludedByCap"] = rows_excluded_by_cap
 
             if not new_rows:
                 diagnostics["paginationStoppedReason"] = (
-                    "course_urls_repeated"
+                    "max_course_cap_reached"
+                    if rows_excluded_by_cap
+                    else "course_urls_repeated"
                 )
                 break
             all_rows.extend(new_rows)
 
+            expected_count = diagnostics.get("expectedResultCount")
+            if expected_count is not None and len(all_rows) >= expected_count:
+                diagnostics["paginationStoppedReason"] = (
+                    "expected_count_reached"
+                    if len(all_rows) == expected_count
+                    else "expected_count_exceeded"
+                )
+                diagnostics["paginationTraversalComplete"] = (
+                    len(all_rows) == expected_count
+                )
+                break
+            if len(all_rows) >= course_limit:
+                diagnostics["paginationStoppedReason"] = (
+                    "max_course_cap_reached"
+                )
+                break
             if last_page_signal is not None and page_number >= last_page_signal:
                 diagnostics["paginationStoppedReason"] = "last_page_reached"
+                expected_pages = list(range(1, last_page_signal + 1))
+                diagnostics["paginationTraversalComplete"] = (
+                    initial_page_number == 1
+                    and fetched_page_numbers == expected_pages
+                )
+                if diagnostics["paginationTraversalComplete"]:
+                    diagnostics["expectedCountConfidence"] = (
+                        diagnostics.get("expectedCountConfidence")
+                        if diagnostics.get("expectedResultCount") is not None
+                        else "fully_traversed_page_count"
+                    )
                 break
             page_number += 1
         else:
             diagnostics["paginationStoppedReason"] = "max_page_cap_reached"
 
-        all_rows = deduplicate_ucas_rows(all_rows)[: max(1, int(max_courses))]
+        all_rows = all_rows[:course_limit]
         diagnostics["uniqueCourses"] = len(all_rows)
         if (
-            len(all_rows) >= max(1, int(max_courses))
+            len(all_rows) >= course_limit
             and diagnostics["paginationStoppedReason"]
-            not in {"last_page_reached", "no_valid_course_rows"}
+            not in {
+                "last_page_reached",
+                "expected_count_reached",
+                "expected_zero_results",
+            }
         ):
             diagnostics["paginationStoppedReason"] = "max_course_cap_reached"
 
@@ -1176,8 +1691,9 @@ async def extract_ucas(
                         row.program_url,
                     )
                     diagnostics["detailFeePagesFetched"] += 1
-                    row.fee = parse_ucas_fee_page(detail_html)
+                    row.fee_fetch_status = "fetched"
                 except Exception as exc:
+                    row.fee_fetch_status = "failed"
                     row.fee = UcasFeeData(
                         fee_status="fee_fetch_failed",
                         fee_notes=str(exc)[:300],
@@ -1188,16 +1704,20 @@ async def extract_ucas(
                     )
                     diagnostics["errors"].append(message)
                     warnings.append(message)
+                    return
+                try:
+                    row.fee = parse_ucas_fee_page(detail_html)
+                except Exception as exc:
+                    row.fee = UcasFeeData(
+                        fee_status="fee_parse_failed",
+                        fee_notes=str(exc)[:300],
+                        parser_warnings=[
+                            f"Unexpected UCAS fee parser failure: {str(exc)[:300]}"
+                        ],
+                    )
 
         await asyncio.gather(*(add_fee(row) for row in all_rows))
-        _update_fee_diagnostics(diagnostics, all_rows)
-        diagnostics["warnings"] = list(warnings)
-        return UcasExtractionResult(
-            rows=all_rows,
-            diagnostics=diagnostics,
-            warnings=warnings,
-            partial=bool(diagnostics["errors"]),
-        )
+        return _finalize_ucas_result(all_rows, diagnostics, warnings)
     finally:
         if owns_client:
             await client.aclose()
@@ -1216,6 +1736,10 @@ def build_ucas_extract_response(
     """Return UCAS data through the existing catalog-compatible contract."""
     catalog_rows = [row.to_catalog_row() for row in result.rows]
     programme_rows = [row.to_programme_row() for row in result.rows]
+    incomplete = bool(
+        result.partial
+        or not result.diagnostics.get("ucasComplete", False)
+    )
     completed_at = datetime.now(timezone.utc)
     runtime_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
     response_meta = ExtractionResponseMeta(
@@ -1226,7 +1750,7 @@ def build_ucas_extract_response(
         extractionMode="catalog",
         extractDetailsRequested=extract_details_requested,
         debugRequested=debug_requested,
-        partial=result.partial,
+        partial=incomplete,
         rowCount=len(catalog_rows),
         catalogRowCount=len(catalog_rows),
         programmeCount=len(programme_rows),
@@ -1254,7 +1778,7 @@ def build_ucas_extract_response(
         debug=debug_requested,
         pageType=diagnostics.get("ucasSeedType", "unknown"),
         responseMeta=response_meta,
-        partial=result.partial,
+        partial=incomplete,
         normalExtractionAttempted=False,
         normalExtractionReturnedRows=len(catalog_rows),
         candidateFallbackRowsCreated=0,
@@ -1268,6 +1792,11 @@ def build_ucas_extract_response(
         debugCatalogExtraction=diagnostics,
         ucasMode=True,
         ucasDetected=True,
+        ucasComplete=bool(diagnostics.get("ucasComplete", False)),
+        ucasValidationStatus=diagnostics.get(
+            "ucasValidationStatus",
+            "incomplete",
+        ),
         staticOnly=True,
         llmUsed=False,
         playwrightUsed=False,
@@ -1288,6 +1817,10 @@ def build_ucas_crawl_response(
     """Expose the same connector safely through the public /crawl route."""
     catalog_rows = [row.to_catalog_row() for row in result.rows]
     programme_rows = [row.to_programme_row() for row in result.rows]
+    incomplete = bool(
+        result.partial
+        or not result.diagnostics.get("ucasComplete", False)
+    )
     completed_at = datetime.now(timezone.utc)
     runtime_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
     diagnostics = dict(result.diagnostics)
@@ -1301,7 +1834,7 @@ def build_ucas_crawl_response(
         extractionMode="catalog",
         extractDetailsRequested=extract_details_requested,
         debugRequested=debug_requested,
-        partial=result.partial,
+        partial=incomplete,
         rowCount=len(catalog_rows),
         catalogRowCount=len(catalog_rows),
         programmeCount=len(programme_rows),
@@ -1324,19 +1857,28 @@ def build_ucas_crawl_response(
         modelUsed="",
         source="ucas static deterministic connector",
         debug=debug_requested,
-        partial=result.partial,
+        partial=incomplete,
         partialReason=(
-            "One or more UCAS static fetches failed; partial results returned."
-            if result.partial
+            "UCAS completeness validation did not pass; partial rows returned."
+            if incomplete
             else ""
         ),
-        depthOneStatus="complete",
-        depthOneStatusReason="ucas_static_connector",
-        depthOneReady=True,
+        depthOneStatus="partial" if incomplete else "complete",
+        depthOneStatusReason=(
+            diagnostics.get("ucasValidationStatus", "incomplete")
+            if incomplete
+            else "ucas_static_connector"
+        ),
+        depthOneReady=not incomplete,
         responseMeta=response_meta,
         finalOutputSource="ucas_static",
         ucasMode=True,
         ucasDetected=True,
+        ucasComplete=bool(diagnostics.get("ucasComplete", False)),
+        ucasValidationStatus=diagnostics.get(
+            "ucasValidationStatus",
+            "incomplete",
+        ),
         staticOnly=True,
         llmUsed=False,
         playwrightUsed=False,
