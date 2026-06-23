@@ -2,6 +2,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -10,6 +11,7 @@ from tests.test_depth_one import _install_import_stubs
 _install_import_stubs()
 
 import main
+import processing.ucas as ucas_module
 from processing.ucas import (
     UcasCourseRecord,
     UcasExtractionResult,
@@ -18,6 +20,7 @@ from processing.ucas import (
     deduplicate_ucas_rows,
     extract_ucas,
     is_ucas_url,
+    normalize_ucas_listing_seed_url,
     parse_ucas_expected_result_count,
     parse_ucas_fee_page,
     parse_ucas_listing_page,
@@ -33,11 +36,67 @@ def fixture(name):
     return (FIXTURES / name).read_text(encoding="utf-8")
 
 
+def synthetic_listing_page(
+    *,
+    total,
+    current_page,
+    total_pages,
+    start_index,
+    card_count,
+    include_pagination_links=True,
+):
+    """Build explicitly synthetic UCAS-like HTML for pagination edge tests."""
+    cards = []
+    for index in range(start_index, start_index + card_count):
+        cards.append(
+            f"""
+            <article class="card--course">
+              <a href="/explore/courses/course-{index}/course-{index}?studyYear=2026"
+                 title="Course {index}"></a>
+              <div class="course-display">
+                <p class="header__text">Course {index}</p>
+                <p class="course-display__provider">Synthetic Provider</p>
+                <div class="course-display__base-details">Campus {index}</div>
+                <div class="course-display__top-details">
+                  <span>BSc (Hons)</span><span>3 years</span>
+                  <span>Full-time</span><span>September 2026</span>
+                </div>
+                <button class="course-display__tariff">UCAS Tariff: N/A</button>
+              </div>
+            </article>
+            """
+        )
+    links = ""
+    if include_pagination_links:
+        links = "".join(
+            (
+                f'<a href="?page={page}" '
+                f'aria-label="Page {page}">{page}</a>'
+            )
+            for page in range(1, total_pages + 1)
+        )
+        if current_page < total_pages:
+            links += (
+                f'<a href="?page={current_page + 1}" '
+                'rel="next" aria-label="Next page">Next</a>'
+            )
+    return (
+        "<html><body>"
+        f"<p>Showing {start_index} - "
+        f"{start_index + max(card_count - 1, 0)} of {total}</p>"
+        f"<p>Page {current_page} of {total_pages}</p>"
+        + "".join(cards)
+        + f"<nav>{links}</nav></body></html>"
+    )
+
+
 class UcasDetectionAndPaginationTests(unittest.TestCase):
     def test_supported_ucas_urls_are_detected(self):
         urls = [
             "https://www.ucas.com/explore/search/courses?query=law",
             "https://www.ucas.com/explore/search/all?query=law",
+            "https://www.ucas.com/explore/search/courses-beta?query=law",
+            "https://www.ucas.com/explore/search/courses-beta-providers?query=law",
             "https://www.ucas.com/explore/courses/abc123/law",
         ]
         for url in urls:
@@ -69,6 +128,45 @@ class UcasDetectionAndPaginationTests(unittest.TestCase):
         )
         self.assertIn("page=3", changed)
         self.assertNotIn("page=7", changed)
+        parsed = parse_qs(urlparse(changed).query)
+        self.assertEqual(parsed["page"], ["3"])
+        self.assertEqual(parsed["query"], ["computer science"])
+        self.assertEqual(
+            parsed["refinementList[studyYear][0]"],
+            ["2026"],
+        )
+
+    def test_provider_filter_is_preserved_exactly_across_pages(self):
+        seed = (
+            "https://www.ucas.com/explore/search/courses"
+            "?query=law"
+            "&refinementList%5Buniversity%5D%5B0%5D=University+of+Example"
+            "&refinementList%5BstudyYear%5D%5B0%5D=2027"
+            "&page=9"
+        )
+        for page in (1, 2, 3):
+            parsed = parse_qs(
+                urlparse(build_ucas_page_url(seed, page)).query
+            )
+            self.assertEqual(parsed["page"], [str(page)])
+            self.assertEqual(
+                parsed["refinementList[university][0]"],
+                ["University of Example"],
+            )
+            self.assertEqual(
+                parsed["refinementList[studyYear][0]"],
+                ["2027"],
+            )
+
+    def test_listing_seed_normalizes_existing_page_to_one(self):
+        normalized = normalize_ucas_listing_seed_url(
+            "https://www.ucas.com/explore/search/courses"
+            "?query=law&page=7"
+        )
+        self.assertEqual(
+            parse_qs(urlparse(normalized).query)["page"],
+            ["1"],
+        )
 
     def test_deduplication_preserves_distinct_course_options(self):
         base = "https://www.ucas.com/explore/courses/course-id/example"
@@ -186,6 +284,32 @@ class UcasListingParserTests(unittest.TestCase):
         )
         self.assertIsNone(parsed.last_page)
 
+    def test_explicit_pagination_links_are_discovered_with_filters(self):
+        html = synthetic_listing_page(
+            total=58,
+            current_page=1,
+            total_pages=3,
+            start_index=1,
+            card_count=2,
+        )
+        source = (
+            "https://www.ucas.com/explore/search/courses"
+            "?query=law&refinementList%5Buniversity%5D%5B0%5D=Example"
+            "&page=1"
+        )
+        parsed = parse_ucas_listing_page(html, source, 1)
+        self.assertEqual(parsed.pagination_page_numbers, [1, 2, 3])
+        self.assertEqual(parsed.next_page_number, 2)
+        self.assertEqual(parsed.pagination_signal_source, "explicit_links")
+        page_two_query = parse_qs(
+            urlparse(parsed.pagination_page_urls[2]).query
+        )
+        self.assertEqual(page_two_query["page"], ["2"])
+        self.assertEqual(
+            page_two_query["refinementList[university][0]"],
+            ["Example"],
+        )
+
 
 class UcasFeeParserTests(unittest.TestCase):
     def test_international_fee_is_preferred(self):
@@ -285,6 +409,297 @@ class _FakeUcasClient:
 
 
 class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_small_single_page_providers_validate_complete(self):
+        for count in (5, 13):
+            with self.subTest(count=count):
+                listing_html = synthetic_listing_page(
+                    total=count,
+                    current_page=1,
+                    total_pages=1,
+                    start_index=1,
+                    card_count=count,
+                )
+                client = _FakeUcasClient(
+                    lambda url, html=listing_html: _FakeResponse(
+                        html
+                        if "/explore/search/" in url
+                        else fixture("ucas_fee_none.html")
+                    )
+                )
+                result = await extract_ucas(
+                    "https://www.ucas.com/explore/search/courses"
+                    "?query=small-provider",
+                    client=client,
+                    max_pages=3,
+                    max_courses=30,
+                )
+                self.assertEqual(len(result.rows), count)
+                self.assertTrue(result.diagnostics["ucasComplete"])
+                self.assertTrue(
+                    result.diagnostics["paginationComplete"]
+                )
+                self.assertEqual(
+                    result.diagnostics["listingPagesExpected"],
+                    1,
+                )
+                self.assertEqual(
+                    result.diagnostics["listingPagesFetched"],
+                    1,
+                )
+
+    async def test_fifty_eight_results_fetches_all_three_pages(self):
+        pages = {
+            1: synthetic_listing_page(
+                total=58,
+                current_page=1,
+                total_pages=3,
+                start_index=1,
+                card_count=24,
+            ),
+            2: synthetic_listing_page(
+                total=58,
+                current_page=2,
+                total_pages=3,
+                start_index=25,
+                card_count=24,
+            ),
+            3: synthetic_listing_page(
+                total=58,
+                current_page=3,
+                total_pages=3,
+                start_index=49,
+                card_count=10,
+            ),
+        }
+
+        def handler(url):
+            if "/explore/search/" not in url:
+                return _FakeResponse(fixture("ucas_fee_none.html"))
+            page = int(parse_qs(urlparse(url).query)["page"][0])
+            return _FakeResponse(pages[page])
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses"
+            "?query=provider"
+            "&refinementList%5Buniversity%5D%5B0%5D=Example"
+            "&page=9",
+            client=_FakeUcasClient(handler),
+            max_pages=3,
+            max_courses=100,
+        )
+        self.assertEqual(len(result.rows), 58)
+        self.assertTrue(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            result.diagnostics["listingPageNumbersAttempted"],
+            [1, 2, 3],
+        )
+        self.assertEqual(result.diagnostics["listingPagesFetched"], 3)
+        self.assertEqual(result.diagnostics["listingPagesParsed"], 3)
+        self.assertEqual(result.diagnostics["parsedTotalPages"], 3)
+        self.assertEqual(
+            [stat["cardsParsed"] for stat in result.diagnostics["listingPageStats"]],
+            [24, 24, 10],
+        )
+        for page_url in result.diagnostics["listingPageUrls"]:
+            query = parse_qs(urlparse(page_url).query)
+            self.assertEqual(
+                query["refinementList[university][0]"],
+                ["Example"],
+            )
+
+    async def test_fifty_results_accepts_two_row_final_page(self):
+        page_counts = {1: 24, 2: 24, 3: 2}
+        starts = {1: 1, 2: 25, 3: 49}
+
+        def handler(url):
+            if "/explore/search/" not in url:
+                return _FakeResponse(fixture("ucas_fee_none.html"))
+            page = int(parse_qs(urlparse(url).query)["page"][0])
+            return _FakeResponse(
+                synthetic_listing_page(
+                    total=50,
+                    current_page=page,
+                    total_pages=3,
+                    start_index=starts[page],
+                    card_count=page_counts[page],
+                )
+            )
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=provider",
+            client=_FakeUcasClient(handler),
+            max_pages=3,
+            max_courses=60,
+        )
+        self.assertEqual(len(result.rows), 50)
+        self.assertTrue(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            [stat["cardsParsed"] for stat in result.diagnostics["listingPageStats"]],
+            [24, 24, 2],
+        )
+
+    async def test_partial_nonfinal_page_is_incomplete_when_unreconciled(self):
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                synthetic_listing_page(
+                    total=58,
+                    current_page=1,
+                    total_pages=3,
+                    start_index=1,
+                    card_count=9,
+                )
+                if "/explore/search/" in url
+                else fixture("ucas_fee_none.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=provider",
+            client=client,
+            max_pages=1,
+            max_courses=100,
+        )
+        self.assertEqual(len(result.rows), 9)
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertTrue(result.diagnostics["paginationCapped"])
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "max_page_cap_reached",
+        )
+
+    async def test_seed_page_is_normalized_to_page_one(self):
+        listing_html = synthetic_listing_page(
+            total=1,
+            current_page=1,
+            total_pages=1,
+            start_index=1,
+            card_count=1,
+        )
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(
+                listing_html
+                if "/explore/search/" in url
+                else fixture("ucas_fee_none.html")
+            )
+        )
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses"
+            "?query=law&page=7"
+            "&refinementList%5Buniversity%5D%5B0%5D=Example",
+            client=client,
+            max_pages=2,
+            max_courses=10,
+        )
+        first_query = parse_qs(urlparse(client.calls[0]).query)
+        self.assertEqual(first_query["page"], ["1"])
+        self.assertEqual(
+            first_query["refinementList[university][0]"],
+            ["Example"],
+        )
+        self.assertEqual(result.diagnostics["requestedSeedPage"], 7)
+
+    async def test_repeated_page_url_stops_safely(self):
+        listing_html = synthetic_listing_page(
+            total=4,
+            current_page=1,
+            total_pages=3,
+            start_index=1,
+            card_count=2,
+            include_pagination_links=False,
+        )
+        original_builder = ucas_module.build_ucas_page_url
+
+        def repeated_builder(seed_url, _page_number):
+            return original_builder(seed_url, 1)
+
+        ucas_module.build_ucas_page_url = repeated_builder
+        try:
+            result = await extract_ucas(
+                "https://www.ucas.com/explore/search/courses?query=repeat",
+                client=_FakeUcasClient(
+                    lambda url: _FakeResponse(
+                        listing_html
+                        if "/explore/search/" in url
+                        else fixture("ucas_fee_none.html")
+                    )
+                ),
+                max_pages=3,
+                max_courses=10,
+            )
+        finally:
+            ucas_module.build_ucas_page_url = original_builder
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "page_url_repeated",
+        )
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertEqual(
+            result.diagnostics["listingPageStats"][-1]["fetchStatus"],
+            "repeated",
+        )
+
+    async def test_repeated_full_page_course_set_stops_safely(self):
+        def handler(url):
+            if "/explore/search/" not in url:
+                return _FakeResponse(fixture("ucas_fee_none.html"))
+            page = int(parse_qs(urlparse(url).query)["page"][0])
+            # Both pages intentionally expose the exact same two URLs.
+            return _FakeResponse(
+                synthetic_listing_page(
+                    total=4,
+                    current_page=page,
+                    total_pages=2,
+                    start_index=1,
+                    card_count=2,
+                )
+            )
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=repeat",
+            client=_FakeUcasClient(handler),
+            max_pages=3,
+            max_courses=10,
+        )
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "repeated_full_page_course_url_set",
+        )
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertEqual(result.diagnostics["rowsOutput"], 2)
+        self.assertEqual(result.diagnostics["duplicateRowsSkipped"], 2)
+
+    async def test_provider_search_url_returns_clear_diagnostic(self):
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/"
+            "courses-beta-providers?query=example"
+        )
+        self.assertEqual(result.rows, [])
+        self.assertTrue(result.partial)
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "not_course_listing_url",
+        )
+        self.assertTrue(
+            any(
+                "provider-directory" in error
+                for error in result.diagnostics["validationErrors"]
+            )
+        )
+
+    async def test_failed_listing_page_records_http_status(self):
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=failure",
+            client=_FakeUcasClient(
+                lambda _url: _FakeResponse("", status_code=503)
+            ),
+            max_pages=1,
+            max_courses=10,
+            max_consecutive_failures=1,
+        )
+        stat = result.diagnostics["listingPageStats"][0]
+        self.assertEqual(stat["fetchStatus"], "failed")
+        self.assertEqual(stat["httpStatus"], 503)
+        self.assertFalse(result.diagnostics["ucasComplete"])
+
     async def test_twenty_four_rows_reconcile_and_validate_complete(self):
         client = _FakeUcasClient(
             lambda url: _FakeResponse(
@@ -448,7 +863,13 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_no_fee_and_option_required_are_valid_fee_outcomes(self):
-        listing_html = "<p>2 results</p>" + fixture("ucas_listing.html")
+        listing_html = (
+            "<p>2 results</p>"
+            + fixture("ucas_listing.html").replace(
+                "Page 2 of 4",
+                "Page 1 of 1",
+            )
+        )
 
         def handler(url):
             if "/explore/search/" in url:

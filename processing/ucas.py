@@ -9,6 +9,7 @@ requests use static HTTP only and detail pages are inspected only for fees.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,10 @@ UCAS_HOSTS = {"ucas.com", "www.ucas.com"}
 UCAS_LISTING_PATHS = {
     "/explore/search/courses",
     "/explore/search/all",
+    "/explore/search/courses-beta",
+}
+UCAS_NON_COURSE_LISTING_PATHS = {
+    "/explore/search/courses-beta-providers",
 }
 UCAS_DETAIL_PATH_RE = re.compile(r"^/explore/courses/[^/]+(?:/.*)?$")
 UCAS_COURSE_PATH_RE = re.compile(r"^/explore/courses/[^/]+(?:/.*)?$")
@@ -133,6 +138,7 @@ def is_ucas_url(url: str) -> bool:
         return False
     return (
         normalized_path in UCAS_LISTING_PATHS
+        or normalized_path in UCAS_NON_COURSE_LISTING_PATHS
         or bool(UCAS_DETAIL_PATH_RE.match(normalized_path))
     )
 
@@ -141,7 +147,11 @@ def ucas_seed_type(url: str) -> Optional[str]:
     if not is_ucas_url(url):
         return None
     path = (urlparse(str(url)).path or "/").rstrip("/") or "/"
-    return "listing" if path in UCAS_LISTING_PATHS else "detail"
+    if path in UCAS_LISTING_PATHS:
+        return "listing"
+    if path in UCAS_NON_COURSE_LISTING_PATHS:
+        return "provider_search"
+    return "detail"
 
 
 def build_ucas_page_url(seed_url: str, page_number: int) -> str:
@@ -163,6 +173,11 @@ def build_ucas_page_url(seed_url: str, page_number: int) -> str:
             "",
         )
     )
+
+
+def normalize_ucas_listing_seed_url(seed_url: str) -> str:
+    """Normalize a supported UCAS listing seed to page 1."""
+    return build_ucas_page_url(seed_url, 1)
 
 
 def initial_ucas_page(seed_url: str) -> int:
@@ -268,7 +283,6 @@ def parse_ucas_expected_result_count(text_or_html: str) -> Optional[int]:
     patterns = (
         r"\bShowing\s+\d[\d,]*\s*(?:-|–|—|to)\s*\d[\d,]*\s+of\s+(\d[\d,]*)\b",
         r"\bShow\s+(\d[\d,]*)\s+Courses?\b",
-        r"\b(\d[\d,]*)\s+results?\b",
     )
     for pattern in patterns:
         match = re.search(pattern, visible_text, flags=re.IGNORECASE)
@@ -290,6 +304,16 @@ def parse_ucas_expected_result_count(text_or_html: str) -> Optional[int]:
             return int(match.group(1).replace(",", ""))
         except ValueError:
             continue
+    match = re.search(
+        r"\b(\d[\d,]*)\s+results?\b",
+        visible_text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        try:
+            return int(match.group(1).replace(",", ""))
+        except ValueError:
+            pass
     return None
 
 
@@ -364,6 +388,7 @@ class _PageSignalParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.text_parts: list[str] = []
         self.links: list[dict[str, str]] = []
+        self._active_link_indexes: list[int] = []
 
     def handle_starttag(self, tag, attrs):
         if tag != "a":
@@ -371,11 +396,23 @@ class _PageSignalParser(HTMLParser):
         attr_map = {str(key): str(value or "") for key, value in attrs}
         href = attr_map.get("href", "")
         if href:
+            attr_map["_text"] = ""
             self.links.append(attr_map)
+            self._active_link_indexes.append(len(self.links) - 1)
 
     def handle_data(self, data):
         if data and data.strip():
             self.text_parts.append(data.strip())
+            if self._active_link_indexes:
+                index = self._active_link_indexes[-1]
+                existing = self.links[index].get("_text", "")
+                self.links[index]["_text"] = _clean_text(
+                    f"{existing} {data}"
+                )
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._active_link_indexes:
+            self._active_link_indexes.pop()
 
 
 def _nodes_with_class(root: _HtmlNode, fragment: str) -> list[_HtmlNode]:
@@ -593,10 +630,16 @@ class UcasCourseRecord:
 class UcasListingParseResult:
     rows: list[UcasCourseRecord] = field(default_factory=list)
     current_page: Optional[int] = None
+    current_page_from_signal: bool = False
     last_page: Optional[int] = None
     expected_result_count: Optional[int] = None
+    pagination_page_numbers: list[int] = field(default_factory=list)
+    pagination_page_urls: dict[int, str] = field(default_factory=dict)
+    next_page_number: Optional[int] = None
+    pagination_signal_source: str = ""
     cards_seen: int = 0
     cards_without_rows: int = 0
+    parser_warnings: list[str] = field(default_factory=list)
     parser_errors: list[str] = field(default_factory=list)
 
 
@@ -669,6 +712,10 @@ def parse_ucas_listing_page(
     visible_text = _clean_text(" ".join(signal_parser.text_parts))
     current_page = page_number
     last_page = None
+    pagination_page_urls: dict[int, str] = {}
+    next_page_number: Optional[int] = None
+    pagination_signal_source = ""
+    parser_warnings: list[str] = []
     page_signal = re.search(
         r"\bPage\s+(\d+)\s+of\s+(\d+)\b",
         visible_text,
@@ -677,34 +724,82 @@ def parse_ucas_listing_page(
     if page_signal:
         current_page = int(page_signal.group(1))
         last_page = int(page_signal.group(2))
+        pagination_signal_source = "page_x_of_y"
     linked_last_pages = []
     for link in signal_parser.links:
         href = link.get("href", "")
+        absolute_url = urljoin(source_url, href)
+        parsed_link = urlparse(absolute_url)
+        link_path = re.sub(r"/+", "/", parsed_link.path or "/").rstrip("/")
+        source_path = re.sub(
+            r"/+",
+            "/",
+            urlparse(source_url).path or "/",
+        ).rstrip("/")
+        if link_path != source_path:
+            continue
+        linked_page_number = None
+        for key, value in parse_qsl(
+            parsed_link.query,
+            keep_blank_values=True,
+        ):
+            if key.lower() == "page" and str(value).isdigit():
+                linked_page_number = max(1, int(value))
+                break
+        if linked_page_number is None:
+            continue
+        # Use the page number exposed by UCAS, but reconstruct from the seed
+        # URL so provider/refinement filters cannot disappear from a relative
+        # pagination href such as "?page=2".
+        pagination_page_urls[linked_page_number] = build_ucas_page_url(
+            source_url,
+            linked_page_number,
+        )
         link_signal = " ".join(
             [
                 link.get("rel", ""),
                 link.get("aria-label", ""),
                 link.get("title", ""),
+                link.get("_text", ""),
             ]
         )
-        if not re.search(r"\blast\b", link_signal, re.IGNORECASE):
-            continue
-        for key, value in parse_qsl(
-            urlparse(urljoin(source_url, href)).query,
-            keep_blank_values=True,
+        if re.search(r"\blast\b", link_signal, re.IGNORECASE):
+            linked_last_pages.append(linked_page_number)
+        if (
+            re.search(r"\bnext\b", link_signal, re.IGNORECASE)
+            or linked_page_number == current_page + 1
         ):
-            if key.lower() == "page" and str(value).isdigit():
-                linked_last_pages.append(int(value))
+            if (
+                next_page_number is None
+                or linked_page_number < next_page_number
+            ):
+                next_page_number = linked_page_number
     if linked_last_pages:
         last_page = max(last_page or 0, max(linked_last_pages))
+    if pagination_page_urls:
+        pagination_signal_source = "explicit_links"
+        if (
+            last_page is None
+            and next_page_number is None
+            and len(pagination_page_urls) >= 2
+            and current_page == max(pagination_page_urls)
+        ):
+            last_page = current_page
+            pagination_signal_source = "explicit_links_no_next"
 
     return UcasListingParseResult(
         rows=rows,
         current_page=current_page,
+        current_page_from_signal=bool(page_signal),
         last_page=last_page,
         expected_result_count=parse_ucas_expected_result_count(html),
+        pagination_page_numbers=sorted(pagination_page_urls),
+        pagination_page_urls=pagination_page_urls,
+        next_page_number=next_page_number,
+        pagination_signal_source=pagination_signal_source,
         cards_seen=cards_seen,
         cards_without_rows=cards_without_rows,
+        parser_warnings=parser_warnings,
         parser_errors=parser_errors,
     )
 
@@ -1022,7 +1117,59 @@ def parse_ucas_fee_page(html: str) -> UcasFeeData:
 
 
 class UcasFetchError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass
+class UcasHttpDocument:
+    html: str
+    status_code: int
+    final_url: str
+
+
+async def fetch_ucas_document(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    retries: int = UCAS_HTTP_RETRIES,
+) -> UcasHttpDocument:
+    last_error: Optional[Exception] = None
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            response = await client.get(url)
+            if response.status_code in {429, 500, 502, 503, 504}:
+                raise UcasFetchError(
+                    f"UCAS returned retryable HTTP {response.status_code}.",
+                    status_code=int(response.status_code),
+                )
+            response.raise_for_status()
+            final_url = str(getattr(response, "url", "") or url)
+            return UcasHttpDocument(
+                html=response.text,
+                status_code=int(response.status_code),
+                final_url=final_url,
+            )
+        except (httpx.HTTPError, UcasFetchError) as exc:
+            last_error = exc
+            if attempt + 1 >= attempts:
+                break
+            await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
+    status_code = getattr(last_error, "status_code", None)
+    if status_code is None:
+        response = getattr(last_error, "response", None)
+        status_code = getattr(response, "status_code", None)
+    raise UcasFetchError(
+        str(last_error or "UCAS static fetch failed."),
+        status_code=status_code,
+    )
 
 
 async def fetch_ucas_html(
@@ -1031,23 +1178,14 @@ async def fetch_ucas_html(
     *,
     retries: int = UCAS_HTTP_RETRIES,
 ) -> str:
-    last_error: Optional[Exception] = None
-    attempts = max(1, int(retries) + 1)
-    for attempt in range(attempts):
-        try:
-            response = await client.get(url)
-            if response.status_code in {429, 500, 502, 503, 504}:
-                raise UcasFetchError(
-                    f"UCAS returned retryable HTTP {response.status_code}."
-                )
-            response.raise_for_status()
-            return response.text
-        except (httpx.HTTPError, UcasFetchError) as exc:
-            last_error = exc
-            if attempt + 1 >= attempts:
-                break
-            await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
-    raise UcasFetchError(str(last_error or "UCAS static fetch failed."))
+    """Compatibility helper returning only the static response HTML."""
+    return (
+        await fetch_ucas_document(
+            client,
+            url,
+            retries=retries,
+        )
+    ).html
 
 
 @dataclass
@@ -1064,6 +1202,7 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "ucasDetected": True,
         "ucasSeedType": seed_type,
         "seedUrl": seed_url,
+        "normalizedSeedUrl": seed_url,
         "providerSearchUrl": seed_url,
         "staticOnly": True,
         "llmUsed": False,
@@ -1071,8 +1210,14 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "ucasComplete": False,
         "ucasValidationStatus": "incomplete",
         "expectedResultCount": None,
+        "expectedResultCountSource": "",
         "expectedCountConfidence": "unknown",
+        "listingPagesExpected": None,
+        "listingPagesAttempted": 0,
         "listingPagesFetched": 0,
+        "listingPagesParsed": 0,
+        "listingPageUrls": [],
+        "listingPageStats": [],
         "listingPageNumbersAttempted": [],
         "listingPageDiagnostics": [],
         "listingCardsSeen": 0,
@@ -1104,7 +1249,10 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "feeFetchFailureCount": 0,
         "feeParseFailedCount": 0,
         "paginationCapped": False,
+        "paginationComplete": False,
         "paginationTraversalComplete": False,
+        "parsedCurrentPage": None,
+        "parsedTotalPages": None,
         "paginationStoppedReason": "",
         "validationErrors": [],
         "validationWarnings": [],
@@ -1303,11 +1451,39 @@ def validate_ucas_completeness(
         "repeated_fetch_failures",
         "page_url_repeated",
         "course_urls_repeated",
+        "repeated_full_page_course_url_set",
         "premature_empty_page",
+        "no_valid_course_rows",
+        "expected_count_exceeded",
+        "not_course_listing_url",
     }:
         validation_errors.append(
             f"UCAS pagination stopped incompletely: {pagination_reason}."
         )
+
+    parsed_total_pages = diagnostics.get("parsedTotalPages")
+    fetched_page_numbers = {
+        int(stat.get("pageNumber"))
+        for stat in diagnostics.get("listingPageStats", [])
+        if stat.get("fetchStatus") == "fetched"
+        and str(stat.get("pageNumber", "")).isdigit()
+    }
+    if parsed_total_pages is not None:
+        expected_page_numbers = set(
+            range(1, int(parsed_total_pages) + 1)
+        )
+        missing_fetched_pages = sorted(
+            expected_page_numbers - fetched_page_numbers
+        )
+        if missing_fetched_pages:
+            validation_errors.append(
+                "UCAS exposed a total page count, but these page(s) were "
+                "not fetched successfully: "
+                + ", ".join(str(value) for value in missing_fetched_pages)
+                + "."
+            )
+        diagnostics["paginationTraversalComplete"] = not missing_fetched_pages
+        diagnostics["listingPagesExpected"] = int(parsed_total_pages)
 
     for error in diagnostics.get("errors", []) or []:
         if error not in validation_errors:
@@ -1356,10 +1532,18 @@ def validate_ucas_completeness(
         validation_status = "complete"
 
     ucas_complete = validation_status == "complete"
+    diagnostics["paginationComplete"] = bool(
+        diagnostics.get("paginationTraversalComplete", False)
+        or pagination_reason in {
+            "expected_count_reached",
+            "expected_zero_results",
+        }
+    )
     diagnostics["ucasComplete"] = ucas_complete
     diagnostics["ucasValidationStatus"] = validation_status
     diagnostics["validationErrors"] = validation_errors
     diagnostics["validationWarnings"] = validation_warnings
+    diagnostics["partial"] = not ucas_complete
     return diagnostics
 
 
@@ -1406,6 +1590,22 @@ async def extract_ucas(
 
     diagnostics = _base_diagnostics(seed_url, seed_type)
     warnings: list[str] = []
+    if seed_type == "listing":
+        diagnostics["normalizedSeedUrl"] = (
+            normalize_ucas_listing_seed_url(seed_url)
+        )
+        diagnostics["requestedSeedPage"] = initial_ucas_page(seed_url)
+    elif seed_type == "provider_search":
+        diagnostics["paginationStoppedReason"] = (
+            "not_course_listing_url"
+        )
+        message = (
+            "This UCAS URL is a provider-directory/search page, not a "
+            "course-results listing URL."
+        )
+        diagnostics["errors"].append(message)
+        warnings.append(message)
+        return _finalize_ucas_result([], diagnostics, warnings)
     owns_client = client is None
     if client is None:
         timeout = httpx.Timeout(
@@ -1459,48 +1659,104 @@ async def extract_ucas(
         all_rows: list[UcasCourseRecord] = []
         seen_page_urls: set[str] = set()
         seen_course_urls: set[str] = set()
-        page_number = initial_ucas_page(seed_url)
+        normalized_seed_url = diagnostics["normalizedSeedUrl"]
+        page_number = 1
         initial_page_number = page_number
         diagnostics["initialPageNumber"] = initial_page_number
         consecutive_failures = 0
         last_page_signal: Optional[int] = None
         fetched_page_numbers: list[int] = []
+        discovered_page_urls: dict[int, str] = {
+            1: normalized_seed_url,
+        }
+        seen_full_page_course_sets: dict[frozenset[str], int] = {}
         page_limit = max(1, int(max_pages))
         course_limit = max(1, int(max_courses))
 
-        while diagnostics["listingPagesFetched"] < page_limit:
+        while diagnostics["listingPagesAttempted"] < page_limit:
             if len(all_rows) >= course_limit:
                 diagnostics["paginationStoppedReason"] = "max_course_cap_reached"
                 break
-            page_url = build_ucas_page_url(seed_url, page_number)
+            page_url = discovered_page_urls.get(
+                page_number,
+                build_ucas_page_url(normalized_seed_url, page_number),
+            )
             normalized_page_url = page_url.lower()
             if normalized_page_url in seen_page_urls:
+                diagnostics["listingPagesAttempted"] += 1
+                diagnostics["listingPageNumbersAttempted"].append(
+                    page_number
+                )
+                diagnostics["listingPageUrls"].append(page_url)
+                repeated_page_stat = {
+                    "pageNumber": page_number,
+                    "pageUrl": page_url,
+                    "fetchStatus": "repeated",
+                    "httpStatus": None,
+                    "cardsParsed": 0,
+                    "uniqueCourseUrlsParsed": 0,
+                    "duplicateCourseUrls": 0,
+                    "parserWarnings": [],
+                    "parserErrors": [
+                        "Repeated normalized listing page URL detected."
+                    ],
+                }
+                diagnostics["listingPageDiagnostics"].append(
+                    repeated_page_stat
+                )
+                diagnostics["listingPageStats"].append(
+                    repeated_page_stat
+                )
                 diagnostics["paginationStoppedReason"] = "page_url_repeated"
                 break
             seen_page_urls.add(normalized_page_url)
             diagnostics["listingPageNumbersAttempted"].append(page_number)
+            diagnostics["listingPagesAttempted"] += 1
+            diagnostics["listingPageUrls"].append(page_url)
             page_diagnostic = {
                 "pageNumber": page_number,
                 "pageUrl": page_url,
                 "fetchStatus": "attempted",
+                "httpStatus": None,
+                "finalUrl": "",
                 "cardsSeen": 0,
                 "cardsParsed": 0,
+                "uniqueCourseUrlsParsed": 0,
                 "cardsWithoutRows": 0,
                 "newUniqueRows": 0,
                 "duplicateCourseUrls": 0,
                 "rowsExcludedByCap": 0,
                 "expectedResultCount": None,
+                "parsedCurrentPage": None,
                 "lastPage": None,
+                "paginationPageNumbers": [],
+                "nextPageNumber": None,
+                "paginationSignalSource": "",
+                "parserWarnings": [],
                 "parserErrors": [],
             }
             diagnostics["listingPageDiagnostics"].append(page_diagnostic)
+            diagnostics["listingPageStats"].append(page_diagnostic)
 
             try:
-                listing_html = await fetch_ucas_html(client, page_url)
+                listing_document = await fetch_ucas_document(
+                    client,
+                    page_url,
+                )
+                listing_html = listing_document.html
                 consecutive_failures = 0
                 page_diagnostic["fetchStatus"] = "fetched"
+                page_diagnostic["httpStatus"] = (
+                    listing_document.status_code
+                )
+                page_diagnostic["finalUrl"] = listing_document.final_url
             except Exception as exc:
                 page_diagnostic["fetchStatus"] = "failed"
+                page_diagnostic["httpStatus"] = getattr(
+                    exc,
+                    "status_code",
+                    None,
+                )
                 page_diagnostic["error"] = str(exc)[:300]
                 consecutive_failures += 1
                 message = (
@@ -1531,12 +1787,36 @@ async def extract_ucas(
                 {
                     "cardsSeen": parsed.cards_seen,
                     "cardsParsed": len(parsed.rows),
+                    "uniqueCourseUrlsParsed": len(
+                        {
+                            normalize_ucas_course_url(
+                                row.program_url,
+                                page_url,
+                            )
+                            for row in parsed.rows
+                            if row.program_url
+                        }
+                    ),
                     "cardsWithoutRows": parsed.cards_without_rows,
                     "expectedResultCount": parsed.expected_result_count,
+                    "parsedCurrentPage": parsed.current_page,
+                    "parsedCurrentPageFromSignal": (
+                        parsed.current_page_from_signal
+                    ),
                     "lastPage": parsed.last_page,
+                    "paginationPageNumbers": list(
+                        parsed.pagination_page_numbers
+                    ),
+                    "nextPageNumber": parsed.next_page_number,
+                    "paginationSignalSource": (
+                        parsed.pagination_signal_source
+                    ),
+                    "parserWarnings": list(parsed.parser_warnings),
                     "parserErrors": list(parsed.parser_errors),
                 }
             )
+            diagnostics["listingPagesParsed"] += 1
+            diagnostics["parsedCurrentPage"] = parsed.current_page
             diagnostics["listingCardsSeen"] += parsed.cards_seen
             diagnostics["listingCardsParsed"] += len(parsed.rows)
             diagnostics["listingCardsWithoutRows"] += (
@@ -1545,10 +1825,34 @@ async def extract_ucas(
             diagnostics["listingRowsFound"] += len(parsed.rows)
             if parsed.parser_errors:
                 diagnostics["errors"].extend(parsed.parser_errors)
+            if parsed.parser_warnings:
+                warnings.extend(parsed.parser_warnings)
+            if (
+                parsed.current_page_from_signal
+                and parsed.current_page != page_number
+            ):
+                mismatch = (
+                    f"Requested UCAS listing page {page_number}, but the "
+                    f"page identified itself as page {parsed.current_page}."
+                )
+                page_diagnostic["parserErrors"].append(mismatch)
+                diagnostics["errors"].append(mismatch)
+
+            for discovered_page, discovered_url in (
+                parsed.pagination_page_urls.items()
+            ):
+                discovered_page_urls[discovered_page] = (
+                    build_ucas_page_url(
+                        normalized_seed_url,
+                        discovered_page,
+                    )
+                )
 
             if parsed.last_page is not None:
                 last_page_signal = parsed.last_page
                 diagnostics["lastPageDetected"] = last_page_signal
+                diagnostics["parsedTotalPages"] = last_page_signal
+                diagnostics["listingPagesExpected"] = last_page_signal
 
             if parsed.expected_result_count is not None:
                 existing_expected = diagnostics.get("expectedResultCount")
@@ -1562,6 +1866,17 @@ async def extract_ucas(
                     diagnostics["expectedCountConfidence"] = (
                         "visible_result_count"
                     )
+                    diagnostics["expectedResultCountSource"] = (
+                        "visible_result_count"
+                    )
+                    if (
+                        diagnostics["listingPagesExpected"] is None
+                        and parsed.cards_seen > 0
+                    ):
+                        diagnostics["listingPagesExpected"] = math.ceil(
+                            parsed.expected_result_count
+                            / parsed.cards_seen
+                        )
                 elif existing_expected != parsed.expected_result_count:
                     warning = (
                         "UCAS result count changed between listing pages: "
@@ -1598,6 +1913,30 @@ async def extract_ucas(
                         "no_valid_course_rows"
                     )
                 break
+
+            full_page_course_set = frozenset(
+                normalize_ucas_course_url(row.program_url, page_url)
+                for row in parsed.rows
+                if row.program_url
+            )
+            if full_page_course_set:
+                repeated_from_page = seen_full_page_course_sets.get(
+                    full_page_course_set
+                )
+                if repeated_from_page is not None:
+                    repeated_count = len(parsed.rows)
+                    page_diagnostic["repeatedCourseSetFromPage"] = (
+                        repeated_from_page
+                    )
+                    page_diagnostic["duplicateCourseUrls"] = repeated_count
+                    diagnostics["duplicateRowsSkipped"] += repeated_count
+                    diagnostics["paginationStoppedReason"] = (
+                        "repeated_full_page_course_url_set"
+                    )
+                    break
+                seen_full_page_course_sets[full_page_course_set] = (
+                    page_number
+                )
 
             new_rows = []
             duplicate_rows_on_page = 0
@@ -1663,7 +2002,22 @@ async def extract_ucas(
                         else "fully_traversed_page_count"
                     )
                 break
-            page_number += 1
+            if (
+                parsed.next_page_number is not None
+                and parsed.next_page_number > page_number
+            ):
+                page_number = parsed.next_page_number
+            else:
+                higher_discovered_pages = sorted(
+                    candidate
+                    for candidate in discovered_page_urls
+                    if candidate > page_number
+                )
+                page_number = (
+                    higher_discovered_pages[0]
+                    if higher_discovered_pages
+                    else page_number + 1
+                )
         else:
             diagnostics["paginationStoppedReason"] = "max_page_cap_reached"
 
