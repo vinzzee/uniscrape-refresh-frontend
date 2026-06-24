@@ -12,6 +12,7 @@ _install_import_stubs()
 
 import main
 import processing.ucas as ucas_module
+from config import UCAS_DETAIL_CONCURRENCY
 from processing.ucas import (
     UcasCourseRecord,
     UcasExtractionResult,
@@ -197,6 +198,9 @@ class UcasDetectionAndPaginationTests(unittest.TestCase):
                 status_code=503,
             ).detected
         )
+
+    def test_detail_concurrency_default_is_polite(self):
+        self.assertEqual(UCAS_DETAIL_CONCURRENCY, 1)
 
 
 class UcasListingParserTests(unittest.TestCase):
@@ -400,10 +404,17 @@ class UcasFeeParserTests(unittest.TestCase):
 
 
 class _FakeResponse:
-    def __init__(self, text, status_code=200, url="https://www.ucas.com/"):
+    def __init__(
+        self,
+        text,
+        status_code=200,
+        url="https://www.ucas.com/",
+        headers=None,
+    ):
         self.text = text
         self.status_code = status_code
         self.url = url
+        self.headers = headers or {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -418,9 +429,11 @@ class _FakeUcasClient:
     def __init__(self, handler):
         self.handler = handler
         self.calls = []
+        self.kwargs = []
 
-    async def get(self, url):
+    async def get(self, url, **kwargs):
         self.calls.append(url)
+        self.kwargs.append(kwargs)
         result = self.handler(url)
         if isinstance(result, Exception):
             raise result
@@ -615,6 +628,16 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
             ["Example"],
         )
         self.assertEqual(result.diagnostics["requestedSeedPage"], 7)
+        first_headers = client.kwargs[0]["headers"]
+        self.assertIn("Mozilla", first_headers["User-Agent"])
+        self.assertIn("text/html", first_headers["Accept"])
+        self.assertIn("en-GB", first_headers["Accept-Language"])
+        self.assertTrue(
+            any(
+                "Referer" in kwargs.get("headers", {})
+                for kwargs in client.kwargs
+            )
+        )
 
     async def test_repeated_page_url_stops_safely(self):
         listing_html = synthetic_listing_page(
@@ -745,6 +768,79 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stat["fetchAttempted"])
         self.assertTrue(stat["securityPageDetected"])
         self.assertEqual(stat["finalUrl"], "https://www.ucas.com/cdn-cgi/challenge")
+
+    async def test_page_two_rate_limit_preserves_page_one_and_skips_fees(self):
+        page_one = synthetic_listing_page(
+            total=50,
+            current_page=1,
+            total_pages=3,
+            start_index=1,
+            card_count=24,
+        )
+        call_counts = {"page2": 0}
+
+        def handler(url):
+            if "/explore/search/" in url:
+                page = int(parse_qs(urlparse(url).query)["page"][0])
+                if page == 1:
+                    return _FakeResponse(page_one)
+                call_counts["page2"] += 1
+                return _FakeResponse(
+                    fixture("ucas_security_challenge.html"),
+                    status_code=429,
+                    url="https://www.ucas.com/cdn-cgi/challenge",
+                    headers={"Retry-After": "2"},
+                )
+            raise AssertionError("Detail fees should be skipped after listing block")
+
+        client = _FakeUcasClient(handler)
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=cardiff",
+            client=client,
+            max_pages=3,
+            max_courses=100,
+        )
+        self.assertEqual(len(result.rows), 24)
+        self.assertTrue(result.partial)
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertTrue(result.diagnostics["paginationBlocked"])
+        self.assertTrue(result.diagnostics["ucasRateLimited"])
+        self.assertEqual(
+            result.diagnostics["rateLimitFirstDetectedAtPhase"],
+            "listing",
+        )
+        self.assertEqual(result.diagnostics["rateLimitHttpStatus"], 429)
+        self.assertEqual(result.diagnostics["rateLimitRetryAfter"], 2)
+        self.assertEqual(result.diagnostics["rateLimitStoppedPhase"], "listing")
+        self.assertEqual(result.diagnostics["listingPagesFetched"], 1)
+        self.assertEqual(result.diagnostics["rowsOutput"], 24)
+        self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 0)
+        self.assertEqual(
+            result.diagnostics["feeFetchSkippedDueToListingBlockCount"],
+            24,
+        )
+        self.assertEqual(call_counts["page2"], 2)
+        page_two_stat = result.diagnostics["listingPageStats"][1]
+        self.assertEqual(page_two_stat["fetchStatus"], "blocked")
+        self.assertEqual(page_two_stat["retryCount"], 1)
+        self.assertTrue(page_two_stat["backoffApplied"])
+        self.assertEqual(page_two_stat["retryAfter"], 2)
+        self.assertTrue(
+            all(
+                row.fee.fee_status
+                == "fee_not_attempted_due_to_listing_block"
+                for row in result.rows
+            )
+        )
+        self.assertEqual(len(result.diagnostics["feePageStats"]), 24)
+        self.assertTrue(
+            all(
+                not stat["fetchAttempted"]
+                and stat["parsedFeeStatus"]
+                == "fee_not_attempted_due_to_listing_block"
+                for stat in result.diagnostics["feePageStats"]
+            )
+        )
 
     async def test_twenty_four_rows_reconcile_and_validate_complete(self):
         client = _FakeUcasClient(
@@ -982,6 +1078,60 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fee_stat["securityPageDetected"])
         self.assertFalse(fee_stat["feeSectionFound"])
         self.assertEqual(fee_stat["parsedFeeStatus"], "fee_fetch_failed")
+
+    async def test_repeated_detail_rate_limit_stops_fee_phase_early(self):
+        listing_html = synthetic_listing_page(
+            total=3,
+            current_page=1,
+            total_pages=1,
+            start_index=1,
+            card_count=3,
+        )
+        detail_calls = []
+
+        def handler(url):
+            if "/explore/search/" in url:
+                return _FakeResponse(listing_html)
+            detail_calls.append(url)
+            return _FakeResponse(
+                fixture("ucas_security_challenge.html"),
+                status_code=429,
+                url="https://www.ucas.com/cdn-cgi/challenge",
+                headers={"Retry-After": "1"},
+            )
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=fees",
+            client=_FakeUcasClient(handler),
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertEqual(len(result.rows), 3)
+        self.assertEqual(len(detail_calls), 2)
+        self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 1)
+        self.assertEqual(result.diagnostics["feeFetchFailedCount"], 1)
+        self.assertEqual(
+            result.diagnostics["feeFetchSkippedDueToRateLimitCount"],
+            2,
+        )
+        self.assertEqual(result.diagnostics["rateLimitStoppedPhase"], "fee")
+        self.assertTrue(result.diagnostics["ucasRateLimited"])
+        self.assertEqual(result.diagnostics["blockedFeePageCount"], 1)
+        self.assertEqual(
+            [row.fee.fee_status for row in result.rows],
+            [
+                "fee_fetch_failed",
+                "fee_not_attempted_due_to_rate_limit",
+                "fee_not_attempted_due_to_rate_limit",
+            ],
+        )
+        self.assertEqual(len(result.diagnostics["feePageStats"]), 3)
+        self.assertEqual(
+            result.diagnostics["feePageStats"][0]["retryCount"],
+            1,
+        )
+        self.assertFalse(result.diagnostics["feePageStats"][1]["fetchAttempted"])
+        self.assertFalse(result.diagnostics["ucasComplete"])
 
     async def test_capped_pagination_is_incomplete(self):
         client = _FakeUcasClient(

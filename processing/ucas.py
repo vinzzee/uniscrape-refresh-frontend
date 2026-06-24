@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import math
+import random
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Iterable, Optional
 from urllib.parse import (
@@ -27,9 +29,17 @@ from urllib.parse import (
 import httpx
 
 from config import (
+    UCAS_BACKOFF_BASE_MS,
+    UCAS_BACKOFF_MAX_MS,
+    UCAS_BASE_DELAY_MS,
+    UCAS_CONTINUE_FEES_AFTER_LISTING_RATE_LIMIT,
     UCAS_DETAIL_CONCURRENCY,
+    UCAS_DETAIL_DELAY_MS,
     UCAS_HTTP_RETRIES,
     UCAS_HTTP_TIMEOUT_SECONDS,
+    UCAS_JITTER_MS,
+    UCAS_LISTING_DELAY_MS,
+    UCAS_MAX_CONSECUTIVE_429,
     UCAS_MAX_CONSECUTIVE_FAILURES,
     UCAS_MAX_COURSES,
     UCAS_MAX_PAGES,
@@ -117,6 +127,12 @@ UCAS_NON_FAILURE_FEE_STATUSES = {
 UCAS_FEE_FAILURE_STATUSES = {
     "fee_fetch_failed",
     "fee_parse_failed",
+    "fee_not_attempted_due_to_rate_limit",
+    "fee_not_attempted_due_to_listing_block",
+}
+UCAS_FEE_SKIPPED_STATUSES = {
+    "fee_not_attempted_due_to_rate_limit",
+    "fee_not_attempted_due_to_listing_block",
 }
 
 
@@ -1133,6 +1149,9 @@ class UcasFetchError(RuntimeError):
         security_reason: str = "",
         final_url: str = "",
         retryable: bool = True,
+        retry_count: int = 0,
+        backoff_applied_ms: int = 0,
+        retry_after_seconds: Optional[float] = None,
     ):
         super().__init__(message)
         self.status_code = status_code
@@ -1140,6 +1159,9 @@ class UcasFetchError(RuntimeError):
         self.security_reason = security_reason
         self.final_url = final_url
         self.retryable = retryable
+        self.retry_count = retry_count
+        self.backoff_applied_ms = backoff_applied_ms
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass
@@ -1147,6 +1169,9 @@ class UcasHttpDocument:
     html: str
     status_code: int
     final_url: str
+    retry_count: int = 0
+    backoff_applied_ms: int = 0
+    retry_after_seconds: Optional[float] = None
 
 
 @dataclass
@@ -1206,6 +1231,7 @@ def _record_blocked_page(
         diagnostics["blockedListingPageCount"] = int(
             diagnostics.get("blockedListingPageCount", 0) or 0
         ) + 1
+        diagnostics["paginationBlocked"] = True
     elif page_type == "fee":
         diagnostics["blockedFeePageCount"] = int(
             diagnostics.get("blockedFeePageCount", 0) or 0
@@ -1221,18 +1247,59 @@ def _record_blocked_page(
     )
 
 
-def _new_fee_page_stat(row: UcasCourseRecord) -> dict:
+def _record_rate_limit(
+    diagnostics: dict,
+    *,
+    phase: str,
+    url: str,
+    exc: Optional[Exception] = None,
+    request_stat: Optional[dict] = None,
+) -> None:
+    diagnostics["ucasRateLimited"] = True
+    if not diagnostics.get("rateLimitFirstDetectedAtPhase"):
+        diagnostics["rateLimitFirstDetectedAtPhase"] = phase
+        diagnostics["rateLimitFirstUrl"] = url
+        diagnostics["rateLimitHttpStatus"] = getattr(exc, "status_code", None)
+        diagnostics["rateLimitRetryAfter"] = getattr(
+            exc,
+            "retry_after_seconds",
+            None,
+        )
+    diagnostics["consecutiveRateLimitCount"] = int(
+        diagnostics.get("consecutiveRateLimitCount", 0) or 0
+    ) + 1
+    diagnostics["rateLimitBackoffApplied"] = bool(
+        diagnostics.get("rateLimitBackoffApplied", False)
+        or getattr(exc, "backoff_applied_ms", 0)
+        or (request_stat or {}).get("backoffApplied")
+    )
+
+
+def _reset_rate_limit_streak(diagnostics: dict) -> None:
+    diagnostics["consecutiveRateLimitCount"] = 0
+
+
+def _new_fee_page_stat(
+    row: UcasCourseRecord,
+    *,
+    fetch_attempted: bool = True,
+) -> dict:
     return {
         "programmeName": row.program_name,
         "detailUrl": row.detail_url or row.program_url,
-        "fetchAttempted": True,
-        "fetchStatus": "attempted",
+        "fetchAttempted": fetch_attempted,
+        "fetchStatus": "attempted" if fetch_attempted else "not_attempted",
         "httpStatus": None,
         "finalUrl": "",
         "securityPageDetected": False,
         "securityReason": "",
         "feeSectionFound": False,
         "parsedFeeStatus": "",
+        "retryCount": 0,
+        "attemptCount": 0,
+        "backoffApplied": False,
+        "backoffAppliedMs": 0,
+        "retryAfter": None,
         "parserWarnings": [],
         "parserErrors": [],
     }
@@ -1247,52 +1314,232 @@ def _ucas_fee_section_found(html: str) -> bool:
     return _fee_section_root(html) is not None
 
 
+def _mark_fee_skipped(
+    row: UcasCourseRecord,
+    diagnostics: dict,
+    *,
+    status: str,
+    reason: str,
+) -> None:
+    row.fee_fetch_status = "skipped"
+    row.fee = UcasFeeData(
+        fee_status=status,
+        fee_notes=reason,
+        parser_warnings=[reason],
+    )
+    stat = _new_fee_page_stat(row, fetch_attempted=False)
+    stat["fetchStatus"] = status
+    stat["parsedFeeStatus"] = status
+    stat["parserWarnings"].append(reason)
+    _append_fee_page_stat(diagnostics, stat)
+
+
+def _ucas_request_headers(referer: str = "") -> dict[str, str]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-GB,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if referer:
+        headers["Referer"] = referer
+    return headers
+
+
+def _retry_after_seconds(headers: object) -> Optional[float]:
+    value = ""
+    try:
+        value = str(headers.get("Retry-After", "") or "")
+    except Exception:
+        value = ""
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def _jitter_ms() -> int:
+    jitter = max(0, int(UCAS_JITTER_MS))
+    return random.randint(0, jitter) if jitter else 0
+
+
+def _backoff_delay_ms(
+    *,
+    attempt: int,
+    retry_after_seconds: Optional[float],
+) -> int:
+    retry_after_ms = (
+        int(float(retry_after_seconds) * 1000)
+        if retry_after_seconds is not None
+        else 0
+    )
+    exponential_ms = int(UCAS_BACKOFF_BASE_MS) * (2 ** max(0, attempt))
+    return min(
+        max(int(UCAS_BACKOFF_MAX_MS), 0),
+        max(retry_after_ms, exponential_ms) + _jitter_ms(),
+    )
+
+
+async def _maybe_ucas_sleep(delay_ms: int, *, enabled: bool) -> None:
+    if enabled and delay_ms > 0:
+        await asyncio.sleep(delay_ms / 1000)
+
+
+def _mark_request_retry(
+    request_stat: Optional[dict],
+    *,
+    delay_ms: int,
+    retry_after_seconds: Optional[float],
+) -> None:
+    if request_stat is None:
+        return
+    request_stat["retryCount"] = int(request_stat.get("retryCount", 0) or 0) + 1
+    request_stat["backoffApplied"] = True
+    request_stat["backoffAppliedMs"] = int(
+        request_stat.get("backoffAppliedMs", 0) or 0
+    ) + int(delay_ms)
+    if retry_after_seconds is not None:
+        request_stat["retryAfter"] = retry_after_seconds
+
+
 async def fetch_ucas_document(
     client: httpx.AsyncClient,
     url: str,
     *,
     retries: int = UCAS_HTTP_RETRIES,
+    referer: str = "",
+    phase_delay_ms: int = UCAS_BASE_DELAY_MS,
+    enable_delays: bool = True,
+    request_stat: Optional[dict] = None,
 ) -> UcasHttpDocument:
     last_error: Optional[Exception] = None
+    retry_count = 0
+    backoff_applied_ms = 0
+    retry_after_seen: Optional[float] = None
     attempts = max(1, int(retries) + 1)
     for attempt in range(attempts):
         try:
-            response = await client.get(url)
+            if request_stat is not None:
+                request_stat["attemptCount"] = attempt + 1
+            if attempt == 0:
+                await _maybe_ucas_sleep(
+                    int(phase_delay_ms) + _jitter_ms(),
+                    enabled=enable_delays and int(phase_delay_ms) > 0,
+                )
+            response = await client.get(
+                url,
+                headers=_ucas_request_headers(referer),
+            )
             final_url = str(getattr(response, "url", "") or url)
             security_signal = detect_ucas_security_page(
                 response.text,
                 status_code=response.status_code,
             )
             if security_signal.detected:
-                raise UcasFetchError(
+                retry_after = _retry_after_seconds(
+                    getattr(response, "headers", {}) or {}
+                )
+                error = UcasFetchError(
                     "UCAS security/block page detected: "
                     f"{security_signal.reason}.",
                     status_code=int(response.status_code),
                     security_detected=True,
                     security_reason=security_signal.reason,
                     final_url=final_url,
-                    retryable=False,
+                    retryable=True,
+                    retry_count=retry_count,
+                    backoff_applied_ms=backoff_applied_ms,
+                    retry_after_seconds=retry_after,
                 )
+                last_error = error
+                if attempt + 1 >= attempts:
+                    break
+                delay_ms = _backoff_delay_ms(
+                    attempt=attempt,
+                    retry_after_seconds=retry_after,
+                )
+                retry_count += 1
+                backoff_applied_ms += delay_ms
+                retry_after_seen = retry_after_seen or retry_after
+                _mark_request_retry(
+                    request_stat,
+                    delay_ms=delay_ms,
+                    retry_after_seconds=retry_after,
+                )
+                await _maybe_ucas_sleep(delay_ms, enabled=enable_delays)
+                continue
             if response.status_code in {429, 500, 502, 503, 504}:
-                raise UcasFetchError(
+                retry_after = _retry_after_seconds(
+                    getattr(response, "headers", {}) or {}
+                )
+                error = UcasFetchError(
                     f"UCAS returned retryable HTTP {response.status_code}.",
                     status_code=int(response.status_code),
                     final_url=final_url,
                     retryable=True,
+                    retry_count=retry_count,
+                    backoff_applied_ms=backoff_applied_ms,
+                    retry_after_seconds=retry_after,
                 )
+                last_error = error
+                if attempt + 1 >= attempts:
+                    break
+                delay_ms = _backoff_delay_ms(
+                    attempt=attempt,
+                    retry_after_seconds=retry_after,
+                )
+                retry_count += 1
+                backoff_applied_ms += delay_ms
+                retry_after_seen = retry_after_seen or retry_after
+                _mark_request_retry(
+                    request_stat,
+                    delay_ms=delay_ms,
+                    retry_after_seconds=retry_after,
+                )
+                await _maybe_ucas_sleep(delay_ms, enabled=enable_delays)
+                continue
             response.raise_for_status()
             return UcasHttpDocument(
                 html=response.text,
                 status_code=int(response.status_code),
                 final_url=final_url,
+                retry_count=retry_count,
+                backoff_applied_ms=backoff_applied_ms,
+                retry_after_seconds=retry_after_seen,
             )
         except (httpx.HTTPError, UcasFetchError) as exc:
             last_error = exc
-            if isinstance(exc, UcasFetchError) and not exc.retryable:
-                break
             if attempt + 1 >= attempts:
                 break
-            await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
+            retry_after = getattr(exc, "retry_after_seconds", None)
+            delay_ms = _backoff_delay_ms(
+                attempt=attempt,
+                retry_after_seconds=retry_after,
+            )
+            retry_count += 1
+            backoff_applied_ms += delay_ms
+            retry_after_seen = retry_after_seen or retry_after
+            _mark_request_retry(
+                request_stat,
+                delay_ms=delay_ms,
+                retry_after_seconds=retry_after,
+            )
+            await _maybe_ucas_sleep(delay_ms, enabled=enable_delays)
     status_code = getattr(last_error, "status_code", None)
     if status_code is None:
         response = getattr(last_error, "response", None)
@@ -1306,6 +1553,10 @@ async def fetch_ucas_document(
         security_reason=str(getattr(last_error, "security_reason", "") or ""),
         final_url=str(getattr(last_error, "final_url", "") or ""),
         retryable=bool(getattr(last_error, "retryable", True)),
+        retry_count=retry_count,
+        backoff_applied_ms=backoff_applied_ms,
+        retry_after_seconds=retry_after_seen
+        or getattr(last_error, "retry_after_seconds", None),
     )
 
 
@@ -1314,6 +1565,9 @@ async def fetch_ucas_html(
     url: str,
     *,
     retries: int = UCAS_HTTP_RETRIES,
+    referer: str = "",
+    phase_delay_ms: int = UCAS_BASE_DELAY_MS,
+    enable_delays: bool = True,
 ) -> str:
     """Compatibility helper returning only the static response HTML."""
     return (
@@ -1321,6 +1575,9 @@ async def fetch_ucas_html(
             client,
             url,
             retries=retries,
+            referer=referer,
+            phase_delay_ms=phase_delay_ms,
+            enable_delays=enable_delays,
         )
     ).html
 
@@ -1373,6 +1630,7 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "detailFeePagesFetched": 0,
         "detailFeePagesSucceeded": 0,
         "feeDetailsAttempted": 0,
+        "feeDetailsFetched": 0,
         "feeDetailsSucceeded": 0,
         "feePageStats": [],
         "feePageDiagnostics": [],
@@ -1388,7 +1646,10 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "feeFetchFailedCount": 0,
         "feeFetchFailureCount": 0,
         "feeParseFailedCount": 0,
+        "feeFetchSkippedDueToRateLimitCount": 0,
+        "feeFetchSkippedDueToListingBlockCount": 0,
         "paginationCapped": False,
+        "paginationBlocked": False,
         "paginationComplete": False,
         "paginationTraversalComplete": False,
         "parsedCurrentPage": None,
@@ -1401,6 +1662,15 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "blockedPageUrls": [],
         "blockedPageTypes": [],
         "blockedPageReasons": [],
+        "ucasRateLimited": False,
+        "rateLimitFirstDetectedAtPhase": None,
+        "rateLimitFirstUrl": "",
+        "rateLimitHttpStatus": None,
+        "rateLimitRetryAfter": None,
+        "consecutiveRateLimitCount": 0,
+        "rateLimitBackoffApplied": False,
+        "rateLimitStoppedPhase": "",
+        "feeFetchSkippedDueToRateLimitUrls": [],
         "validationErrors": [],
         "validationWarnings": [],
         "errors": [],
@@ -1446,8 +1716,21 @@ def _update_fee_diagnostics(diagnostics: dict, rows: list[UcasCourseRecord]):
     diagnostics["feeParseFailedCount"] = sum(
         1 for row in rows if row.fee.fee_status == "fee_parse_failed"
     )
+    diagnostics["feeFetchSkippedDueToRateLimitCount"] = sum(
+        1
+        for row in rows
+        if row.fee.fee_status == "fee_not_attempted_due_to_rate_limit"
+    )
+    diagnostics["feeFetchSkippedDueToListingBlockCount"] = sum(
+        1
+        for row in rows
+        if row.fee.fee_status == "fee_not_attempted_due_to_listing_block"
+    )
     diagnostics["feeDetailsAttempted"] = int(
         diagnostics.get("detailFeePagesAttempted", 0) or 0
+    )
+    diagnostics["feeDetailsFetched"] = int(
+        diagnostics.get("detailFeePagesFetched", 0) or 0
     )
     fee_details_succeeded = sum(
         1
@@ -1572,17 +1855,29 @@ def validate_ucas_completeness(
             f"{rows_output} output row(s)."
         )
 
-    fee_failures = int(diagnostics.get("feeFetchFailedCount", 0) or 0) + int(
-        diagnostics.get("feeParseFailedCount", 0) or 0
+    fee_failures = (
+        int(diagnostics.get("feeFetchFailedCount", 0) or 0)
+        + int(diagnostics.get("feeParseFailedCount", 0) or 0)
+    )
+    fee_skipped = (
+        int(diagnostics.get("feeFetchSkippedDueToRateLimitCount", 0) or 0)
+        + int(
+            diagnostics.get("feeFetchSkippedDueToListingBlockCount", 0) or 0
+        )
     )
     fee_succeeded = int(diagnostics.get("feeDetailsSucceeded", 0) or 0)
-    if fee_succeeded + fee_failures != rows_output:
+    if fee_succeeded + fee_failures + fee_skipped != rows_output:
         validation_errors.append(
             "Fee outcome accounting did not reconcile with output rows."
         )
     if fee_failures:
         validation_errors.append(
             f"{fee_failures} row(s) had fee fetch or parse failures."
+        )
+    if fee_skipped:
+        validation_errors.append(
+            f"{fee_skipped} row(s) had UCAS fee detail fetch skipped due "
+            "to rate-limit safety."
         )
 
     pagination_reason = diagnostics.get("paginationStoppedReason", "")
@@ -1776,10 +2071,10 @@ async def extract_ucas(
             timeout=timeout,
             follow_redirects=True,
             headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml",
+                **_ucas_request_headers(),
             },
         )
+    polite_delays_enabled = owns_client
 
     try:
         if seed_type == "detail":
@@ -1794,6 +2089,10 @@ async def extract_ucas(
                 detail_document = await fetch_ucas_document(
                     client,
                     seed_url,
+                    referer="https://www.ucas.com/",
+                    phase_delay_ms=0,
+                    enable_delays=polite_delays_enabled,
+                    request_stat=fee_stat,
                 )
                 detail_html = detail_document.html
                 diagnostics["detailFeePagesFetched"] = 1
@@ -1801,6 +2100,14 @@ async def extract_ucas(
                 fee_stat["fetchStatus"] = "fetched"
                 fee_stat["httpStatus"] = detail_document.status_code
                 fee_stat["finalUrl"] = detail_document.final_url
+                fee_stat["retryCount"] = detail_document.retry_count
+                fee_stat["backoffAppliedMs"] = (
+                    detail_document.backoff_applied_ms
+                )
+                fee_stat["backoffApplied"] = bool(
+                    detail_document.backoff_applied_ms
+                )
+                fee_stat["retryAfter"] = detail_document.retry_after_seconds
                 fee_stat["feeSectionFound"] = _ucas_fee_section_found(
                     detail_html
                 )
@@ -1855,6 +2162,13 @@ async def extract_ucas(
                         url=seed_url,
                         reason=security_reason or str(exc)[:120],
                     )
+                    _record_rate_limit(
+                        diagnostics,
+                        phase="fee",
+                        url=seed_url,
+                        exc=exc,
+                        request_stat=fee_stat,
+                    )
                     diagnostics["paginationStoppedReason"] = (
                         "direct_detail_security_page_detected"
                     )
@@ -1883,6 +2197,7 @@ async def extract_ucas(
         seen_full_page_course_sets: dict[frozenset[str], int] = {}
         page_limit = max(1, int(max_pages))
         course_limit = max(1, int(max_courses))
+        previous_listing_url = ""
 
         while diagnostics["listingPagesAttempted"] < page_limit:
             if len(all_rows) >= course_limit:
@@ -1908,6 +2223,11 @@ async def extract_ucas(
                     "finalUrl": "",
                     "securityPageDetected": False,
                     "securityReason": "",
+                    "retryCount": 0,
+                    "attemptCount": 0,
+                    "backoffApplied": False,
+                    "backoffAppliedMs": 0,
+                    "retryAfter": None,
                     "cardsSeen": 0,
                     "cardsParsed": 0,
                     "uniqueCourseUrlsParsed": 0,
@@ -1938,6 +2258,11 @@ async def extract_ucas(
                 "finalUrl": "",
                 "securityPageDetected": False,
                 "securityReason": "",
+                "retryCount": 0,
+                "attemptCount": 0,
+                "backoffApplied": False,
+                "backoffAppliedMs": 0,
+                "retryAfter": None,
                 "cardsSeen": 0,
                 "cardsParsed": 0,
                 "uniqueCourseUrlsParsed": 0,
@@ -1961,14 +2286,32 @@ async def extract_ucas(
                 listing_document = await fetch_ucas_document(
                     client,
                     page_url,
+                    referer=previous_listing_url or "https://www.ucas.com/",
+                    phase_delay_ms=(
+                        0 if page_number == 1 else UCAS_LISTING_DELAY_MS
+                    ),
+                    enable_delays=polite_delays_enabled,
+                    request_stat=page_diagnostic,
                 )
                 listing_html = listing_document.html
                 consecutive_failures = 0
+                _reset_rate_limit_streak(diagnostics)
                 page_diagnostic["fetchStatus"] = "fetched"
                 page_diagnostic["httpStatus"] = (
                     listing_document.status_code
                 )
                 page_diagnostic["finalUrl"] = listing_document.final_url
+                page_diagnostic["retryCount"] = listing_document.retry_count
+                page_diagnostic["backoffAppliedMs"] = (
+                    listing_document.backoff_applied_ms
+                )
+                page_diagnostic["backoffApplied"] = bool(
+                    listing_document.backoff_applied_ms
+                )
+                page_diagnostic["retryAfter"] = (
+                    listing_document.retry_after_seconds
+                )
+                previous_listing_url = listing_document.final_url or page_url
             except Exception as exc:
                 security_detected = bool(
                     getattr(exc, "security_detected", False)
@@ -1997,6 +2340,14 @@ async def extract_ucas(
                         url=page_url,
                         reason=security_reason or str(exc)[:120],
                     )
+                    _record_rate_limit(
+                        diagnostics,
+                        phase="listing",
+                        url=page_url,
+                        exc=exc,
+                        request_stat=page_diagnostic,
+                    )
+                    diagnostics["rateLimitStoppedPhase"] = "listing"
                     message = (
                         f"UCAS listing page {page_number} was blocked by "
                         f"a security page: {security_reason or str(exc)[:200]}"
@@ -2283,87 +2634,165 @@ async def extract_ucas(
         ):
             diagnostics["paginationStoppedReason"] = "max_course_cap_reached"
 
-        semaphore = asyncio.Semaphore(max(1, int(detail_concurrency)))
+        diagnostics["detailConcurrencyRequested"] = max(
+            1,
+            int(detail_concurrency),
+        )
+        diagnostics["detailConcurrencyUsed"] = 1
 
-        async def add_fee(row: UcasCourseRecord):
+        if (
+            all_rows
+            and diagnostics.get("paginationBlocked")
+            and not UCAS_CONTINUE_FEES_AFTER_LISTING_RATE_LIMIT
+        ):
+            diagnostics["rateLimitStoppedPhase"] = (
+                diagnostics.get("rateLimitStoppedPhase") or "listing"
+            )
+            message = (
+                "UCAS listing pagination was rate-limited; skipped fee "
+                "detail requests to avoid hammering UCAS."
+            )
+            diagnostics["warnings"].append(message)
+            warnings.append(message)
+            for row in all_rows:
+                _mark_fee_skipped(
+                    row,
+                    diagnostics,
+                    status="fee_not_attempted_due_to_listing_block",
+                    reason=message,
+                )
+            return _finalize_ucas_result(all_rows, diagnostics, warnings)
+
+        previous_detail_url = previous_listing_url or normalized_seed_url
+        consecutive_detail_rate_limits = 0
+        fee_phase_stopped = False
+
+        for index, row in enumerate(all_rows):
+            if fee_phase_stopped:
+                reason = (
+                    "UCAS fee detail phase stopped after repeated "
+                    "rate-limit/security responses."
+                )
+                _mark_fee_skipped(
+                    row,
+                    diagnostics,
+                    status="fee_not_attempted_due_to_rate_limit",
+                    reason=reason,
+                )
+                diagnostics["feeFetchSkippedDueToRateLimitUrls"].append(
+                    row.program_url
+                )
+                continue
+
             diagnostics["detailFeePagesAttempted"] += 1
             fee_stat = _new_fee_page_stat(row)
             _append_fee_page_stat(diagnostics, fee_stat)
-            async with semaphore:
-                try:
-                    detail_document = await fetch_ucas_document(
-                        client,
-                        row.program_url,
+            try:
+                detail_document = await fetch_ucas_document(
+                    client,
+                    row.program_url,
+                    referer=previous_detail_url or normalized_seed_url,
+                    phase_delay_ms=(
+                        0 if index == 0 else UCAS_DETAIL_DELAY_MS
+                    ),
+                    enable_delays=polite_delays_enabled,
+                    request_stat=fee_stat,
+                )
+                detail_html = detail_document.html
+                diagnostics["detailFeePagesFetched"] += 1
+                row.fee_fetch_status = "fetched"
+                fee_stat["fetchStatus"] = "fetched"
+                fee_stat["httpStatus"] = detail_document.status_code
+                fee_stat["finalUrl"] = detail_document.final_url
+                fee_stat["retryCount"] = detail_document.retry_count
+                fee_stat["backoffAppliedMs"] = (
+                    detail_document.backoff_applied_ms
+                )
+                fee_stat["backoffApplied"] = bool(
+                    detail_document.backoff_applied_ms
+                )
+                fee_stat["retryAfter"] = detail_document.retry_after_seconds
+                fee_stat["feeSectionFound"] = _ucas_fee_section_found(
+                    detail_html
+                )
+                previous_detail_url = detail_document.final_url or row.program_url
+                consecutive_detail_rate_limits = 0
+            except Exception as exc:
+                security_detected = bool(
+                    getattr(exc, "security_detected", False)
+                )
+                security_reason = str(
+                    getattr(exc, "security_reason", "") or ""
+                )
+                row.fee_fetch_status = "failed"
+                row.fee = UcasFeeData(
+                    fee_status="fee_fetch_failed",
+                    fee_notes=str(exc)[:300],
+                )
+                fee_stat["fetchStatus"] = (
+                    "blocked" if security_detected else "failed"
+                )
+                fee_stat["httpStatus"] = getattr(exc, "status_code", None)
+                fee_stat["finalUrl"] = str(
+                    getattr(exc, "final_url", "") or ""
+                )
+                fee_stat["securityPageDetected"] = security_detected
+                fee_stat["securityReason"] = security_reason
+                fee_stat["parsedFeeStatus"] = "fee_fetch_failed"
+                fee_stat["parserErrors"].append(str(exc)[:300])
+                if security_detected:
+                    consecutive_detail_rate_limits += 1
+                    _record_blocked_page(
+                        diagnostics,
+                        page_type="fee",
+                        url=row.program_url,
+                        reason=security_reason or str(exc)[:120],
                     )
-                    detail_html = detail_document.html
-                    diagnostics["detailFeePagesFetched"] += 1
-                    row.fee_fetch_status = "fetched"
-                    fee_stat["fetchStatus"] = "fetched"
-                    fee_stat["httpStatus"] = detail_document.status_code
-                    fee_stat["finalUrl"] = detail_document.final_url
-                    fee_stat["feeSectionFound"] = _ucas_fee_section_found(
-                        detail_html
+                    _record_rate_limit(
+                        diagnostics,
+                        phase="fee",
+                        url=row.program_url,
+                        exc=exc,
+                        request_stat=fee_stat,
                     )
-                except Exception as exc:
-                    security_detected = bool(
-                        getattr(exc, "security_detected", False)
+                else:
+                    consecutive_detail_rate_limits = 0
+                message = (
+                    f"UCAS fee fetch failed for {row.program_url}: "
+                    f"{str(exc)[:200]}"
+                )
+                diagnostics["errors"].append(message)
+                warnings.append(message)
+                if (
+                    security_detected
+                    and consecutive_detail_rate_limits
+                    >= max(1, int(UCAS_MAX_CONSECUTIVE_429))
+                ):
+                    diagnostics["rateLimitStoppedPhase"] = "fee"
+                    fee_phase_stopped = True
+                continue
+            try:
+                row.fee = parse_ucas_fee_page(detail_html)
+                fee_stat["parsedFeeStatus"] = row.fee.fee_status
+                fee_stat["parserWarnings"] = list(
+                    row.fee.parser_warnings
+                )
+                if row.fee.fee_status == "fee_parse_failed":
+                    fee_stat["parserErrors"].append(
+                        row.fee.fee_notes
+                        or "UCAS fee parser could not classify the fee state."
                     )
-                    security_reason = str(
-                        getattr(exc, "security_reason", "") or ""
-                    )
-                    row.fee_fetch_status = "failed"
-                    row.fee = UcasFeeData(
-                        fee_status="fee_fetch_failed",
-                        fee_notes=str(exc)[:300],
-                    )
-                    fee_stat["fetchStatus"] = (
-                        "blocked" if security_detected else "failed"
-                    )
-                    fee_stat["httpStatus"] = getattr(exc, "status_code", None)
-                    fee_stat["finalUrl"] = str(
-                        getattr(exc, "final_url", "") or ""
-                    )
-                    fee_stat["securityPageDetected"] = security_detected
-                    fee_stat["securityReason"] = security_reason
-                    fee_stat["parsedFeeStatus"] = "fee_fetch_failed"
-                    fee_stat["parserErrors"].append(str(exc)[:300])
-                    if security_detected:
-                        _record_blocked_page(
-                            diagnostics,
-                            page_type="fee",
-                            url=row.program_url,
-                            reason=security_reason or str(exc)[:120],
-                        )
-                    message = (
-                        f"UCAS fee fetch failed for {row.program_url}: "
-                        f"{str(exc)[:200]}"
-                    )
-                    diagnostics["errors"].append(message)
-                    warnings.append(message)
-                    return
-                try:
-                    row.fee = parse_ucas_fee_page(detail_html)
-                    fee_stat["parsedFeeStatus"] = row.fee.fee_status
-                    fee_stat["parserWarnings"] = list(
-                        row.fee.parser_warnings
-                    )
-                    if row.fee.fee_status == "fee_parse_failed":
-                        fee_stat["parserErrors"].append(
-                            row.fee.fee_notes
-                            or "UCAS fee parser could not classify the fee state."
-                        )
-                except Exception as exc:
-                    row.fee = UcasFeeData(
-                        fee_status="fee_parse_failed",
-                        fee_notes=str(exc)[:300],
-                        parser_warnings=[
-                            f"Unexpected UCAS fee parser failure: {str(exc)[:300]}"
-                        ],
-                    )
-                    fee_stat["parsedFeeStatus"] = "fee_parse_failed"
-                    fee_stat["parserErrors"].append(str(exc)[:300])
+            except Exception as exc:
+                row.fee = UcasFeeData(
+                    fee_status="fee_parse_failed",
+                    fee_notes=str(exc)[:300],
+                    parser_warnings=[
+                        f"Unexpected UCAS fee parser failure: {str(exc)[:300]}"
+                    ],
+                )
+                fee_stat["parsedFeeStatus"] = "fee_parse_failed"
+                fee_stat["parserErrors"].append(str(exc)[:300])
 
-        await asyncio.gather(*(add_fee(row) for row in all_rows))
         return _finalize_ucas_result(all_rows, diagnostics, warnings)
     finally:
         if owns_client:

@@ -80,15 +80,38 @@ MAX_PAGINATION_PAGES    = 5    # max extra pages to follow during pagination
 # These limits do not affect generic UniScrape rendering, discovery, or depth-1.
 UCAS_MAX_PAGES = int(os.getenv("UCAS_MAX_PAGES", "5"))
 UCAS_MAX_COURSES = int(os.getenv("UCAS_MAX_COURSES", "100"))
-UCAS_HTTP_TIMEOUT_SECONDS = float(
-    os.getenv("UCAS_HTTP_TIMEOUT_SECONDS", "20")
+UCAS_REQUEST_TIMEOUT = float(
+    os.getenv(
+        "UCAS_REQUEST_TIMEOUT",
+        os.getenv("UCAS_HTTP_TIMEOUT_SECONDS", "20"),
+    )
 )
-UCAS_HTTP_RETRIES = int(os.getenv("UCAS_HTTP_RETRIES", "2"))
+UCAS_HTTP_TIMEOUT_SECONDS = UCAS_REQUEST_TIMEOUT
+UCAS_MAX_RETRIES = int(
+    os.getenv(
+        "UCAS_MAX_RETRIES",
+        os.getenv("UCAS_HTTP_RETRIES", "1"),
+    )
+)
+UCAS_HTTP_RETRIES = UCAS_MAX_RETRIES
 UCAS_MAX_CONSECUTIVE_FAILURES = int(
     os.getenv("UCAS_MAX_CONSECUTIVE_FAILURES", "2")
 )
+UCAS_BASE_DELAY_MS = int(os.getenv("UCAS_BASE_DELAY_MS", "400"))
+UCAS_LISTING_DELAY_MS = int(os.getenv("UCAS_LISTING_DELAY_MS", "750"))
+UCAS_DETAIL_DELAY_MS = int(os.getenv("UCAS_DETAIL_DELAY_MS", "1500"))
+UCAS_BACKOFF_BASE_MS = int(os.getenv("UCAS_BACKOFF_BASE_MS", "3000"))
+UCAS_BACKOFF_MAX_MS = int(os.getenv("UCAS_BACKOFF_MAX_MS", "20000"))
+UCAS_JITTER_MS = int(os.getenv("UCAS_JITTER_MS", "350"))
+UCAS_MAX_CONSECUTIVE_429 = int(os.getenv("UCAS_MAX_CONSECUTIVE_429", "1"))
 UCAS_DETAIL_CONCURRENCY = int(
-    os.getenv("UCAS_DETAIL_CONCURRENCY", "4")
+    os.getenv("UCAS_DETAIL_CONCURRENCY", "1")
+)
+UCAS_CONTINUE_FEES_AFTER_LISTING_RATE_LIMIT = (
+    os.getenv("UCAS_CONTINUE_FEES_AFTER_LISTING_RATE_LIMIT", "false")
+    .strip()
+    .lower()
+    in {"1", "true", "yes", "on"}
 )
 
 
