@@ -812,6 +812,10 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.diagnostics["rateLimitHttpStatus"], 429)
         self.assertEqual(result.diagnostics["rateLimitRetryAfter"], 2)
         self.assertEqual(result.diagnostics["rateLimitStoppedPhase"], "listing")
+        self.assertEqual(
+            result.diagnostics["feePhaseStoppedReason"],
+            "listing_rate_limited_fee_phase_skipped",
+        )
         self.assertEqual(result.diagnostics["listingPagesFetched"], 1)
         self.assertEqual(result.diagnostics["rowsOutput"], 24)
         self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 0)
@@ -1081,11 +1085,11 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_detail_rate_limit_stops_fee_phase_early(self):
         listing_html = synthetic_listing_page(
-            total=3,
+            total=7,
             current_page=1,
             total_pages=1,
             start_index=1,
-            card_count=3,
+            card_count=7,
         )
         detail_calls = []
 
@@ -1100,21 +1104,26 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
                 headers={"Retry-After": "1"},
             )
 
+        client = _FakeUcasClient(handler)
         result = await extract_ucas(
             "https://www.ucas.com/explore/search/courses?query=fees",
-            client=_FakeUcasClient(handler),
+            client=client,
             max_pages=2,
             max_courses=10,
         )
-        self.assertEqual(len(result.rows), 3)
+        self.assertEqual(len(result.rows), 7)
         self.assertEqual(len(detail_calls), 2)
         self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 1)
         self.assertEqual(result.diagnostics["feeFetchFailedCount"], 1)
         self.assertEqual(
             result.diagnostics["feeFetchSkippedDueToRateLimitCount"],
-            2,
+            6,
         )
         self.assertEqual(result.diagnostics["rateLimitStoppedPhase"], "fee")
+        self.assertEqual(
+            result.diagnostics["feePhaseStoppedReason"],
+            "detail_rate_limit_safety_stop",
+        )
         self.assertTrue(result.diagnostics["ucasRateLimited"])
         self.assertEqual(result.diagnostics["blockedFeePageCount"], 1)
         self.assertEqual(
@@ -1123,12 +1132,28 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
                 "fee_fetch_failed",
                 "fee_not_attempted_due_to_rate_limit",
                 "fee_not_attempted_due_to_rate_limit",
+                "fee_not_attempted_due_to_rate_limit",
+                "fee_not_attempted_due_to_rate_limit",
+                "fee_not_attempted_due_to_rate_limit",
+                "fee_not_attempted_due_to_rate_limit",
             ],
         )
-        self.assertEqual(len(result.diagnostics["feePageStats"]), 3)
+        self.assertEqual(len(result.diagnostics["feePageStats"]), 7)
         self.assertEqual(
             result.diagnostics["feePageStats"][0]["retryCount"],
             1,
+        )
+        self.assertEqual(
+            result.diagnostics["feePageStats"][0]["configuredDelayMs"],
+            ucas_module.UCAS_DETAIL_DELAY_MS,
+        )
+        self.assertIn(
+            "/explore/search/courses",
+            client.kwargs[1]["headers"]["Referer"],
+        )
+        self.assertEqual(
+            result.diagnostics["feePageStats"][1]["parsedFeeStatus"],
+            "fee_not_attempted_due_to_rate_limit",
         )
         self.assertFalse(result.diagnostics["feePageStats"][1]["fetchAttempted"])
         self.assertFalse(result.diagnostics["ucasComplete"])

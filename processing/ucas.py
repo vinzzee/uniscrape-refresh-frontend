@@ -1279,6 +1279,25 @@ def _reset_rate_limit_streak(diagnostics: dict) -> None:
     diagnostics["consecutiveRateLimitCount"] = 0
 
 
+def _prefer_context_url(final_url: str, requested_url: str) -> str:
+    """
+    Prefer the actual final URL, but keep the requested listing/detail URL
+    when a test double or unusual response reports only the UCAS origin.
+    """
+    final = str(final_url or "").strip()
+    requested = str(requested_url or "").strip()
+    try:
+        final_path = urlparse(final).path or "/"
+        requested_path = urlparse(requested).path or "/"
+    except Exception:
+        return final or requested
+    if final and final_path != "/":
+        return final
+    if requested and requested_path != "/":
+        return requested
+    return final or requested
+
+
 def _new_fee_page_stat(
     row: UcasCourseRecord,
     *,
@@ -1300,6 +1319,8 @@ def _new_fee_page_stat(
         "backoffApplied": False,
         "backoffAppliedMs": 0,
         "retryAfter": None,
+        "configuredDelayMs": 0,
+        "delayApplied": False,
         "parserWarnings": [],
         "parserErrors": [],
     }
@@ -1437,6 +1458,11 @@ async def fetch_ucas_document(
             if request_stat is not None:
                 request_stat["attemptCount"] = attempt + 1
             if attempt == 0:
+                if request_stat is not None:
+                    request_stat["configuredDelayMs"] = int(phase_delay_ms)
+                    request_stat["delayApplied"] = bool(
+                        enable_delays and int(phase_delay_ms) > 0
+                    )
                 await _maybe_ucas_sleep(
                     int(phase_delay_ms) + _jitter_ms(),
                     enabled=enable_delays and int(phase_delay_ms) > 0,
@@ -1670,6 +1696,7 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "consecutiveRateLimitCount": 0,
         "rateLimitBackoffApplied": False,
         "rateLimitStoppedPhase": "",
+        "feePhaseStoppedReason": "",
         "feeFetchSkippedDueToRateLimitUrls": [],
         "validationErrors": [],
         "validationWarnings": [],
@@ -2090,7 +2117,7 @@ async def extract_ucas(
                     client,
                     seed_url,
                     referer="https://www.ucas.com/",
-                    phase_delay_ms=0,
+                    phase_delay_ms=UCAS_DETAIL_DELAY_MS,
                     enable_delays=polite_delays_enabled,
                     request_stat=fee_stat,
                 )
@@ -2172,6 +2199,9 @@ async def extract_ucas(
                     diagnostics["paginationStoppedReason"] = (
                         "direct_detail_security_page_detected"
                     )
+                    diagnostics["feePhaseStoppedReason"] = (
+                        "direct_detail_rate_limited"
+                    )
                 diagnostics["errors"].append(
                     f"UCAS detail fee fetch failed: {str(exc)[:300]}"
                 )
@@ -2228,6 +2258,8 @@ async def extract_ucas(
                     "backoffApplied": False,
                     "backoffAppliedMs": 0,
                     "retryAfter": None,
+                    "configuredDelayMs": 0,
+                    "delayApplied": False,
                     "cardsSeen": 0,
                     "cardsParsed": 0,
                     "uniqueCourseUrlsParsed": 0,
@@ -2263,6 +2295,8 @@ async def extract_ucas(
                 "backoffApplied": False,
                 "backoffAppliedMs": 0,
                 "retryAfter": None,
+                "configuredDelayMs": 0,
+                "delayApplied": False,
                 "cardsSeen": 0,
                 "cardsParsed": 0,
                 "uniqueCourseUrlsParsed": 0,
@@ -2311,7 +2345,10 @@ async def extract_ucas(
                 page_diagnostic["retryAfter"] = (
                     listing_document.retry_after_seconds
                 )
-                previous_listing_url = listing_document.final_url or page_url
+                previous_listing_url = _prefer_context_url(
+                    listing_document.final_url,
+                    page_url,
+                )
             except Exception as exc:
                 security_detected = bool(
                     getattr(exc, "security_detected", False)
@@ -2648,6 +2685,9 @@ async def extract_ucas(
             diagnostics["rateLimitStoppedPhase"] = (
                 diagnostics.get("rateLimitStoppedPhase") or "listing"
             )
+            diagnostics["feePhaseStoppedReason"] = (
+                "listing_rate_limited_fee_phase_skipped"
+            )
             message = (
                 "UCAS listing pagination was rate-limited; skipped fee "
                 "detail requests to avoid hammering UCAS."
@@ -2692,9 +2732,7 @@ async def extract_ucas(
                     client,
                     row.program_url,
                     referer=previous_detail_url or normalized_seed_url,
-                    phase_delay_ms=(
-                        0 if index == 0 else UCAS_DETAIL_DELAY_MS
-                    ),
+                    phase_delay_ms=UCAS_DETAIL_DELAY_MS,
                     enable_delays=polite_delays_enabled,
                     request_stat=fee_stat,
                 )
@@ -2715,7 +2753,10 @@ async def extract_ucas(
                 fee_stat["feeSectionFound"] = _ucas_fee_section_found(
                     detail_html
                 )
-                previous_detail_url = detail_document.final_url or row.program_url
+                previous_detail_url = _prefer_context_url(
+                    detail_document.final_url,
+                    row.program_url,
+                )
                 consecutive_detail_rate_limits = 0
             except Exception as exc:
                 security_detected = bool(
@@ -2768,7 +2809,20 @@ async def extract_ucas(
                     and consecutive_detail_rate_limits
                     >= max(1, int(UCAS_MAX_CONSECUTIVE_429))
                 ):
+                    remaining_count = max(0, len(all_rows) - index - 1)
                     diagnostics["rateLimitStoppedPhase"] = "fee"
+                    diagnostics["feePhaseStoppedReason"] = (
+                        "detail_rate_limit_safety_stop"
+                    )
+                    stop_message = (
+                        "UCAS fee detail phase stopped after "
+                        f"{consecutive_detail_rate_limits} consecutive "
+                        "rate-limit/security response(s); "
+                        f"{remaining_count} remaining row(s) will be marked "
+                        "fee_not_attempted_due_to_rate_limit."
+                    )
+                    diagnostics["warnings"].append(stop_message)
+                    warnings.append(stop_message)
                     fee_phase_stopped = True
                 continue
             try:
