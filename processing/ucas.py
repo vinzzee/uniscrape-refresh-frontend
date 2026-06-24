@@ -87,6 +87,13 @@ FEE_AMOUNT_RE = re.compile(
     r"(?:£|GBP\s*)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
     re.IGNORECASE,
 )
+UCAS_SECURITY_PAGE_RE = re.compile(
+    r"cloudflare|just a moment|checking your browser|captcha|"
+    r"access denied|forbidden|bot detection|security check|"
+    r"unusual traffic|ddos protection|enable javascript and cookies|"
+    r"cf-browser-verification|cf-challenge",
+    re.IGNORECASE,
+)
 UCAS_REQUIRED_LISTING_FIELDS = (
     "program_name",
     "program_url",
@@ -1122,9 +1129,17 @@ class UcasFetchError(RuntimeError):
         message: str,
         *,
         status_code: Optional[int] = None,
+        security_detected: bool = False,
+        security_reason: str = "",
+        final_url: str = "",
+        retryable: bool = True,
     ):
         super().__init__(message)
         self.status_code = status_code
+        self.security_detected = security_detected
+        self.security_reason = security_reason
+        self.final_url = final_url
+        self.retryable = retryable
 
 
 @dataclass
@@ -1132,6 +1147,104 @@ class UcasHttpDocument:
     html: str
     status_code: int
     final_url: str
+
+
+@dataclass
+class UcasSecuritySignal:
+    detected: bool = False
+    reason: str = ""
+
+
+def detect_ucas_security_page(
+    html: str = "",
+    *,
+    status_code: Optional[int] = None,
+) -> UcasSecuritySignal:
+    """
+    Conservatively classify obvious UCAS/Cloudflare/security interstitials.
+
+    This prevents challenge pages being treated as empty listings or normal
+    fee pages. Plain HTTP 503 is still handled as a transient fetch failure
+    unless security/challenge language is visible.
+    """
+    try:
+        status = int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        status = None
+
+    raw = str(html or "")
+    text = _clean_text(re.sub(r"<[^>]+>", " ", raw))[:8000]
+    challenge_match = UCAS_SECURITY_PAGE_RE.search(text)
+
+    if status in {403, 429}:
+        return UcasSecuritySignal(
+            True,
+            f"http_{status}_security_or_rate_limit",
+        )
+    if status == 503 and challenge_match:
+        return UcasSecuritySignal(True, "http_503_security_challenge")
+    if challenge_match:
+        return UcasSecuritySignal(
+            True,
+            _clean_text(challenge_match.group(0)).lower().replace(" ", "_"),
+        )
+    return UcasSecuritySignal()
+
+
+def _record_blocked_page(
+    diagnostics: dict,
+    *,
+    page_type: str,
+    url: str,
+    reason: str,
+) -> None:
+    diagnostics["securityPageDetected"] = True
+    diagnostics["blockedPageCount"] = int(
+        diagnostics.get("blockedPageCount", 0) or 0
+    ) + 1
+    if page_type == "listing":
+        diagnostics["blockedListingPageCount"] = int(
+            diagnostics.get("blockedListingPageCount", 0) or 0
+        ) + 1
+    elif page_type == "fee":
+        diagnostics["blockedFeePageCount"] = int(
+            diagnostics.get("blockedFeePageCount", 0) or 0
+        ) + 1
+    diagnostics.setdefault("blockedPageUrls", []).append(url)
+    diagnostics.setdefault("blockedPageTypes", []).append(page_type)
+    diagnostics.setdefault("blockedPageReasons", []).append(
+        {
+            "pageType": page_type,
+            "url": url,
+            "reason": reason,
+        }
+    )
+
+
+def _new_fee_page_stat(row: UcasCourseRecord) -> dict:
+    return {
+        "programmeName": row.program_name,
+        "detailUrl": row.detail_url or row.program_url,
+        "fetchAttempted": True,
+        "fetchStatus": "attempted",
+        "httpStatus": None,
+        "finalUrl": "",
+        "securityPageDetected": False,
+        "securityReason": "",
+        "feeSectionFound": False,
+        "parsedFeeStatus": "",
+        "parserWarnings": [],
+        "parserErrors": [],
+    }
+
+
+def _append_fee_page_stat(diagnostics: dict, stat: dict) -> None:
+    diagnostics.setdefault("feePageStats", []).append(stat)
+    diagnostics.setdefault("feePageDiagnostics", []).append(stat)
+
+
+def _ucas_fee_section_found(html: str) -> bool:
+    return _fee_section_root(html) is not None
 
 
 async def fetch_ucas_document(
@@ -1145,13 +1258,29 @@ async def fetch_ucas_document(
     for attempt in range(attempts):
         try:
             response = await client.get(url)
+            final_url = str(getattr(response, "url", "") or url)
+            security_signal = detect_ucas_security_page(
+                response.text,
+                status_code=response.status_code,
+            )
+            if security_signal.detected:
+                raise UcasFetchError(
+                    "UCAS security/block page detected: "
+                    f"{security_signal.reason}.",
+                    status_code=int(response.status_code),
+                    security_detected=True,
+                    security_reason=security_signal.reason,
+                    final_url=final_url,
+                    retryable=False,
+                )
             if response.status_code in {429, 500, 502, 503, 504}:
                 raise UcasFetchError(
                     f"UCAS returned retryable HTTP {response.status_code}.",
                     status_code=int(response.status_code),
+                    final_url=final_url,
+                    retryable=True,
                 )
             response.raise_for_status()
-            final_url = str(getattr(response, "url", "") or url)
             return UcasHttpDocument(
                 html=response.text,
                 status_code=int(response.status_code),
@@ -1159,6 +1288,8 @@ async def fetch_ucas_document(
             )
         except (httpx.HTTPError, UcasFetchError) as exc:
             last_error = exc
+            if isinstance(exc, UcasFetchError) and not exc.retryable:
+                break
             if attempt + 1 >= attempts:
                 break
             await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
@@ -1169,6 +1300,12 @@ async def fetch_ucas_document(
     raise UcasFetchError(
         str(last_error or "UCAS static fetch failed."),
         status_code=status_code,
+        security_detected=bool(
+            getattr(last_error, "security_detected", False)
+        ),
+        security_reason=str(getattr(last_error, "security_reason", "") or ""),
+        final_url=str(getattr(last_error, "final_url", "") or ""),
+        retryable=bool(getattr(last_error, "retryable", True)),
     )
 
 
@@ -1234,8 +1371,11 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "missingTariffRawCount": 0,
         "detailFeePagesAttempted": 0,
         "detailFeePagesFetched": 0,
+        "detailFeePagesSucceeded": 0,
         "feeDetailsAttempted": 0,
         "feeDetailsSucceeded": 0,
+        "feePageStats": [],
+        "feePageDiagnostics": [],
         "feeFoundCount": 0,
         "feesFound": 0,
         "sameAcrossListedRegionsCount": 0,
@@ -1254,6 +1394,13 @@ def _base_diagnostics(seed_url: str, seed_type: str) -> dict:
         "parsedCurrentPage": None,
         "parsedTotalPages": None,
         "paginationStoppedReason": "",
+        "securityPageDetected": False,
+        "blockedPageCount": 0,
+        "blockedListingPageCount": 0,
+        "blockedFeePageCount": 0,
+        "blockedPageUrls": [],
+        "blockedPageTypes": [],
+        "blockedPageReasons": [],
         "validationErrors": [],
         "validationWarnings": [],
         "errors": [],
@@ -1302,11 +1449,13 @@ def _update_fee_diagnostics(diagnostics: dict, rows: list[UcasCourseRecord]):
     diagnostics["feeDetailsAttempted"] = int(
         diagnostics.get("detailFeePagesAttempted", 0) or 0
     )
-    diagnostics["feeDetailsSucceeded"] = sum(
+    fee_details_succeeded = sum(
         1
         for row in rows
         if row.fee.fee_status in UCAS_NON_FAILURE_FEE_STATUSES
     )
+    diagnostics["feeDetailsSucceeded"] = fee_details_succeeded
+    diagnostics["detailFeePagesSucceeded"] = fee_details_succeeded
 
 
 def validate_ucas_completeness(
@@ -1456,9 +1605,20 @@ def validate_ucas_completeness(
         "no_valid_course_rows",
         "expected_count_exceeded",
         "not_course_listing_url",
+        "security_page_detected",
+        "direct_detail_security_page_detected",
     }:
         validation_errors.append(
             f"UCAS pagination stopped incompletely: {pagination_reason}."
+        )
+
+    if diagnostics.get("securityPageDetected"):
+        validation_errors.append(
+            "UCAS security/block page(s) were detected: "
+            + ", ".join(
+                str(item)
+                for item in diagnostics.get("blockedPageUrls", []) or []
+            )
         )
 
     parsed_total_pages = diagnostics.get("parsedTotalPages")
@@ -1628,12 +1788,33 @@ async def extract_ucas(
                 program_url=normalize_ucas_course_url(seed_url),
                 detail_url=normalize_ucas_course_url(seed_url),
             )
+            fee_stat = _new_fee_page_stat(row)
+            _append_fee_page_stat(diagnostics, fee_stat)
             try:
-                detail_html = await fetch_ucas_html(client, seed_url)
+                detail_document = await fetch_ucas_document(
+                    client,
+                    seed_url,
+                )
+                detail_html = detail_document.html
                 diagnostics["detailFeePagesFetched"] = 1
                 row.fee_fetch_status = "fetched"
+                fee_stat["fetchStatus"] = "fetched"
+                fee_stat["httpStatus"] = detail_document.status_code
+                fee_stat["finalUrl"] = detail_document.final_url
+                fee_stat["feeSectionFound"] = _ucas_fee_section_found(
+                    detail_html
+                )
                 try:
                     row.fee = parse_ucas_fee_page(detail_html)
+                    fee_stat["parsedFeeStatus"] = row.fee.fee_status
+                    fee_stat["parserWarnings"] = list(
+                        row.fee.parser_warnings
+                    )
+                    if row.fee.fee_status == "fee_parse_failed":
+                        fee_stat["parserErrors"].append(
+                            row.fee.fee_notes
+                            or "UCAS fee parser could not classify the fee state."
+                        )
                 except Exception as exc:
                     row.fee = UcasFeeData(
                         fee_status="fee_parse_failed",
@@ -1642,17 +1823,47 @@ async def extract_ucas(
                             f"Unexpected UCAS fee parser failure: {str(exc)[:300]}"
                         ],
                     )
+                    fee_stat["parsedFeeStatus"] = "fee_parse_failed"
+                    fee_stat["parserErrors"].append(str(exc)[:300])
             except Exception as exc:
+                security_detected = bool(
+                    getattr(exc, "security_detected", False)
+                )
+                security_reason = str(
+                    getattr(exc, "security_reason", "") or ""
+                )
                 row.fee_fetch_status = "failed"
                 row.fee = UcasFeeData(
                     fee_status="fee_fetch_failed",
                     fee_notes=str(exc)[:300],
                 )
+                fee_stat["fetchStatus"] = (
+                    "blocked" if security_detected else "failed"
+                )
+                fee_stat["httpStatus"] = getattr(exc, "status_code", None)
+                fee_stat["finalUrl"] = str(
+                    getattr(exc, "final_url", "") or ""
+                )
+                fee_stat["securityPageDetected"] = security_detected
+                fee_stat["securityReason"] = security_reason
+                fee_stat["parsedFeeStatus"] = "fee_fetch_failed"
+                fee_stat["parserErrors"].append(str(exc)[:300])
+                if security_detected:
+                    _record_blocked_page(
+                        diagnostics,
+                        page_type="fee",
+                        url=seed_url,
+                        reason=security_reason or str(exc)[:120],
+                    )
+                    diagnostics["paginationStoppedReason"] = (
+                        "direct_detail_security_page_detected"
+                    )
                 diagnostics["errors"].append(
                     f"UCAS detail fee fetch failed: {str(exc)[:300]}"
                 )
             diagnostics["uniqueCourses"] = 1
-            diagnostics["paginationStoppedReason"] = "direct_detail"
+            if not diagnostics["paginationStoppedReason"]:
+                diagnostics["paginationStoppedReason"] = "direct_detail"
             rows = [row]
             return _finalize_ucas_result(rows, diagnostics, warnings)
 
@@ -1691,8 +1902,13 @@ async def extract_ucas(
                 repeated_page_stat = {
                     "pageNumber": page_number,
                     "pageUrl": page_url,
+                    "fetchAttempted": False,
                     "fetchStatus": "repeated",
                     "httpStatus": None,
+                    "finalUrl": "",
+                    "securityPageDetected": False,
+                    "securityReason": "",
+                    "cardsSeen": 0,
                     "cardsParsed": 0,
                     "uniqueCourseUrlsParsed": 0,
                     "duplicateCourseUrls": 0,
@@ -1716,9 +1932,12 @@ async def extract_ucas(
             page_diagnostic = {
                 "pageNumber": page_number,
                 "pageUrl": page_url,
+                "fetchAttempted": True,
                 "fetchStatus": "attempted",
                 "httpStatus": None,
                 "finalUrl": "",
+                "securityPageDetected": False,
+                "securityReason": "",
                 "cardsSeen": 0,
                 "cardsParsed": 0,
                 "uniqueCourseUrlsParsed": 0,
@@ -1751,13 +1970,43 @@ async def extract_ucas(
                 )
                 page_diagnostic["finalUrl"] = listing_document.final_url
             except Exception as exc:
-                page_diagnostic["fetchStatus"] = "failed"
+                security_detected = bool(
+                    getattr(exc, "security_detected", False)
+                )
+                security_reason = str(
+                    getattr(exc, "security_reason", "") or ""
+                )
+                page_diagnostic["fetchStatus"] = (
+                    "blocked" if security_detected else "failed"
+                )
                 page_diagnostic["httpStatus"] = getattr(
                     exc,
                     "status_code",
                     None,
                 )
+                page_diagnostic["finalUrl"] = str(
+                    getattr(exc, "final_url", "") or ""
+                )
+                page_diagnostic["securityPageDetected"] = security_detected
+                page_diagnostic["securityReason"] = security_reason
                 page_diagnostic["error"] = str(exc)[:300]
+                if security_detected:
+                    _record_blocked_page(
+                        diagnostics,
+                        page_type="listing",
+                        url=page_url,
+                        reason=security_reason or str(exc)[:120],
+                    )
+                    message = (
+                        f"UCAS listing page {page_number} was blocked by "
+                        f"a security page: {security_reason or str(exc)[:200]}"
+                    )
+                    diagnostics["errors"].append(message)
+                    warnings.append(message)
+                    diagnostics["paginationStoppedReason"] = (
+                        "security_page_detected"
+                    )
+                    break
                 consecutive_failures += 1
                 message = (
                     f"UCAS listing page {page_number} fetch failed: "
@@ -2038,20 +2287,53 @@ async def extract_ucas(
 
         async def add_fee(row: UcasCourseRecord):
             diagnostics["detailFeePagesAttempted"] += 1
+            fee_stat = _new_fee_page_stat(row)
+            _append_fee_page_stat(diagnostics, fee_stat)
             async with semaphore:
                 try:
-                    detail_html = await fetch_ucas_html(
+                    detail_document = await fetch_ucas_document(
                         client,
                         row.program_url,
                     )
+                    detail_html = detail_document.html
                     diagnostics["detailFeePagesFetched"] += 1
                     row.fee_fetch_status = "fetched"
+                    fee_stat["fetchStatus"] = "fetched"
+                    fee_stat["httpStatus"] = detail_document.status_code
+                    fee_stat["finalUrl"] = detail_document.final_url
+                    fee_stat["feeSectionFound"] = _ucas_fee_section_found(
+                        detail_html
+                    )
                 except Exception as exc:
+                    security_detected = bool(
+                        getattr(exc, "security_detected", False)
+                    )
+                    security_reason = str(
+                        getattr(exc, "security_reason", "") or ""
+                    )
                     row.fee_fetch_status = "failed"
                     row.fee = UcasFeeData(
                         fee_status="fee_fetch_failed",
                         fee_notes=str(exc)[:300],
                     )
+                    fee_stat["fetchStatus"] = (
+                        "blocked" if security_detected else "failed"
+                    )
+                    fee_stat["httpStatus"] = getattr(exc, "status_code", None)
+                    fee_stat["finalUrl"] = str(
+                        getattr(exc, "final_url", "") or ""
+                    )
+                    fee_stat["securityPageDetected"] = security_detected
+                    fee_stat["securityReason"] = security_reason
+                    fee_stat["parsedFeeStatus"] = "fee_fetch_failed"
+                    fee_stat["parserErrors"].append(str(exc)[:300])
+                    if security_detected:
+                        _record_blocked_page(
+                            diagnostics,
+                            page_type="fee",
+                            url=row.program_url,
+                            reason=security_reason or str(exc)[:120],
+                        )
                     message = (
                         f"UCAS fee fetch failed for {row.program_url}: "
                         f"{str(exc)[:200]}"
@@ -2061,6 +2343,15 @@ async def extract_ucas(
                     return
                 try:
                     row.fee = parse_ucas_fee_page(detail_html)
+                    fee_stat["parsedFeeStatus"] = row.fee.fee_status
+                    fee_stat["parserWarnings"] = list(
+                        row.fee.parser_warnings
+                    )
+                    if row.fee.fee_status == "fee_parse_failed":
+                        fee_stat["parserErrors"].append(
+                            row.fee.fee_notes
+                            or "UCAS fee parser could not classify the fee state."
+                        )
                 except Exception as exc:
                     row.fee = UcasFeeData(
                         fee_status="fee_parse_failed",
@@ -2069,6 +2360,8 @@ async def extract_ucas(
                             f"Unexpected UCAS fee parser failure: {str(exc)[:300]}"
                         ],
                     )
+                    fee_stat["parsedFeeStatus"] = "fee_parse_failed"
+                    fee_stat["parserErrors"].append(str(exc)[:300])
 
         await asyncio.gather(*(add_fee(row) for row in all_rows))
         return _finalize_ucas_result(all_rows, diagnostics, warnings)

@@ -18,6 +18,7 @@ from processing.ucas import (
     UcasFeeData,
     build_ucas_page_url,
     deduplicate_ucas_rows,
+    detect_ucas_security_page,
     extract_ucas,
     is_ucas_url,
     normalize_ucas_listing_seed_url,
@@ -179,6 +180,23 @@ class UcasDetectionAndPaginationTests(unittest.TestCase):
         self.assertEqual(len(deduplicated), 2)
         self.assertIn("courseOptionId=a", deduplicated[0].program_url)
         self.assertIn("courseOptionId=b", deduplicated[1].program_url)
+
+    def test_security_page_detector_is_conservative(self):
+        challenge = detect_ucas_security_page(
+            fixture("ucas_security_challenge.html"),
+            status_code=200,
+        )
+        self.assertTrue(challenge.detected)
+        self.assertIn("just", challenge.reason)
+        self.assertTrue(
+            detect_ucas_security_page("", status_code=403).detected
+        )
+        self.assertFalse(
+            detect_ucas_security_page(
+                "<html><body>Service unavailable</body></html>",
+                status_code=503,
+            ).detected
+        )
 
 
 class UcasListingParserTests(unittest.TestCase):
@@ -382,9 +400,10 @@ class UcasFeeParserTests(unittest.TestCase):
 
 
 class _FakeResponse:
-    def __init__(self, text, status_code=200):
+    def __init__(self, text, status_code=200, url="https://www.ucas.com/"):
         self.text = text
         self.status_code = status_code
+        self.url = url
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -700,6 +719,33 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stat["httpStatus"], 503)
         self.assertFalse(result.diagnostics["ucasComplete"])
 
+    async def test_security_listing_page_stops_with_blocked_diagnostics(self):
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=blocked",
+            client=_FakeUcasClient(
+                lambda _url: _FakeResponse(
+                    fixture("ucas_security_challenge.html"),
+                    status_code=200,
+                    url="https://www.ucas.com/cdn-cgi/challenge",
+                )
+            ),
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertEqual(result.rows, [])
+        self.assertTrue(result.partial)
+        self.assertEqual(
+            result.diagnostics["paginationStoppedReason"],
+            "security_page_detected",
+        )
+        self.assertTrue(result.diagnostics["securityPageDetected"])
+        self.assertEqual(result.diagnostics["blockedListingPageCount"], 1)
+        stat = result.diagnostics["listingPageStats"][0]
+        self.assertEqual(stat["fetchStatus"], "blocked")
+        self.assertTrue(stat["fetchAttempted"])
+        self.assertTrue(stat["securityPageDetected"])
+        self.assertEqual(stat["finalUrl"], "https://www.ucas.com/cdn-cgi/challenge")
+
     async def test_twenty_four_rows_reconcile_and_validate_complete(self):
         client = _FakeUcasClient(
             lambda url: _FakeResponse(
@@ -888,6 +934,54 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.diagnostics["noFeeProvidedCount"], 1)
         self.assertEqual(result.diagnostics["optionRequiredCount"], 1)
         self.assertEqual(result.diagnostics["feeParseFailedCount"], 0)
+        self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 2)
+        self.assertEqual(result.diagnostics["detailFeePagesSucceeded"], 2)
+        self.assertEqual(len(result.diagnostics["feePageStats"]), 2)
+        self.assertTrue(
+            all(
+                stat["fetchAttempted"]
+                and stat["fetchStatus"] == "fetched"
+                and stat["feeSectionFound"]
+                for stat in result.diagnostics["feePageStats"]
+            )
+        )
+
+    async def test_security_detail_page_marks_blocked_fee_fetch_not_no_fee(self):
+        listing_html = synthetic_listing_page(
+            total=1,
+            current_page=1,
+            total_pages=1,
+            start_index=1,
+            card_count=1,
+        )
+
+        def handler(url):
+            if "/explore/search/" in url:
+                return _FakeResponse(listing_html)
+            return _FakeResponse(
+                fixture("ucas_security_challenge.html"),
+                status_code=200,
+                url="https://www.ucas.com/cdn-cgi/challenge",
+            )
+
+        result = await extract_ucas(
+            "https://www.ucas.com/explore/search/courses?query=blocked-fee",
+            client=_FakeUcasClient(handler),
+            max_pages=2,
+            max_courses=10,
+        )
+        self.assertEqual(len(result.rows), 1)
+        self.assertEqual(result.rows[0].fee.fee_status, "fee_fetch_failed")
+        self.assertEqual(result.diagnostics["noFeeProvidedCount"], 0)
+        self.assertEqual(result.diagnostics["feeFetchFailedCount"], 1)
+        self.assertTrue(result.diagnostics["securityPageDetected"])
+        self.assertEqual(result.diagnostics["blockedFeePageCount"], 1)
+        self.assertFalse(result.diagnostics["ucasComplete"])
+        fee_stat = result.diagnostics["feePageStats"][0]
+        self.assertEqual(fee_stat["fetchStatus"], "blocked")
+        self.assertTrue(fee_stat["securityPageDetected"])
+        self.assertFalse(fee_stat["feeSectionFound"])
+        self.assertEqual(fee_stat["parsedFeeStatus"], "fee_fetch_failed")
 
     async def test_capped_pagination_is_incomplete(self):
         client = _FakeUcasClient(
@@ -988,6 +1082,9 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
             result.diagnostics["paginationStoppedReason"],
             "direct_detail",
         )
+        self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 1)
+        self.assertEqual(result.diagnostics["detailFeePagesSucceeded"], 1)
+        self.assertEqual(result.diagnostics["feePageStats"][0]["fetchStatus"], "fetched")
         self.assertFalse(result.diagnostics["ucasComplete"])
         self.assertEqual(
             result.diagnostics["ucasValidationStatus"],
