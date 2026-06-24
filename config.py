@@ -113,6 +113,30 @@ UCAS_CONTINUE_FEES_AFTER_LISTING_RATE_LIMIT = (
     .lower()
     in {"1", "true", "yes", "on"}
 )
+UCAS_JOB_LISTING_DELAY_SECONDS = float(
+    os.getenv("UCAS_JOB_LISTING_DELAY_SECONDS", "5")
+)
+UCAS_JOB_BETWEEN_PHASE_DELAY_SECONDS = float(
+    os.getenv("UCAS_JOB_BETWEEN_PHASE_DELAY_SECONDS", "30")
+)
+UCAS_JOB_FEE_DELAY_SECONDS = float(
+    os.getenv("UCAS_JOB_FEE_DELAY_SECONDS", "20")
+)
+UCAS_JOB_MAX_RETRIES_PER_URL = int(
+    os.getenv("UCAS_JOB_MAX_RETRIES_PER_URL", "3")
+)
+UCAS_JOB_BACKOFF_SECONDS = [
+    float(item.strip())
+    for item in os.getenv("UCAS_JOB_BACKOFF_SECONDS", "60,180,300").split(",")
+    if item.strip()
+]
+UCAS_JOB_DETAIL_CONCURRENCY = int(
+    os.getenv("UCAS_JOB_DETAIL_CONCURRENCY", "1")
+)
+UCAS_JOB_MAX_PAGES = int(os.getenv("UCAS_JOB_MAX_PAGES", str(UCAS_MAX_PAGES)))
+UCAS_JOB_MAX_COURSES = int(
+    os.getenv("UCAS_JOB_MAX_COURSES", str(UCAS_MAX_COURSES))
+)
 
 
 # ---- Depth-1 crawl config: Phase 1 link analysis only ----

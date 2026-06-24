@@ -477,6 +477,77 @@ class CrawlRequest(BaseModel):
         le=8,
         description="Maximum loaded script bundle URLs to fetch and inspect for search API templates per source page.",
     )
+
+
+class UcasJobCreateRequest(BaseModel):
+    url: HttpUrl
+    autostart: bool = Field(
+        default=True,
+        description="If true, start the slow UCAS background job immediately.",
+    )
+
+
+class UcasJobStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    job_id: str
+    seed_url: str
+    normalized_seed_url: str = ""
+    status: str = "queued"
+    phase: str = "listing"
+    created_at: str = ""
+    updated_at: str = ""
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    expected_result_count: Optional[int] = None
+    expected_total_pages: Optional[int] = None
+    listing_pages_attempted: int = 0
+    listing_pages_fetched: int = 0
+    current_listing_page: int = 1
+    next_listing_url: str = ""
+    rows_collected: int = 0
+    unique_course_urls: int = 0
+    fee_queue_size: int = 0
+    fee_attempted_count: int = 0
+    fee_completed_count: int = 0
+    fee_failed_count: int = 0
+    fee_skipped_count: int = 0
+    rate_limited_count: int = 0
+    last_rate_limit_url: str = ""
+    last_rate_limit_status: Optional[int] = None
+    next_retry_at: Optional[str] = None
+    warnings: List[str] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+    diagnostics: dict = Field(default_factory=dict)
+
+
+class UcasJobResultsResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    job_id: str
+    status: str
+    phase: str
+    seedUrl: str = ""
+    extractionMode: str = "catalog"
+    catalogRows: List[CatalogCourseRow] = Field(default_factory=list)
+    catalogRowCount: int = 0
+    programmes: List[ExtractedProgram] = Field(default_factory=list)
+    programmeCount: int = 0
+    programs: List[ExtractedProgram] = Field(default_factory=list)
+    programCount: int = 0
+    warnings: List[str] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+    source: str = "ucas static deterministic background job"
+    partial: bool = True
+    ucasMode: bool = True
+    ucasDetected: bool = True
+    ucasComplete: bool = False
+    staticOnly: bool = True
+    llmUsed: bool = False
+    playwrightUsed: bool = False
+    ucasDiagnostics: dict = Field(default_factory=dict)
+
+
 class CrawlSearchFormDiagnostic(BaseModel):
     action: str = ""
     method: str = ""

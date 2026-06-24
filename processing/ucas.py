@@ -2893,6 +2893,15 @@ def build_ucas_extract_response(
     diagnostics = dict(result.diagnostics)
     diagnostics["requestedExtractionMode"] = requested_mode
     diagnostics["returnedExtractionMode"] = "catalog"
+    warnings = list(result.warnings)
+    if diagnostics.get("ucasRateLimited"):
+        recommendation = (
+            "UCAS rate-limited the synchronous static connector; use the "
+            "/ucas/jobs background route for slow resumable fee-complete "
+            "extraction."
+        )
+        if recommendation not in warnings:
+            warnings.append(recommendation)
 
     return ExtractResponse(
         programs=programme_rows,
@@ -2902,7 +2911,7 @@ def build_ucas_extract_response(
         extractionMode="catalog",
         catalogRows=catalog_rows,
         catalogRowCount=len(catalog_rows),
-        warnings=result.warnings,
+        warnings=warnings,
         modelUsed="",
         source="ucas static deterministic connector",
         debug=debug_requested,
@@ -2956,6 +2965,15 @@ def build_ucas_crawl_response(
     diagnostics = dict(result.diagnostics)
     diagnostics["requestedExtractionMode"] = requested_mode
     diagnostics["returnedExtractionMode"] = "catalog"
+    warnings = list(result.warnings)
+    if diagnostics.get("ucasRateLimited"):
+        recommendation = (
+            "UCAS rate-limited the synchronous static connector; use the "
+            "/ucas/jobs background route for slow resumable fee-complete "
+            "extraction."
+        )
+        if recommendation not in warnings:
+            warnings.append(recommendation)
     response_meta = ExtractionResponseMeta(
         routeName="/crawl",
         handlerName="crawl_ucas_static",
@@ -2983,7 +3001,7 @@ def build_ucas_crawl_response(
         programCount=len(programme_rows),
         catalogRows=catalog_rows,
         catalogRowCount=len(catalog_rows),
-        warnings=result.warnings,
+        warnings=warnings,
         modelUsed="",
         source="ucas static deterministic connector",
         debug=debug_requested,

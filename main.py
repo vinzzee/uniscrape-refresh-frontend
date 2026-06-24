@@ -126,6 +126,12 @@ from processing.ucas import (
     extract_ucas,
     is_ucas_url,
 )
+from processing.ucas_jobs import (
+    cancel_ucas_job,
+    create_ucas_job,
+    get_ucas_job,
+    schedule_ucas_job,
+)
 from parsers.catalog_parser import (
     normalize_catalog_level_of_study,
     catalog_row_field_value,
@@ -162,6 +168,9 @@ from schemas import (
     ResponseContractAudit,
     ExtractResponse,
     CrawlRequest,
+    UcasJobCreateRequest,
+    UcasJobStatusResponse,
+    UcasJobResultsResponse,
     CrawlSearchFormDiagnostic,
     CrawlInputDiagnostic,
     CrawlButtonDiagnostic,
@@ -15134,6 +15143,72 @@ async def admin_reject(
     email = request.email.lower().strip()
     _pending_users.pop(email, None)
     return {"status": "rejected", "email": email}
+
+
+@app.post("/ucas/jobs", response_model=UcasJobStatusResponse)
+async def create_ucas_job_route(
+    request: UcasJobCreateRequest,
+    authenticated_user: dict = Depends(require_approved_user),
+):
+    """
+    Create a slow, resumable UCAS extraction job.
+
+    This is an explicit UCAS-only connector route: static HTTP, no browser, no
+    model calls. The existing synchronous UCAS connector remains available for
+    small compatibility runs.
+    """
+    url_str = str(request.url)
+    if not is_ucas_url(url_str):
+        raise HTTPException(
+            status_code=400,
+            detail="URL is not a supported UCAS course search/detail URL.",
+        )
+    try:
+        job = create_ucas_job(url_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if request.autostart:
+        schedule_ucas_job(job.job_id)
+    return UcasJobStatusResponse(**job.status_payload())
+
+
+@app.get("/ucas/jobs/{job_id}", response_model=UcasJobStatusResponse)
+async def get_ucas_job_route(
+    job_id: str,
+    authenticated_user: dict = Depends(require_approved_user),
+):
+    """Return UCAS job progress for frontend polling."""
+    job = get_ucas_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="UCAS job not found.")
+    return UcasJobStatusResponse(**job.status_payload())
+
+
+@app.get(
+    "/ucas/jobs/{job_id}/results",
+    response_model=UcasJobResultsResponse,
+)
+async def get_ucas_job_results_route(
+    job_id: str,
+    authenticated_user: dict = Depends(require_approved_user),
+):
+    """Return catalog-compatible rows collected so far by a UCAS job."""
+    job = get_ucas_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="UCAS job not found.")
+    return UcasJobResultsResponse(**job.results_payload())
+
+
+@app.post("/ucas/jobs/{job_id}/cancel", response_model=UcasJobStatusResponse)
+async def cancel_ucas_job_route(
+    job_id: str,
+    authenticated_user: dict = Depends(require_approved_user),
+):
+    """Cancel a running or queued UCAS background job."""
+    job = cancel_ucas_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="UCAS job not found.")
+    return UcasJobStatusResponse(**job.status_payload())
 
 
 @app.post("/extract", response_model=ExtractResponse)
