@@ -76,6 +76,10 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
             client.kwargs[0]["headers"]["Referer"],
             "https://www.ucas.com/",
         )
+        reloaded = ucas_jobs.get_ucas_job(job.job_id)
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(len(reloaded.course_rows), 2)
+        self.assertEqual(len(reloaded.fee_queue), 2)
 
     async def test_fee_pages_are_fetched_sequentially_with_listing_referer(self):
         listing_html = synthetic_listing_page(
@@ -112,6 +116,86 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         first_fee_headers = client.kwargs[1]["headers"]
         self.assertIn("/explore/search/courses", first_fee_headers["Referer"])
         self.assertIn("page=1", first_fee_headers["Referer"])
+        self.assertEqual(job.completed_fee_urls, set(fee_calls))
+        self.assertEqual(set(job.fee_cache), set(fee_calls))
+
+    async def test_job_can_resume_from_checkpointed_fee_queue(self):
+        listing_html = synthetic_listing_page(
+            total=2,
+            current_page=1,
+            total_pages=1,
+            start_index=1,
+            card_count=2,
+        )
+
+        def handler(url):
+            if "/explore/search/" in url:
+                return _FakeResponse(listing_html, url=url)
+            return _FakeResponse(fixture("ucas_fee_none.html"), url=url)
+
+        client = _FakeUcasClient(handler)
+        job = create_ucas_job(UCAS_SEED)
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=1,
+        )
+
+        ucas_jobs._jobs.pop(job.job_id)
+        reloaded = ucas_jobs.get_ucas_job(job.job_id)
+
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(reloaded.phase, "fee")
+        self.assertEqual(len(reloaded.course_rows), 2)
+        self.assertEqual(len(reloaded.fee_queue), 2)
+
+        await run_ucas_job(
+            reloaded,
+            client=client,
+            enable_delays=False,
+            max_steps=1,
+        )
+
+        self.assertEqual(reloaded.fee_completed_count, 1)
+        self.assertEqual(len(reloaded.fee_queue), 1)
+
+    async def test_job_records_randomized_delays_and_adaptive_speedup(self):
+        listing_html = synthetic_listing_page(
+            total=1,
+            current_page=1,
+            total_pages=1,
+            start_index=1,
+            card_count=1,
+        )
+
+        def handler(url):
+            if "/explore/search/" in url:
+                return _FakeResponse(listing_html, url=url)
+            return _FakeResponse(fixture("ucas_fee_none.html"), url=url)
+
+        client = _FakeUcasClient(handler)
+        job = create_ucas_job(UCAS_SEED)
+        with patch.object(ucas_jobs.random, "uniform", side_effect=[3.2, 4.2]):
+            with patch.object(ucas_jobs, "UCAS_SUCCESS_STREAK_TO_SPEED_UP", 2):
+                await run_ucas_job(
+                    job,
+                    client=client,
+                    enable_delays=False,
+                    max_steps=2,
+                )
+
+        self.assertEqual(
+            job.listing_page_stats[0]["plannedDelaySeconds"],
+            3.2,
+        )
+        self.assertEqual(job.fee_page_stats[0]["plannedDelaySeconds"], 4.2)
+        self.assertEqual(job.success_streak, 2)
+        self.assertLess(job.current_fee_delay_seconds, 4)
+        self.assertEqual(
+            job.delay_adjustment_reason,
+            "fee_success_streak_speed_up",
+        )
 
     async def test_listing_rate_limit_respects_retry_after_and_retries_same_url(
         self,
@@ -147,6 +231,8 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.listing_pages_fetched, 0)
         self.assertEqual(job.diagnostics["rateLimitRetryAfter"], 42.0)
         self.assertTrue(job.diagnostics["rateLimitBackoffApplied"])
+        self.assertIsNotNone(job.last_rate_limit_at)
+        self.assertEqual(job.success_streak, 0)
 
         job.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         await run_ucas_job(
@@ -238,6 +324,8 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
             diagnostics["feePhaseStoppedReason"],
             "rate_limited_max_retries",
         )
+        self.assertGreaterEqual(job.current_fee_delay_seconds, 4)
+        self.assertEqual(job.success_streak, 0)
 
     async def test_rate_limited_job_can_resume_same_pending_fee_url(self):
         listing_html = synthetic_listing_page(
@@ -398,6 +486,37 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(results["staticOnly"])
         self.assertFalse(results["llmUsed"])
         self.assertFalse(results["playwrightUsed"])
+
+    async def test_direct_detail_job_populates_metadata_and_fee(self):
+        url = (
+            "https://www.ucas.com/explore/courses/e5bba650/"
+            "accountancy-and-finance-with-placement?studyYear=2026"
+        )
+        client = _FakeUcasClient(
+            lambda request_url: _FakeResponse(
+                fixture("ucas_detail_direct.html"),
+                url=request_url,
+            )
+        )
+        job = create_ucas_job(url)
+
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=5,
+        )
+
+        self.assertEqual(job.status, "complete")
+        self.assertEqual(
+            job.course_rows[0].program_name,
+            "Accountancy and Finance with Placement",
+        )
+        self.assertEqual(job.course_rows[0].ucas_tariff_min, 112)
+        self.assertEqual(
+            job.course_rows[0].fee.fee_status,
+            "international_fee_found",
+        )
 
 
 class UcasJobRouteTests(unittest.IsolatedAsyncioTestCase):

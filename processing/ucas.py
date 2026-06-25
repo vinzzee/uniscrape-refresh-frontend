@@ -118,11 +118,15 @@ UCAS_EXPECTED_LISTING_FIELDS = (
     "location",
 )
 UCAS_NON_FAILURE_FEE_STATUSES = {
+    "fee_found",
     "international_fee_found",
     "same_across_listed_regions",
     "home_fee_fallback",
     "no_fee_provided",
     "option_required",
+    "fee_tbc",
+    "fee_table_present_no_amount",
+    "no_fee_amount_supplied",
 }
 UCAS_FEE_FAILURE_STATUSES = {
     "fee_fetch_failed",
@@ -552,9 +556,11 @@ class UcasCourseRecord:
     study_mode: str = ""
     start_date_or_month: str = ""
     location: str = ""
+    awarded_by: str = ""
     ucas_tariff_raw: str = ""
     ucas_tariff_min: Optional[int] = None
     ucas_tariff_max: Optional[int] = None
+    ucas_tariff_source: str = ""
     listing_page_number: Optional[int] = None
     source_listing_url: str = ""
     detail_url: str = ""
@@ -571,9 +577,11 @@ class UcasCourseRecord:
             "qualification": self.qualification,
             "study_mode": self.study_mode,
             "start_date_or_month": self.start_date_or_month,
+            "awarded_by": self.awarded_by,
             "ucas_tariff_raw": self.ucas_tariff_raw,
             "ucas_tariff_min": self.ucas_tariff_min,
             "ucas_tariff_max": self.ucas_tariff_max,
+            "ucas_tariff_source": self.ucas_tariff_source,
             "listing_page_number": self.listing_page_number,
             "source_listing_url": self.source_listing_url,
             "detail_url": self.detail_url or self.program_url,
@@ -1022,6 +1030,25 @@ def _extract_fee_rows(root: _HtmlNode) -> list[dict]:
     return deduplicated
 
 
+def _fee_table_or_labeled_fee_area_present(root: _HtmlNode) -> bool:
+    for table in root.descendants("table"):
+        text = table.text()
+        if re.search(r"\b(fee|tuition|home|international|overseas)\b", text, re.IGNORECASE):
+            return True
+    for node in root.descendants():
+        class_blob = " ".join(_classes(node.attrs)).lower()
+        node_id = str(node.attrs.get("id", "") or "").lower()
+        if re.search(r"(fee|tuition)", f"{class_blob} {node_id}"):
+            return True
+    return bool(
+        re.search(
+            r"\b(tuition\s+fees?|course\s+fees?|fees?\s+for\s+this\s+course)\b",
+            root.text(),
+            re.IGNORECASE,
+        )
+    )
+
+
 def _visible_text_parts(root: _HtmlNode) -> Iterable[str]:
     for part in root.text_parts:
         if part:
@@ -1130,6 +1157,15 @@ def parse_ucas_fee_page(html: str) -> UcasFeeData:
         )
         return result
 
+    if rows or _fee_table_or_labeled_fee_area_present(root):
+        result.fee_status = "fee_table_present_no_amount"
+        result.fee_notes = (
+            "The Fees and funding section includes a fee table or labelled "
+            "tuition-fee area, but no safe fee amount was supplied."
+        )
+        result.parser_warnings.append(result.fee_notes)
+        return result
+
     result.fee_status = "fee_parse_failed"
     result.fee_notes = (
         "The Fees and funding section was fetched, but no supported fee "
@@ -1137,6 +1173,166 @@ def parse_ucas_fee_page(html: str) -> UcasFeeData:
     )
     result.parser_warnings.append(result.fee_notes)
     return result
+
+
+def _first_descendant_text(root: _HtmlNode, tag: str) -> str:
+    for node in root.descendants(tag):
+        value = node.text()
+        if value:
+            return value
+    return ""
+
+
+def _meta_content(root: _HtmlNode, *names: str) -> str:
+    wanted = {name.lower() for name in names}
+    for node in root.descendants("meta"):
+        key = (
+            node.attrs.get("property", "")
+            or node.attrs.get("name", "")
+            or node.attrs.get("itemprop", "")
+        ).lower()
+        if key in wanted:
+            return _clean_text(node.attrs.get("content", ""))
+    return ""
+
+
+def _detail_key_values(root: _HtmlNode) -> dict[str, str]:
+    values: dict[str, str] = {}
+
+    definition_terms = list(root.descendants("dt"))
+    definition_values = list(root.descendants("dd"))
+    for term, value in zip(definition_terms, definition_values):
+        key = _clean_text(term.text()).rstrip(":").lower()
+        val = _clean_text(value.text())
+        if key and val and key not in values:
+            values[key] = val
+
+    for tr in root.descendants("tr"):
+        cells = [
+            _clean_text(cell.text())
+            for cell in tr.descendants()
+            if cell.tag in {"td", "th"} and _clean_text(cell.text())
+        ]
+        if len(cells) >= 2:
+            key = cells[0].rstrip(":").lower()
+            val = cells[1]
+            if key and val and key not in values:
+                values[key] = val
+    return values
+
+
+def _value_for_labels(values: dict[str, str], *labels: str) -> str:
+    wanted = [_clean_text(label).lower() for label in labels]
+    for label in wanted:
+        if label in values:
+            return values[label]
+    for key, value in values.items():
+        if any(label in key or key in label for label in wanted):
+            return value
+    return ""
+
+
+def _direct_detail_entry_requirements_text(html: str) -> str:
+    source = str(html or "")
+    match = re.search(r"Entry\s+requirements", source, flags=re.IGNORECASE)
+    if not match:
+        return ""
+    start = match.start()
+    stop_match = re.search(
+        r"(?:Fees\s+(?:and|&amp;|&)\s+funding|Course\s+options|"
+        r"How\s+to\s+apply|Course\s+contact|Provider\s+information|"
+        r"Related\s+courses)",
+        source[start + 1 :],
+        flags=re.IGNORECASE,
+    )
+    end = len(source) if not stop_match else start + 1 + stop_match.start()
+    fragment = _FragmentTreeParser()
+    fragment.feed(source[start:end])
+    return fragment.root.text()
+
+
+def _detail_ucas_tariff(html: str, values: dict[str, str]) -> tuple[str, str]:
+    entry_text = _direct_detail_entry_requirements_text(html)
+    value = ""
+    if entry_text:
+        label_value = _value_for_labels(values, "UCAS Tariff")
+        if label_value and label_value in entry_text:
+            value = label_value
+        if not value:
+            match = re.search(
+                r"UCAS\s+Tariff\s*:?\s*"
+                r"((?:N/A)|(?:\d{1,3}\s*(?:-|â€“|â€”|to)\s*\d{1,3}"
+                r"\s*(?:points?)?)|(?:\d{1,3}\s*(?:points?)?))",
+                entry_text,
+                flags=re.IGNORECASE,
+            )
+            if match:
+                value = _clean_text(match.group(1))
+    return (
+        value,
+        "detail_entry_requirements_ucas_tariff" if value else "",
+    )
+
+
+def parse_ucas_detail_page(html: str, url: str) -> UcasCourseRecord:
+    """
+    Parse a direct UCAS course detail page for single-course metadata.
+
+    This is only for `/explore/courses/...` seeds. Listing/search rows remain
+    sourced from listing cards, and detail pages are otherwise fee-only.
+    """
+    parser = _FragmentTreeParser()
+    parser.feed(str(html or ""))
+    root = parser.root
+    values = _detail_key_values(root)
+    title = (
+        _first_descendant_text(root, "h1")
+        or _meta_content(root, "og:title", "twitter:title")
+        or _first_descendant_text(root, "title")
+    )
+    title = re.split(r"\s+\|\s+UCAS\b", title, maxsplit=1, flags=re.IGNORECASE)[0]
+    title = re.sub(r"\s+-\s+UCAS\s*$", "", title, flags=re.IGNORECASE)
+
+    provider = (
+        _value_for_labels(values, "Provider", "University", "Institution")
+        or _first_text_by_class(root, "provider")
+        or _first_text_by_class(root, "institution")
+    )
+    tariff_raw, tariff_source = _detail_ucas_tariff(html, values)
+    tariff_min, tariff_max = parse_ucas_tariff(tariff_raw)
+
+    row = UcasCourseRecord(
+        program_name=_clean_text(title),
+        university_name=_clean_text(provider),
+        program_url=normalize_ucas_course_url(url),
+        detail_url=normalize_ucas_course_url(url),
+        qualification=_value_for_labels(
+            values,
+            "Qualification",
+            "Award",
+            "Awarding qualification",
+        ),
+        duration=_value_for_labels(values, "Duration", "Course duration"),
+        study_mode=_value_for_labels(
+            values,
+            "Study mode",
+            "Mode of study",
+            "Attendance",
+        ),
+        start_date_or_month=_value_for_labels(
+            values,
+            "Start date",
+            "Start",
+            "Start month",
+        ),
+        location=_value_for_labels(values, "Location", "Campus"),
+        awarded_by=_value_for_labels(values, "Awarded by", "Awarding body"),
+        ucas_tariff_raw=tariff_raw,
+        ucas_tariff_min=tariff_min,
+        ucas_tariff_max=tariff_max,
+        ucas_tariff_source=tariff_source,
+    )
+    return row
 
 
 class UcasFetchError(RuntimeError):
@@ -1796,7 +1992,10 @@ def validate_ucas_completeness(
             row.validation_errors.append("missing_program_url")
         if row.ucas_tariff_raw == "":
             missing_tariff_raw += 1
-            row.validation_errors.append("missing_ucas_tariff_raw")
+            if seed_type == "listing":
+                row.validation_errors.append("missing_ucas_tariff_raw")
+            else:
+                row.validation_warnings.append("missing_ucas_tariff_raw")
         if not _clean_text(row.fee.fee_status):
             row.validation_errors.append("missing_fee_status")
         elif row.fee.fee_status in UCAS_FEE_FAILURE_STATUSES:
@@ -1988,7 +2187,7 @@ def validate_ucas_completeness(
     missing_required = bool(
         missing_program_name
         or missing_program_url
-        or missing_tariff_raw
+        or (seed_type == "listing" and missing_tariff_raw)
         or any(
             "missing_fee_status" in row.validation_errors
             for row in rows
@@ -2122,6 +2321,28 @@ async def extract_ucas(
                     request_stat=fee_stat,
                 )
                 detail_html = detail_document.html
+                detail_context_url = _prefer_context_url(
+                    detail_document.final_url,
+                    seed_url,
+                )
+                parsed_detail_row = parse_ucas_detail_page(
+                    detail_html,
+                    detail_context_url,
+                )
+                parsed_detail_row.fee = row.fee
+                row = parsed_detail_row
+                fee_stat["programmeName"] = row.program_name
+                fee_stat["detailUrl"] = row.detail_url or row.program_url
+                diagnostics["directDetailParserRan"] = True
+                diagnostics["directDetailProgramNameFound"] = bool(
+                    row.program_name
+                )
+                diagnostics["directDetailProviderFound"] = bool(
+                    row.university_name
+                )
+                diagnostics["directDetailTariffFound"] = bool(
+                    row.ucas_tariff_raw
+                )
                 diagnostics["detailFeePagesFetched"] = 1
                 row.fee_fetch_status = "fetched"
                 fee_stat["fetchStatus"] = "fetched"

@@ -503,18 +503,22 @@ class UcasJobStatusResponse(BaseModel):
     expected_total_pages: Optional[int] = None
     listing_pages_attempted: int = 0
     listing_pages_fetched: int = 0
+    listing_pages_completed: int = 0
     current_listing_page: int = 1
     next_listing_url: str = ""
     rows_collected: int = 0
     unique_course_urls: int = 0
     fee_queue_size: int = 0
+    current_fee_url: str = ""
     fee_attempted_count: int = 0
     fee_completed_count: int = 0
     fee_failed_count: int = 0
+    fee_remaining_count: int = 0
     fee_skipped_count: int = 0
     rate_limited_count: int = 0
     last_rate_limit_url: str = ""
     last_rate_limit_status: Optional[int] = None
+    last_rate_limit_at: Optional[str] = None
     next_retry_at: Optional[str] = None
     warnings: List[str] = Field(default_factory=list)
     errors: List[str] = Field(default_factory=list)

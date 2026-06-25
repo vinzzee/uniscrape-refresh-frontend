@@ -23,6 +23,7 @@ from processing.ucas import (
     extract_ucas,
     is_ucas_url,
     normalize_ucas_listing_seed_url,
+    parse_ucas_detail_page,
     parse_ucas_expected_result_count,
     parse_ucas_fee_page,
     parse_ucas_listing_page,
@@ -369,6 +370,11 @@ class UcasFeeParserTests(unittest.TestCase):
         self.assertEqual(fee.fee_status, "no_fee_provided")
         self.assertIsNone(fee.preferred_fee_amount)
 
+    def test_fee_table_without_amount_is_terminal_no_amount_status(self):
+        fee = parse_ucas_fee_page(fixture("ucas_fee_table_no_amount.html"))
+        self.assertEqual(fee.fee_status, "fee_table_present_no_amount")
+        self.assertIsNone(fee.preferred_fee_amount)
+
     def test_option_required_status(self):
         fee = parse_ucas_fee_page(
             fixture("ucas_fee_option_required.html")
@@ -380,7 +386,7 @@ class UcasFeeParserTests(unittest.TestCase):
         fee = parse_ucas_fee_page(
             fixture("ucas_fee_scholarship_only.html")
         )
-        self.assertEqual(fee.fee_status, "fee_parse_failed")
+        self.assertEqual(fee.fee_status, "fee_table_present_no_amount")
         self.assertEqual(fee.raw_fee_rows, [])
         self.assertIsNone(fee.preferred_fee_amount)
 
@@ -400,6 +406,43 @@ class UcasFeeParserTests(unittest.TestCase):
         self.assertEqual(
             fee.preferred_fee_type,
             "home_fee_fallback:Home",
+        )
+
+
+class UcasDirectDetailParserTests(unittest.TestCase):
+    def test_direct_detail_fixture_populates_course_metadata(self):
+        url = (
+            "https://www.ucas.com/explore/courses/e5bba650/"
+            "accountancy-and-finance-with-placement?studyYear=2026"
+        )
+        row = parse_ucas_detail_page(
+            fixture("ucas_detail_direct.html"),
+            url,
+        )
+
+        self.assertEqual(
+            row.program_name,
+            "Accountancy and Finance with Placement",
+        )
+        self.assertEqual(
+            row.university_name,
+            "Cardiff Metropolitan University",
+        )
+        self.assertEqual(row.qualification, "BA (Hons)")
+        self.assertEqual(row.duration, "4 years")
+        self.assertEqual(row.study_mode, "Full-time sandwich")
+        self.assertEqual(row.start_date_or_month, "September 2026")
+        self.assertEqual(row.location, "Llandaff Campus")
+        self.assertEqual(
+            row.awarded_by,
+            "Cardiff Metropolitan University",
+        )
+        self.assertEqual(row.ucas_tariff_raw, "112 - 128 points")
+        self.assertEqual(row.ucas_tariff_min, 112)
+        self.assertEqual(row.ucas_tariff_max, 128)
+        self.assertEqual(
+            row.ucas_tariff_source,
+            "detail_entry_requirements_ucas_tariff",
         )
 
 
@@ -989,7 +1032,13 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
             lambda url: _FakeResponse(
                 listing_html
                 if "/explore/search/" in url
-                else fixture("ucas_fee_scholarship_only.html")
+                else """
+                <section id="fees-and-funding">
+                  <h2>Fees and funding</h2>
+                  <p>International students may be eligible for a
+                  Â£6,000 scholarship.</p>
+                </section>
+                """
             )
         )
         result = await extract_ucas(
@@ -1238,20 +1287,36 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(result.diagnostics["ucasComplete"])
 
-    async def test_direct_detail_url_returns_fee_only_partial_catalog_row(self):
+    async def test_direct_detail_url_returns_populated_catalog_row(self):
         client = _FakeUcasClient(
-            lambda _url: _FakeResponse(
-                fixture("ucas_fee_international.html")
+            lambda url: _FakeResponse(
+                fixture("ucas_detail_direct.html"),
+                url=url,
             )
         )
-        url = "https://www.ucas.com/explore/courses/course-one/example"
+        url = (
+            "https://www.ucas.com/explore/courses/e5bba650/"
+            "accountancy-and-finance-with-placement?studyYear=2026"
+        )
         result = await extract_ucas(url, client=client)
         self.assertEqual(len(result.rows), 1)
-        self.assertEqual(result.rows[0].program_name, "")
+        self.assertEqual(
+            result.rows[0].program_name,
+            "Accountancy and Finance with Placement",
+        )
+        self.assertEqual(
+            result.rows[0].university_name,
+            "Cardiff Metropolitan University",
+        )
         self.assertEqual(result.rows[0].program_url, url)
         self.assertEqual(
             result.rows[0].fee.international_fee_amount,
-            18750,
+            16000,
+        )
+        self.assertEqual(result.rows[0].ucas_tariff_min, 112)
+        self.assertEqual(
+            result.rows[0].ucas_tariff_source,
+            "detail_entry_requirements_ucas_tariff",
         )
         self.assertEqual(
             result.diagnostics["paginationStoppedReason"],
@@ -1260,10 +1325,10 @@ class UcasStaticExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.diagnostics["detailFeePagesAttempted"], 1)
         self.assertEqual(result.diagnostics["detailFeePagesSucceeded"], 1)
         self.assertEqual(result.diagnostics["feePageStats"][0]["fetchStatus"], "fetched")
-        self.assertFalse(result.diagnostics["ucasComplete"])
+        self.assertTrue(result.diagnostics["ucasComplete"])
         self.assertEqual(
             result.diagnostics["ucasValidationStatus"],
-            "missing_required_fields",
+            "complete",
         )
 
 
