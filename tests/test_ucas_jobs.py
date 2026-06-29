@@ -1,6 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from tests.test_depth_one import _install_import_stubs
 
@@ -42,6 +43,9 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.status, "queued")
         self.assertEqual(job.phase, "listing")
         self.assertTrue(job.normalized_seed_url.endswith("page=1"))
+        self.assertEqual(job.listing_queue, [job.normalized_seed_url])
+        self.assertEqual(job.next_listing_url, job.normalized_seed_url)
+        self.assertEqual(job.fee_queue, [])
         self.assertTrue(job.status_payload()["diagnostics"]["ucasJobMode"])
 
     async def test_listing_step_saves_rows_and_queues_fee_urls(self):
@@ -80,6 +84,84 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(reloaded)
         self.assertEqual(len(reloaded.course_rows), 2)
         self.assertEqual(len(reloaded.fee_queue), 2)
+
+    async def test_listing_page_discovers_next_page_before_fee_phase(self):
+        page_one = synthetic_listing_page(
+            total=44,
+            current_page=1,
+            total_pages=2,
+            start_index=1,
+            card_count=24,
+        )
+        client = _FakeUcasClient(
+            lambda url: _FakeResponse(page_one, url=url)
+        )
+        job = create_ucas_job(UCAS_SEED)
+
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=1,
+        )
+
+        self.assertEqual(job.phase, "listing")
+        self.assertEqual(len(job.listing_queue), 1)
+        self.assertEqual(
+            parse_qs(urlparse(job.listing_queue[0]).query)["page"],
+            ["2"],
+        )
+        self.assertEqual(len(job.fee_queue), 24)
+        self.assertEqual(job.fee_attempted_count, 0)
+        diagnostics = job.status_payload()["diagnostics"]
+        self.assertEqual(diagnostics["listingQueueLength"], 1)
+        self.assertTrue(diagnostics["page2FiltersPreserved"])
+        self.assertEqual(
+            parse_qs(urlparse(diagnostics["generatedPage2Url"]).query)[
+                "refinementList[providers][0]"
+            ],
+            ["Example"],
+        )
+
+    async def test_listing_queue_finishes_before_fee_queue_starts(self):
+        pages = {
+            1: synthetic_listing_page(
+                total=44,
+                current_page=1,
+                total_pages=2,
+                start_index=1,
+                card_count=24,
+            ),
+            2: synthetic_listing_page(
+                total=44,
+                current_page=2,
+                total_pages=2,
+                start_index=25,
+                card_count=20,
+            ),
+        }
+
+        def handler(url):
+            page = int(parse_qs(urlparse(url).query)["page"][0])
+            return _FakeResponse(pages[page], url=url)
+
+        client = _FakeUcasClient(handler)
+        job = create_ucas_job(UCAS_SEED)
+
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=2,
+        )
+
+        self.assertEqual(job.phase, "fee")
+        self.assertEqual(job.listing_queue, [])
+        self.assertEqual(job.listing_pages_fetched, 2)
+        self.assertEqual(len(job.course_rows), 44)
+        self.assertEqual(len(job.fee_queue), 44)
+        self.assertEqual(job.fee_attempted_count, 0)
+        self.assertTrue(all("/explore/search/" in call for call in client.calls))
 
     async def test_fee_pages_are_fetched_sequentially_with_listing_referer(self):
         listing_html = synthetic_listing_page(
@@ -245,6 +327,92 @@ class UcasBackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.calls[0], client.calls[1])
         self.assertEqual(job.listing_pages_fetched, 1)
         self.assertEqual(job.phase, "fee")
+
+    async def test_page_two_rate_limit_waits_without_cancelling_or_restarting(self):
+        page_one = synthetic_listing_page(
+            total=44,
+            current_page=1,
+            total_pages=2,
+            start_index=1,
+            card_count=24,
+        )
+        page_two = synthetic_listing_page(
+            total=44,
+            current_page=2,
+            total_pages=2,
+            start_index=25,
+            card_count=20,
+        )
+        page_two_should_rate_limit = True
+
+        def handler(url):
+            nonlocal page_two_should_rate_limit
+            page = int(parse_qs(urlparse(url).query)["page"][0])
+            if page == 1:
+                return _FakeResponse(page_one, url=url)
+            if page_two_should_rate_limit:
+                return _FakeResponse(
+                    "too many requests",
+                    status_code=429,
+                    url=url,
+                    headers={"Retry-After": "1"},
+                )
+            return _FakeResponse(page_two, url=url)
+
+        client = _FakeUcasClient(handler)
+        job = create_ucas_job(UCAS_SEED)
+
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=1,
+        )
+        page_two_url = job.listing_queue[0]
+
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=1,
+        )
+
+        self.assertIn(job.status, {"waiting", "rate_limited"})
+        self.assertNotEqual(job.status, "cancelled")
+        self.assertEqual(job.phase, "listing")
+        self.assertEqual(job.current_listing_page, 2)
+        self.assertEqual(job.listing_queue[0], page_two_url)
+        self.assertEqual(len(job.course_rows), 24)
+        self.assertEqual(job.fee_attempted_count, 0)
+        diagnostics = job.status_payload()["diagnostics"]
+        self.assertTrue(diagnostics["waiting"])
+        self.assertTrue(diagnostics["ucasRateLimited"])
+        self.assertTrue(diagnostics["paginationBlocked"])
+        self.assertEqual(diagnostics["currentListingUrl"], page_two_url)
+        self.assertEqual(
+            diagnostics["paginationStoppedReason"],
+            "rate_limited_waiting_for_retry",
+        )
+
+        page_two_should_rate_limit = False
+        job.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await run_ucas_job(
+            job,
+            client=client,
+            enable_delays=False,
+            max_steps=1,
+        )
+
+        listing_calls = [
+            call for call in client.calls if "/explore/search/" in call
+        ]
+        self.assertEqual(
+            listing_calls,
+            [job.normalized_seed_url, page_two_url, page_two_url],
+        )
+        self.assertEqual(job.listing_pages_fetched, 2)
+        self.assertEqual(job.phase, "fee")
+        self.assertEqual(len(job.course_rows), 44)
 
     async def test_repeated_fee_rate_limit_marks_remaining_rows_partial(self):
         listing_html = synthetic_listing_page(

@@ -18,6 +18,7 @@ import uuid
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
@@ -47,6 +48,7 @@ from processing.ucas import (
     UcasFeeData,
     build_ucas_page_url,
     fetch_ucas_document,
+    initial_ucas_page,
     is_ucas_url,
     normalize_ucas_course_url,
     normalize_ucas_listing_seed_url,
@@ -68,6 +70,7 @@ UCAS_JOB_FINAL_FEE_STATUSES = {
     "fee_table_present_no_amount",
     "no_fee_amount_supplied",
 }
+UCAS_JOB_TERMINAL_STATUSES = {"complete", "partial", "failed", "cancelled"}
 
 
 def _now() -> datetime:
@@ -115,6 +118,77 @@ def _random_delay(current: float, minimum: float, maximum: float) -> float:
     if upper <= lower:
         return lower
     return random.uniform(lower, upper)
+
+
+def _url_key(url: str) -> str:
+    return str(url or "").strip().lower()
+
+
+def _listing_page_number(url: str) -> int:
+    return initial_ucas_page(str(url or ""))
+
+
+def _query_items_without_page(url: str) -> list[tuple[str, str]]:
+    return [
+        (str(key), str(value))
+        for key, value in parse_qsl(
+            urlparse(str(url or "")).query,
+            keep_blank_values=True,
+        )
+        if key.lower() != "page"
+    ]
+
+
+def _filters_preserved(original_url: str, generated_url: str) -> bool:
+    return sorted(_query_items_without_page(original_url)) == sorted(
+        _query_items_without_page(generated_url)
+    )
+
+
+def _provider_filter_items(url: str) -> list[tuple[str, str]]:
+    items = []
+    for key, value in _query_items_without_page(url):
+        key_l = key.lower()
+        if (
+            "provider" in key_l
+            or "university" in key_l
+            or "institution" in key_l
+        ):
+            items.append((key, value))
+    return items
+
+
+def _provider_filter_preserved(
+    original_url: str,
+    generated_url: str,
+) -> Optional[bool]:
+    original_items = sorted(_provider_filter_items(original_url))
+    if not original_items:
+        return None
+    return original_items == sorted(_provider_filter_items(generated_url))
+
+
+def _listing_url_context(seed_url: str, normalized_seed_url: str, url: str) -> dict:
+    return {
+        "originalSeedUrl": seed_url,
+        "normalizedSeedUrl": normalized_seed_url,
+        "listingUrl": url,
+        "allOriginalFiltersPreserved": _filters_preserved(seed_url, url),
+        "providerFilterPreserved": _provider_filter_preserved(seed_url, url),
+        "coursesBetaUsed": "/explore/search/courses-beta"
+        in (urlparse(str(url or "")).path or ""),
+    }
+
+
+def _delete_ucas_job_checkpoint(job_id: str) -> None:
+    if not UCAS_JOB_CHECKPOINTING_ENABLED:
+        return
+    for path in (_checkpoint_path(job_id), f"{_checkpoint_path(job_id)}.tmp"):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def _checkpoint_dir() -> str:
@@ -182,7 +256,10 @@ class UcasJob:
     listing_pages_fetched: int = 0
     listing_pages_completed: int = 0
     current_listing_page: int = 1
+    current_listing_url: str = ""
     next_listing_url: str = ""
+    listing_queue: list[str] = field(default_factory=list)
+    completed_listing_urls: set[str] = field(default_factory=set)
     course_rows: list[UcasCourseRecord] = field(default_factory=list)
     unique_course_urls: set[str] = field(default_factory=set)
     fee_queue: list[str] = field(default_factory=list)
@@ -196,6 +273,7 @@ class UcasJob:
     last_rate_limit_status: Optional[int] = None
     last_rate_limit_at: Optional[datetime] = None
     next_retry_at: Optional[datetime] = None
+    last_successful_request_at: Optional[datetime] = None
     listing_retry_counts: dict[str, int] = field(default_factory=dict)
     fee_retry_counts: dict[str, int] = field(default_factory=dict)
     listing_page_stats: list[dict] = field(default_factory=list)
@@ -257,7 +335,11 @@ class UcasJob:
             "listing_pages_fetched": self.listing_pages_fetched,
             "listing_pages_completed": self.listing_pages_completed,
             "current_listing_page": self.current_listing_page,
+            "current_listing_url": self.current_listing_url,
             "next_listing_url": self.next_listing_url,
+            "listing_queue_size": len(self.listing_queue),
+            "listing_queue": list(self.listing_queue),
+            "completed_listing_urls": sorted(self.completed_listing_urls),
             "rows_collected": len(self.course_rows),
             "unique_course_urls": len(self.unique_course_urls),
             "fee_queue_size": len(self.fee_queue),
@@ -272,12 +354,37 @@ class UcasJob:
             "last_rate_limit_status": self.last_rate_limit_status,
             "last_rate_limit_at": _iso(self.last_rate_limit_at),
             "next_retry_at": _iso(self.next_retry_at),
+            "last_successful_request_at": _iso(self.last_successful_request_at),
             "warnings": list(self.warnings),
             "errors": list(self.errors),
             "diagnostics": self.build_diagnostics(),
         }
 
     def build_diagnostics(self) -> dict:
+        complete = self.is_complete()
+        waiting = bool(
+            self.status == "waiting"
+            or (
+                self.next_retry_at is not None
+                and self.next_retry_at > _now()
+                and self.status in {"waiting", "rate_limited"}
+            )
+        )
+        ucas_rate_limited = bool(
+            self.diagnostics.get("ucasRateLimited")
+            or self.status in {"waiting", "rate_limited"}
+            or self.last_rate_limit_at is not None
+        )
+        current_listing_url = (
+            self.current_listing_url
+            or self.next_listing_url
+            or (self.listing_queue[0] if self.listing_queue else "")
+        )
+        current_delay = (
+            self.current_listing_delay_seconds
+            if self.phase == "listing"
+            else self.current_fee_delay_seconds
+        )
         fee_pending = sum(
             1
             for row in self.course_rows
@@ -303,10 +410,18 @@ class UcasJob:
             "seedUrl": self.seed_url,
             "normalizedSeedUrl": self.normalized_seed_url,
             "jobId": self.job_id,
+            "jobStatus": self.status,
+            "jobPhase": self.phase,
             "status": self.status,
             "phase": self.phase,
+            "ucasSeedType": ucas_seed_type(self.seed_url),
+            "ucasComplete": complete,
+            "partial": not complete,
+            "waiting": waiting,
+            "ucasRateLimited": ucas_rate_limited,
             "expectedResultCount": self.expected_result_count,
             "expectedTotalPages": self.expected_total_pages,
+            "rowsCollected": len(self.course_rows),
             "rowsOutput": len(self.course_rows),
             "uniqueCourses": len(self.unique_course_urls),
             "listingPagesAttempted": self.listing_pages_attempted,
@@ -314,8 +429,15 @@ class UcasJob:
             "listingPagesCompleted": self.listing_pages_completed,
             "listingPagesParsed": self.listing_pages_fetched,
             "currentListingPage": self.current_listing_page,
+            "currentListingUrl": current_listing_url,
             "nextListingUrl": self.next_listing_url,
+            "listingQueueLength": len(self.listing_queue),
+            "listingQueueSize": len(self.listing_queue),
+            "listingQueue": list(self.listing_queue),
+            "completedListingUrls": sorted(self.completed_listing_urls),
+            "feeQueueLength": len(self.fee_queue),
             "feeQueueSize": len(self.fee_queue),
+            "feeQueue": list(self.fee_queue),
             "currentFeeUrl": self.current_fee_url,
             "feeDetailsAttempted": self.fee_attempted_count,
             "feeDetailsFetched": fee_details_fetched,
@@ -341,9 +463,15 @@ class UcasJob:
             "lastRateLimitUrl": self.last_rate_limit_url,
             "lastRateLimitStatus": self.last_rate_limit_status,
             "lastRateLimitAt": _iso(self.last_rate_limit_at),
+            "rateLimitHttpStatus": self.last_rate_limit_status,
+            "rateLimitAttemptCount": self.rate_limited_count,
             "nextRetryAt": _iso(self.next_retry_at),
+            "lastSuccessfulRequestAt": _iso(self.last_successful_request_at),
+            "currentDelaySeconds": current_delay,
             "currentListingDelay": self.current_listing_delay_seconds,
+            "currentListingDelaySeconds": self.current_listing_delay_seconds,
             "currentFeeDelay": self.current_fee_delay_seconds,
+            "currentFeeDelaySeconds": self.current_fee_delay_seconds,
             "successStreak": self.success_streak,
             "delayAdjustmentReason": self.delay_adjustment_reason,
             "retryCountForCurrentUrl": int(
@@ -428,7 +556,10 @@ def _job_to_checkpoint(job: UcasJob) -> dict:
         "listing_pages_fetched": job.listing_pages_fetched,
         "listing_pages_completed": job.listing_pages_completed,
         "current_listing_page": job.current_listing_page,
+        "current_listing_url": job.current_listing_url,
         "next_listing_url": job.next_listing_url,
+        "listing_queue": list(job.listing_queue),
+        "completed_listing_urls": sorted(job.completed_listing_urls),
         "course_rows": [asdict(row) for row in job.course_rows],
         "unique_course_urls": sorted(job.unique_course_urls),
         "fee_queue": list(job.fee_queue),
@@ -442,6 +573,7 @@ def _job_to_checkpoint(job: UcasJob) -> dict:
         "last_rate_limit_status": job.last_rate_limit_status,
         "last_rate_limit_at": _iso(job.last_rate_limit_at),
         "next_retry_at": _iso(job.next_retry_at),
+        "last_successful_request_at": _iso(job.last_successful_request_at),
         "listing_retry_counts": dict(job.listing_retry_counts),
         "fee_retry_counts": dict(job.fee_retry_counts),
         "listing_page_stats": list(job.listing_page_stats),
@@ -492,7 +624,12 @@ def _job_from_checkpoint(payload: dict) -> UcasJob:
         listing_pages_fetched=int(payload.get("listing_pages_fetched", 0) or 0),
         listing_pages_completed=int(payload.get("listing_pages_completed", 0) or 0),
         current_listing_page=int(payload.get("current_listing_page", 1) or 1),
+        current_listing_url=str(payload.get("current_listing_url", "") or ""),
         next_listing_url=str(payload.get("next_listing_url", "") or ""),
+        listing_queue=list(payload.get("listing_queue", []) or []),
+        completed_listing_urls=set(
+            payload.get("completed_listing_urls", []) or []
+        ),
         course_rows=[
             _row_from_dict(row) for row in payload.get("course_rows", []) or []
         ],
@@ -508,6 +645,9 @@ def _job_from_checkpoint(payload: dict) -> UcasJob:
         last_rate_limit_status=payload.get("last_rate_limit_status"),
         last_rate_limit_at=_parse_dt(payload.get("last_rate_limit_at")),
         next_retry_at=_parse_dt(payload.get("next_retry_at")),
+        last_successful_request_at=_parse_dt(
+            payload.get("last_successful_request_at")
+        ),
         listing_retry_counts=dict(payload.get("listing_retry_counts", {}) or {}),
         fee_retry_counts=dict(payload.get("fee_retry_counts", {}) or {}),
         listing_page_stats=list(payload.get("listing_page_stats", []) or []),
@@ -550,6 +690,12 @@ def _job_from_checkpoint(payload: dict) -> UcasJob:
             for row in job.course_rows
             if row.program_url
         }
+    if job.phase == "listing" and not job.listing_queue and job.next_listing_url:
+        job.listing_queue = [job.next_listing_url]
+    if job.phase == "listing" and job.listing_queue:
+        job.next_listing_url = job.listing_queue[0]
+        job.current_listing_url = job.next_listing_url
+        job.current_listing_page = _listing_page_number(job.next_listing_url)
     return job
 
 
@@ -617,7 +763,9 @@ def create_ucas_job(seed_url: str) -> UcasJob:
         job_id=str(uuid.uuid4()),
         seed_url=seed,
         normalized_seed_url=normalized,
+        current_listing_url=normalized if seed_type == "listing" else "",
         next_listing_url=normalized if seed_type == "listing" else "",
+        listing_queue=[normalized] if seed_type == "listing" else [],
         phase="listing" if seed_type == "listing" else "fee",
     )
     if seed_type == "detail":
@@ -650,6 +798,7 @@ def cancel_ucas_job(job_id: str) -> Optional[UcasJob]:
     job.status = "cancelled"
     job.completed_at = _now()
     job.touch()
+    _delete_ucas_job_checkpoint(job.job_id)
     task = _tasks.pop(job.job_id, None)
     if task and not task.done():
         task.cancel()
@@ -690,7 +839,9 @@ def _planned_delay(job: UcasJob, phase: str) -> float:
 
 
 def _record_successful_request(job: UcasJob, phase: str) -> None:
+    job.last_successful_request_at = _now()
     job.success_streak += 1
+    job.diagnostics["waiting"] = False
     threshold = max(1, int(UCAS_SUCCESS_STREAK_TO_SPEED_UP))
     if job.success_streak % threshold != 0:
         job.delay_adjustment_reason = f"{phase}_success"
@@ -745,6 +896,19 @@ def _set_waiting_for_rate_limit(
     job.last_rate_limit_status = getattr(exc, "status_code", None)
     job.last_rate_limit_at = detected_at
     job.next_retry_at = detected_at + timedelta(seconds=delay_seconds)
+    job.phase = phase
+    if phase == "listing":
+        job.current_listing_url = url
+        job.next_listing_url = url
+        if not _listing_queue_contains(job, url):
+            job.listing_queue.insert(0, url)
+        job.current_listing_page = _listing_page_number(url)
+        job.diagnostics["paginationBlocked"] = True
+        job.diagnostics["paginationStoppedReason"] = (
+            "rate_limited_waiting_for_retry"
+        )
+    else:
+        job.current_fee_url = url
     job.status = (
         "waiting"
         if attempt_number < max(1, int(UCAS_JOB_MAX_RETRIES_PER_URL))
@@ -762,10 +926,12 @@ def _set_waiting_for_rate_limit(
         None,
     )
     job.diagnostics["rateLimitAttemptForUrl"] = attempt_number
+    job.diagnostics["rateLimitAttemptCount"] = job.rate_limited_count
     job.diagnostics["rateLimitBackoffSeconds"] = delay_seconds
     job.diagnostics["rateLimitBackoffApplied"] = delay_seconds > 0
     job.diagnostics["rateLimitHttpStatus"] = getattr(exc, "status_code", None)
     job.diagnostics["ucasRateLimited"] = True
+    job.diagnostics["waiting"] = True
     job.diagnostics["nextRetryAt"] = _iso(job.next_retry_at)
     if phase == "fee":
         job.diagnostics["feePhaseStoppedReason"] = (
@@ -790,49 +956,129 @@ def _set_waiting_for_rate_limit(
     job.touch()
 
 
+def _sync_listing_head(job: UcasJob) -> None:
+    if job.phase == "listing" and job.listing_queue:
+        job.next_listing_url = job.listing_queue[0]
+        job.current_listing_url = job.next_listing_url
+        job.current_listing_page = _listing_page_number(job.next_listing_url)
+        return
+    if job.phase != "listing" or not job.listing_queue:
+        job.next_listing_url = ""
+        if job.phase != "listing":
+            job.current_listing_url = ""
+
+
+def _listing_queue_contains(job: UcasJob, url: str) -> bool:
+    key = _url_key(url)
+    return any(_url_key(item) == key for item in job.listing_queue)
+
+
+def _enqueue_listing_page(job: UcasJob, page_number: int) -> bool:
+    if page_number < 1:
+        return False
+    url = build_ucas_page_url(job.normalized_seed_url, page_number)
+    key = _url_key(url)
+    if key in {_url_key(item) for item in job.completed_listing_urls}:
+        return False
+    if _listing_queue_contains(job, url):
+        return False
+    job.listing_queue.append(url)
+    return True
+
+
+def _mark_listing_complete(job: UcasJob, url: str) -> None:
+    key = _url_key(url)
+    job.completed_listing_urls.add(url)
+    if job.listing_queue and _url_key(job.listing_queue[0]) == key:
+        job.listing_queue.pop(0)
+        return
+    job.listing_queue = [
+        queued for queued in job.listing_queue if _url_key(queued) != key
+    ]
+
+
+def _stop_listing_with_partial(
+    job: UcasJob,
+    *,
+    reason: str,
+    warning: str = "",
+) -> None:
+    if job.listing_queue:
+        job.diagnostics["unprocessedListingQueueAtStop"] = list(job.listing_queue)
+    job.listing_queue.clear()
+    job.next_listing_url = ""
+    job.current_listing_url = ""
+    job.phase = "fee"
+    job.diagnostics["listingIncomplete"] = True
+    job.diagnostics["paginationStoppedReason"] = reason
+    if warning and warning not in job.warnings:
+        job.warnings.append(warning)
+
+
 async def _fetch_listing_step(
     job: UcasJob,
     client: httpx.AsyncClient,
     *,
     enable_delays: bool,
 ) -> None:
-    if not job.next_listing_url:
+    if job.phase == "listing" and not job.listing_queue and job.next_listing_url:
+        job.listing_queue.append(job.next_listing_url)
+    _sync_listing_head(job)
+    if not job.listing_queue:
         job.phase = "fee"
+        job.next_listing_url = ""
+        job.current_listing_url = ""
         job.touch()
         return
-    page_url = job.next_listing_url
-    page_number = job.current_listing_page
+    page_url = job.listing_queue[0]
+    page_number = _listing_page_number(page_url)
+    job.current_listing_url = page_url
+    job.next_listing_url = page_url
+    job.current_listing_page = page_number
     if page_number > max(1, int(UCAS_JOB_MAX_PAGES)):
-        job.phase = "fee"
-        job.diagnostics["listingIncomplete"] = True
-        job.diagnostics["paginationStoppedReason"] = "max_pages"
-        job.warnings.append("UCAS job reached the configured listing page cap.")
+        _stop_listing_with_partial(
+            job,
+            reason="max_pages",
+            warning="UCAS job reached the configured listing page cap.",
+        )
         job.touch()
         return
     if len(job.unique_course_urls) >= max(1, int(UCAS_JOB_MAX_COURSES)):
-        job.phase = "fee"
-        job.diagnostics["listingIncomplete"] = True
-        job.diagnostics["paginationStoppedReason"] = "max_courses"
-        job.warnings.append("UCAS job reached the configured course cap.")
+        _stop_listing_with_partial(
+            job,
+            reason="max_courses",
+            warning="UCAS job reached the configured course cap.",
+        )
         job.touch()
         return
 
     stat = {
         "pageNumber": page_number,
         "pageUrl": page_url,
+        "fetchAttempted": True,
         "fetchStatus": "attempted",
         "httpStatus": None,
+        "finalUrl": "",
         "securityPageDetected": False,
+        "securityReason": "",
         "retryCountForUrl": int(job.listing_retry_counts.get(page_url, 0) or 0),
         "retryCount": int(job.listing_retry_counts.get(page_url, 0) or 0),
         "backoffApplied": False,
         "configuredDelaySeconds": job.current_listing_delay_seconds,
         "plannedDelaySeconds": 0,
         "delayAppliedSeconds": 0,
+        "cardsSeen": 0,
         "cardsParsed": 0,
+        "uniqueCourseUrlsParsed": 0,
+        "duplicateCourseUrls": 0,
+        "discoveredCourseUrls": [],
+        "discoveredListingUrls": [],
         "parserWarnings": [],
         "parserErrors": [],
     }
+    stat.update(
+        _listing_url_context(job.seed_url, job.normalized_seed_url, page_url)
+    )
     job.listing_pages_attempted += 1
     try:
         delay_seconds = _planned_delay(job, "listing")
@@ -850,8 +1096,12 @@ async def _fetch_listing_step(
     except Exception as exc:
         stat["fetchStatus"] = "rate_limited" if _is_rate_limit_error(exc) else "failed"
         stat["httpStatus"] = getattr(exc, "status_code", None)
+        stat["finalUrl"] = str(getattr(exc, "final_url", "") or "")
         stat["securityPageDetected"] = bool(
             getattr(exc, "security_detected", False)
+        )
+        stat["securityReason"] = str(
+            getattr(exc, "security_reason", "") or ""
         )
         stat["backoffApplied"] = bool(_is_rate_limit_error(exc))
         stat["error"] = str(exc)[:300]
@@ -865,10 +1115,13 @@ async def _fetch_listing_step(
                 retry_counts=job.listing_retry_counts,
             )
             return
-        job.errors.append(f"UCAS listing fetch failed: {str(exc)[:300]}")
-        job.phase = "fee"
-        job.diagnostics["listingIncomplete"] = True
-        job.diagnostics["paginationStoppedReason"] = "listing_fetch_failed"
+        message = f"UCAS listing fetch failed: {str(exc)[:300]}"
+        job.errors.append(message)
+        _stop_listing_with_partial(
+            job,
+            reason="listing_fetch_failed",
+            warning=message,
+        )
         job.touch()
         return
 
@@ -876,17 +1129,31 @@ async def _fetch_listing_step(
     _record_successful_request(job, "listing")
     job.last_listing_url = document.final_url or page_url
     parsed = parse_ucas_listing_page(document.html, page_url, page_number)
+    parsed_course_urls = [
+        normalize_ucas_course_url(row.program_url, page_url)
+        for row in parsed.rows
+        if row.program_url
+    ]
+    duplicate_rows_on_page = sum(
+        1 for url in parsed_course_urls if url in job.unique_course_urls
+    )
     stat.update(
         {
             "fetchStatus": "fetched",
             "httpStatus": document.status_code,
             "finalUrl": document.final_url,
+            "cardsSeen": parsed.cards_seen,
             "cardsParsed": len(parsed.rows),
+            "uniqueCourseUrlsParsed": len(set(parsed_course_urls)),
+            "duplicateCourseUrls": duplicate_rows_on_page,
+            "discoveredCourseUrls": sorted(set(parsed_course_urls)),
             "parserWarnings": list(parsed.parser_warnings),
             "parserErrors": list(parsed.parser_errors),
             "expectedResultCount": parsed.expected_result_count,
             "lastPage": parsed.last_page,
             "nextPageNumber": parsed.next_page_number,
+            "paginationPageNumbers": list(parsed.pagination_page_numbers),
+            "paginationSignalSource": parsed.pagination_signal_source,
         }
     )
     job.listing_page_stats.append(stat)
@@ -900,6 +1167,20 @@ async def _fetch_listing_step(
     elif job.expected_result_count and parsed.cards_seen:
         job.expected_total_pages = math.ceil(
             job.expected_result_count / parsed.cards_seen
+        )
+    if page_number == 1:
+        page_two_url = build_ucas_page_url(job.normalized_seed_url, 2)
+        job.diagnostics["generatedPage2Url"] = page_two_url
+        job.diagnostics["page2FiltersPreserved"] = _filters_preserved(
+            job.seed_url,
+            page_two_url,
+        )
+        job.diagnostics["page2ProviderFilterPreserved"] = (
+            _provider_filter_preserved(job.seed_url, page_two_url)
+        )
+        job.diagnostics["coursesBetaUsed"] = (
+            "/explore/search/courses-beta"
+            in (urlparse(job.normalized_seed_url).path or "")
         )
 
     new_rows = 0
@@ -921,33 +1202,70 @@ async def _fetch_listing_step(
         if len(job.unique_course_urls) >= max(1, int(UCAS_JOB_MAX_COURSES)):
             break
 
+    _mark_listing_complete(job, page_url)
+
+    discovered_listing_urls: list[str] = []
+    candidate_pages: set[int] = set(parsed.pagination_page_numbers)
+    if parsed.next_page_number is not None:
+        candidate_pages.add(parsed.next_page_number)
+    if job.expected_total_pages is not None:
+        candidate_pages.update(range(1, int(job.expected_total_pages) + 1))
+    elif not candidate_pages and parsed.cards_seen >= 24:
+        candidate_pages.add(page_number + 1)
+    page_cap = max(1, int(UCAS_JOB_MAX_PAGES))
+    for candidate_page in sorted(candidate_pages):
+        if candidate_page <= page_number or candidate_page > page_cap:
+            continue
+        before = list(job.listing_queue)
+        if _enqueue_listing_page(job, candidate_page):
+            discovered_listing_urls.append(
+                build_ucas_page_url(job.normalized_seed_url, candidate_page)
+            )
+        else:
+            job.listing_queue = before
+    stat["discoveredListingUrls"] = discovered_listing_urls
+    job.diagnostics["lastDiscoveredListingUrls"] = discovered_listing_urls
+
     if not parsed.rows:
         job.warnings.append("UCAS listing page produced no course rows.")
         if (parsed.expected_result_count or job.expected_result_count) != 0:
-            job.diagnostics["listingIncomplete"] = True
-            job.diagnostics["paginationStoppedReason"] = "no_course_rows"
-        job.phase = "fee"
+            _stop_listing_with_partial(job, reason="no_course_rows")
+        else:
+            job.phase = "fee"
     elif (
         job.expected_result_count is not None
         and len(job.unique_course_urls) >= job.expected_result_count
     ):
         job.phase = "fee"
+        job.listing_queue.clear()
     elif parsed.last_page is not None and page_number >= parsed.last_page:
         job.phase = "fee"
+        job.listing_queue.clear()
     elif len(job.unique_course_urls) >= max(1, int(UCAS_JOB_MAX_COURSES)):
-        job.phase = "fee"
-        job.diagnostics["listingIncomplete"] = True
-        job.diagnostics["paginationStoppedReason"] = "max_courses"
-    else:
-        next_page = parsed.next_page_number or page_number + 1
-        job.current_listing_page = next_page
-        job.next_listing_url = build_ucas_page_url(
-            job.normalized_seed_url,
-            next_page,
+        _stop_listing_with_partial(job, reason="max_courses")
+    elif (
+        job.expected_total_pages is not None
+        and page_number >= page_cap
+        and len(job.unique_course_urls) < (job.expected_result_count or 10**12)
+    ):
+        _stop_listing_with_partial(
+            job,
+            reason="max_pages",
+            warning="UCAS job reached the configured listing page cap.",
         )
+    elif not job.listing_queue:
+        job.phase = "fee"
+    else:
+        job.phase = "listing"
     if job.phase == "fee":
+        job.listing_queue.clear()
         job.next_listing_url = ""
+        job.current_listing_url = ""
+    else:
+        _sync_listing_head(job)
     job.diagnostics["lastListingRowsAdded"] = new_rows
+    job.diagnostics["listingQueueLength"] = len(job.listing_queue)
+    job.diagnostics["feeQueueLength"] = len(job.fee_queue)
     job.touch()
 
 
@@ -1109,8 +1427,15 @@ async def _fetch_fee_step(
 
 def _finalize_job(job: UcasJob) -> None:
     job.phase = "complete"
+    seed_type = ucas_seed_type(job.seed_url)
+    page_reconciled = True
+    if seed_type == "listing" and job.expected_total_pages is not None:
+        page_reconciled = job.listing_pages_completed >= int(
+            job.expected_total_pages
+        )
     expected_reconciled = (
         not bool(job.diagnostics.get("listingIncomplete"))
+        and page_reconciled
         and (
             job.expected_result_count is None
             or len(job.unique_course_urls) == job.expected_result_count
@@ -1120,7 +1445,24 @@ def _finalize_job(job: UcasJob) -> None:
         row.fee.fee_status in UCAS_JOB_FINAL_FEE_STATUSES
         for row in job.course_rows
     )
-    if expected_reconciled and all_fees_terminal:
+    direct_detail_valid = True
+    if seed_type == "detail":
+        missing = []
+        if not job.course_rows or not job.course_rows[0].program_name:
+            missing.append("program_name")
+        if not job.course_rows or not job.course_rows[0].program_url:
+            missing.append("program_url")
+        if not job.course_rows or not job.course_rows[0].fee.fee_status:
+            missing.append("fee_status")
+        direct_detail_valid = not missing
+        if missing:
+            job.diagnostics["directDetailMissingRequiredFields"] = missing
+            job.warnings.append(
+                "UCAS direct detail parsing missed required field(s): "
+                + ", ".join(missing)
+                + "."
+            )
+    if expected_reconciled and all_fees_terminal and direct_detail_valid:
         job.status = "complete"
     else:
         job.status = "partial"
@@ -1134,6 +1476,7 @@ def _finalize_job(job: UcasJob) -> None:
             )
     job.completed_at = _now()
     job.touch()
+    _delete_ucas_job_checkpoint(job.job_id)
 
 
 async def run_ucas_job(
@@ -1152,6 +1495,7 @@ async def run_ucas_job(
     if job.cancel_requested or job.status == "cancelled":
         job.status = "cancelled"
         job.touch()
+        _delete_ucas_job_checkpoint(job.job_id)
         return job
     owns_client = client is None
     if client is None:
@@ -1173,8 +1517,9 @@ async def run_ucas_job(
                 job.status = "cancelled"
                 job.completed_at = _now()
                 job.touch()
+                _delete_ucas_job_checkpoint(job.job_id)
                 return job
-            if job.status in {"complete", "partial", "failed", "cancelled"}:
+            if job.status in UCAS_JOB_TERMINAL_STATUSES:
                 return job
             if job.status in {"waiting", "rate_limited"}:
                 if job.next_retry_at and _now() < job.next_retry_at:
@@ -1186,6 +1531,7 @@ async def run_ucas_job(
                     )
                 job.status = "running"
                 job.next_retry_at = None
+                job.diagnostics["waiting"] = False
             else:
                 job.status = "running"
             job.touch()
@@ -1213,9 +1559,11 @@ async def run_ucas_job(
                 job.touch()
                 return job
 
-            if job.status in {"waiting", "rate_limited"} and not auto_wait:
-                return job
-            if job.status == "rate_limited":
+            if job.status in {"waiting", "rate_limited"}:
+                if not auto_wait:
+                    return job
+                if job.next_retry_at:
+                    continue
                 return job
             if not auto_wait and max_steps is None:
                 return job
