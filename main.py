@@ -125,7 +125,6 @@ from processing.universal_jobs import (
     UniversalCrawlJob,
     UniversalRequestPacer,
     create_universal_job,
-    normalize_universal_url,
 )
 from processing.ucas import (
     build_ucas_crawl_response,
@@ -17966,12 +17965,15 @@ async def crawl(
         universal_job.diagnostics["sourceProvenanceSummary"] = dict(
             diagnostics.sourceProvenanceSummary or {}
         )
-        universal_job.complete(
-            "partial"
-            if diagnostics.completionStatus == "partial"
+        job_terminal_status = (
+            "complete"
+            if diagnostics.completionStatus == "complete"
             else "failed"
             if diagnostics.completionStatus == "failed"
-            else "complete"
+            else "partial"
+        )
+        universal_job.complete(
+            job_terminal_status
         )
         update_universal_diagnostics_from_job(diagnostics, universal_job)
         frontend_diagnostics = build_frontend_diagnostics(
