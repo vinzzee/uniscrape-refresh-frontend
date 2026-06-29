@@ -118,7 +118,14 @@ from processing.page_type import (
     _slug_to_words,
     _looks_like_listing_url,
     _looks_like_specific_program_slug,
+    classify_universal_page_type,
     infer_url_page_kind,
+)
+from processing.universal_jobs import (
+    UniversalCrawlJob,
+    UniversalRequestPacer,
+    create_universal_job,
+    normalize_universal_url,
 )
 from processing.ucas import (
     build_ucas_crawl_response,
@@ -1498,6 +1505,17 @@ def build_frontend_diagnostics(
     ))[:20]
 
     return CrawlFrontendDiagnostics(
+        jobId=diagnostics.jobId,
+        sourceType=diagnostics.sourceType,
+        seedPageType=diagnostics.seedPageType,
+        directDetailMode=diagnostics.directDetailMode,
+        listingRequired=diagnostics.listingRequired,
+        queueCounts=diagnostics.queueCounts,
+        completionStatus=diagnostics.completionStatus,
+        completionReasons=diagnostics.completionReasons,
+        universalComplete=diagnostics.universalComplete,
+        requestPacing=diagnostics.requestPacing,
+        sourceProvenanceSummary=diagnostics.sourceProvenanceSummary,
         extractDetailsRequested=diagnostics.extractDetailsRequested,
         normalExtractionAttempted=diagnostics.normalExtractionAttempted,
         normalExtractionSucceeded=diagnostics.normalExtractionSucceeded,
@@ -1576,6 +1594,14 @@ def build_depth_one_summary_payload(
     if source is None:
         return {}
     return {
+        "jobId": getattr(source, "jobId", ""),
+        "seedPageType": getattr(source, "seedPageType", ""),
+        "directDetailMode": getattr(source, "directDetailMode", False),
+        "listingRequired": getattr(source, "listingRequired", True),
+        "queueCounts": getattr(source, "queueCounts", {}),
+        "completionStatus": getattr(source, "completionStatus", "unknown"),
+        "completionReasons": getattr(source, "completionReasons", []),
+        "requestPacing": getattr(source, "requestPacing", {}),
         "detailRunMode": source.detailRunMode,
         "detailCapRequested": source.detailCapRequested,
         "detailCapApplied": source.detailCapApplied,
@@ -1626,6 +1652,434 @@ def mark_partial(
     update_runtime_diagnostics(diagnostics, runtime)
     if reason and reason not in warnings:
         warnings.append(reason)
+
+
+def _set_extra_field(record, field_name: str, value) -> None:
+    try:
+        setattr(record, field_name, value)
+    except Exception:
+        try:
+            extra = getattr(record, "__pydantic_extra__", None)
+            if isinstance(extra, dict):
+                extra[field_name] = value
+        except Exception:
+            pass
+
+
+def _record_to_dict(record) -> dict:
+    if hasattr(record, "model_dump"):
+        return record.model_dump()
+    if isinstance(record, dict):
+        return dict(record)
+    return {}
+
+
+def _row_primary_url(record, extraction_mode: str) -> str:
+    if extraction_mode == "catalog":
+        return str(getattr(record, "courseUrl", "") or "")
+    return str(
+        getattr(record, "url", "")
+        or getattr(record, "programUrl", "")
+        or getattr(record, "programmeUrl", "")
+        or ""
+    )
+
+
+def _row_primary_name(record, extraction_mode: str) -> str:
+    if extraction_mode == "catalog":
+        return str(getattr(record, "courseName", "") or "")
+    return str(
+        getattr(record, "name", "")
+        or getattr(record, "programName", "")
+        or getattr(record, "programmeName", "")
+        or ""
+    )
+
+
+def _candidate_url(candidate: CrawlProgrammeCandidate) -> str:
+    return str(candidate.resolvedUrl or candidate.url or "")
+
+
+def _candidate_name(candidate: CrawlProgrammeCandidate) -> str:
+    return str(candidate.name or "")
+
+
+def _candidate_lookup_key(name: str, url: str) -> tuple[str, str]:
+    return (
+        normalise_candidate_name(name or ""),
+        normalise_crawl_url(url or ""),
+    )
+
+
+def build_direct_detail_candidate_from_seed(
+    *,
+    seed_url: str,
+    page_title: str = "",
+    page_type_reason: str = "",
+    page_type_confidence: int = 0,
+) -> CrawlProgrammeCandidate:
+    title = " ".join(str(page_title or "").split()).strip()
+    if not title:
+        slug_words = _slug_to_words(_last_url_slug(seed_url))
+        title = " ".join(word.capitalize() for word in slug_words)
+    confidence = max(85, int(page_type_confidence or 0))
+    return CrawlProgrammeCandidate(
+        name=title,
+        url=seed_url,
+        resolvedUrl=seed_url,
+        source="seed_detail",
+        sourceUrl=seed_url,
+        confidence=confidence,
+        discoveryConfidence=confidence,
+        candidateKind="programme_detail",
+        routeKind="course_detail",
+        urlKind="direct",
+        reasons=[
+            "seed page classified as programme_detail",
+            page_type_reason or "direct detail seed",
+        ],
+        raw={
+            "directDetailSeed": True,
+            "discoveredFrom": seed_url,
+            "pageTypeSource": "seed_page_classifier",
+            "pageTypeReason": page_type_reason,
+        },
+    )
+
+
+def ensure_direct_detail_seed_candidate(
+    candidates: list[CrawlProgrammeCandidate],
+    *,
+    seed_url: str,
+    page_title: str = "",
+    page_type_reason: str = "",
+    page_type_confidence: int = 0,
+) -> tuple[list[CrawlProgrammeCandidate], bool]:
+    seed_key = normalise_crawl_url(seed_url)
+    for candidate in candidates or []:
+        if normalise_crawl_url(_candidate_url(candidate)) == seed_key:
+            candidate.candidateKind = candidate.candidateKind or "programme_detail"
+            candidate.routeKind = candidate.routeKind or "course_detail"
+            candidate.urlKind = candidate.urlKind or "direct"
+            if "direct_detail_seed" not in (candidate.qualityFlags or []):
+                candidate.qualityFlags = list(
+                    dict.fromkeys(list(candidate.qualityFlags or []) + ["direct_detail_seed"])
+                )
+            return candidates, False
+    direct_candidate = build_direct_detail_candidate_from_seed(
+        seed_url=seed_url,
+        page_title=page_title,
+        page_type_reason=page_type_reason,
+        page_type_confidence=page_type_confidence,
+    )
+    direct_candidate.qualityFlags = ["direct_detail_seed"]
+    return [direct_candidate] + list(candidates or []), True
+
+
+def populate_universal_job_queues(
+    job: UniversalCrawlJob,
+    *,
+    seed_url: str,
+    seed_classification: dict,
+    candidates: list[CrawlProgrammeCandidate],
+    next_sources: Optional[list[CrawlNextSourceCandidate]] = None,
+    support_sources: Optional[list[CrawlSupportSourceCandidate]] = None,
+) -> None:
+    seed_type = str(seed_classification.get("pageType") or "unknown")
+    job.enqueue(
+        seed_url,
+        page_type=seed_type,
+        discovered_from="request_seed",
+        reason=str(seed_classification.get("reason") or ""),
+        source_phase="classification",
+    )
+    for candidate in candidates or []:
+        url = _candidate_url(candidate)
+        if not url:
+            continue
+        job.discovered_programme_candidates.append(
+            {
+                "name": _candidate_name(candidate),
+                "url": url,
+                "source": candidate.source,
+                "sourceUrl": candidate.sourceUrl,
+                "candidateKind": candidate.candidateKind,
+                "routeKind": candidate.routeKind,
+                "confidence": candidate.confidence,
+            }
+        )
+        job.enqueue(
+            url,
+            page_type="programme_detail",
+            discovered_from=(
+                candidate.sourceUrl
+                or (
+                    "request_seed"
+                    if candidate.source == "seed_detail"
+                    else seed_url
+                )
+            ),
+            anchor_text=_candidate_name(candidate),
+            reason="programme candidate selected for detail queue",
+            source_phase="listing",
+            queue_name="detail_queue",
+        )
+    for source in next_sources or []:
+        job.enqueue_classified_url(
+            source.url,
+            anchor_text=source.text,
+            current_page_role=source.sourceKind,
+            discovered_from=source.sourceUrl or seed_url,
+            source_phase="pagination",
+        )
+    for source in support_sources or []:
+        job.enqueue_classified_url(
+            source.url,
+            anchor_text=source.text,
+            current_page_role=source.supportKind,
+            discovered_from=source.sourceUrl or seed_url,
+            source_phase="enrichment",
+        )
+
+
+def update_universal_diagnostics_from_job(
+    diagnostics: CrawlDiagnostics,
+    job: UniversalCrawlJob,
+) -> None:
+    payload = job.diagnostics_payload()
+    diagnostics.jobId = job.job_id
+    diagnostics.sourceType = job.source_type
+    diagnostics.status = job.status
+    diagnostics.phase = job.phase
+    diagnostics.phaseTransitions = list(job.phase_transitions)
+    diagnostics.queueCounts = job.queue_counts()
+    diagnostics.listingQueueLength = len(job.listing_queue)
+    diagnostics.paginationQueueLength = len(job.pagination_queue)
+    diagnostics.detailQueueLength = len(job.detail_queue)
+    diagnostics.enrichmentQueueLength = len(job.enrichment_queue)
+    diagnostics.detailPagesQueued = len(job.detail_queue)
+    diagnostics.enrichmentPagesQueued = len(job.enrichment_queue)
+    diagnostics.universalJob = payload
+
+
+def _critical_fields_for_mode(extraction_mode: str) -> list[str]:
+    if extraction_mode == "catalog":
+        return ["courseName", "courseUrl", "levelOfStudy"]
+    return ["name", "url", "level"]
+
+
+def compute_generic_field_coverage(
+    rows: list,
+    *,
+    extraction_mode: str,
+) -> tuple[dict, list[str]]:
+    critical_fields = _critical_fields_for_mode(extraction_mode)
+    optional_fields = (
+        [
+            "duration",
+            "fees",
+            "location",
+            "modeOfStudy",
+            "ucasEntryRequirements",
+        ]
+        if extraction_mode == "catalog"
+        else [
+            "universityName",
+            "mode",
+            "duration",
+            "location",
+            "fees",
+            "entryRequirements",
+            "englishRequirements",
+            "intake_dates",
+        ]
+    )
+    all_fields = critical_fields + optional_fields
+    rows = list(rows or [])
+    coverage = {}
+    for field_name in all_fields:
+        present = sum(
+            1
+            for row in rows
+            if str(getattr(row, field_name, "") or "").strip()
+        )
+        coverage[field_name] = {
+            "present": present,
+            "missing": max(0, len(rows) - present),
+            "coverage": (present / len(rows)) if rows else 0,
+        }
+    missing_critical = [
+        field_name
+        for field_name in critical_fields
+        if coverage.get(field_name, {}).get("present", 0) < len(rows)
+    ]
+    return coverage, missing_critical
+
+
+def apply_universal_row_provenance(
+    rows: list,
+    *,
+    extraction_mode: str,
+    seed_url: str,
+    candidates: list[CrawlProgrammeCandidate],
+    detail_diagnostics: list[CrawlDetailExtractionDiagnostic],
+    direct_detail_mode: bool,
+    page_type_source: str,
+) -> dict:
+    candidates_by_key = {}
+    for candidate in candidates or []:
+        key = _candidate_lookup_key(
+            _candidate_name(candidate),
+            _candidate_url(candidate),
+        )
+        candidates_by_key[key] = candidate
+    diagnostics_by_url = {
+        normalise_crawl_url(diagnostic.resolvedUrl or diagnostic.candidateUrl or ""): diagnostic
+        for diagnostic in detail_diagnostics or []
+        if diagnostic.resolvedUrl or diagnostic.candidateUrl
+    }
+    rows_with_detail = 0
+    rows_with_listing = 0
+    enrichment_url_count = 0
+    for row in rows or []:
+        row_url = _row_primary_url(row, extraction_mode)
+        row_name = _row_primary_name(row, extraction_mode)
+        candidate = candidates_by_key.get(
+            _candidate_lookup_key(row_name, row_url)
+        )
+        if candidate is None and row_url:
+            candidate = next(
+                (
+                    item for item in candidates or []
+                    if normalise_crawl_url(_candidate_url(item))
+                    == normalise_crawl_url(row_url)
+                ),
+                None,
+            )
+        diagnostic = diagnostics_by_url.get(normalise_crawl_url(row_url))
+        detail_url = (
+            (diagnostic.resolvedUrl or diagnostic.candidateUrl)
+            if diagnostic
+            else row_url
+        )
+        listing_url = (
+            getattr(candidate, "sourceUrl", "")
+            if candidate and candidate.source != "seed_detail"
+            else seed_url
+        )
+        field_sources = {}
+        enrichment_urls = []
+        if diagnostic:
+            field_sources = dict(diagnostic.fieldSources or {})
+            enrichment_urls = [
+                str(link.get("url") or link.get("canonicalUrlWithoutHash") or "")
+                for link in (diagnostic.fieldEnrichmentLinks or [])
+                if link.get("url") or link.get("canonicalUrlWithoutHash")
+            ]
+        _set_extra_field(row, "source_url", seed_url)
+        _set_extra_field(row, "listing_url", listing_url or seed_url)
+        _set_extra_field(row, "detail_url", detail_url or row_url or seed_url)
+        _set_extra_field(row, "enrichment_urls", list(dict.fromkeys(enrichment_urls)))
+        _set_extra_field(row, "field_sources", field_sources)
+        _set_extra_field(
+            row,
+            "discovered_from",
+            (
+                getattr(candidate, "sourceUrl", "")
+                or getattr(candidate, "source", "")
+                or "seed"
+            )
+            if candidate
+            else "seed",
+        )
+        _set_extra_field(row, "page_type_source", page_type_source)
+        _set_extra_field(
+            row,
+            "quality_flags",
+            list(getattr(candidate, "qualityFlags", []) or []) if candidate else [],
+        )
+        _set_extra_field(row, "direct_detail_mode", bool(direct_detail_mode))
+        if detail_url:
+            rows_with_detail += 1
+        if listing_url:
+            rows_with_listing += 1
+        enrichment_url_count += len(enrichment_urls)
+    return {
+        "rowsWithListingUrl": rows_with_listing,
+        "rowsWithDetailUrl": rows_with_detail,
+        "enrichmentUrlReferences": enrichment_url_count,
+        "directDetailMode": bool(direct_detail_mode),
+        "pageTypeSource": page_type_source,
+    }
+
+
+def update_universal_completeness(
+    diagnostics: CrawlDiagnostics,
+    *,
+    rows: list,
+    extraction_mode: str,
+    expected_rows: Optional[int] = None,
+) -> None:
+    rows = list(rows or [])
+    coverage, missing_critical = compute_generic_field_coverage(
+        rows,
+        extraction_mode=normalize_extraction_mode(extraction_mode),
+    )
+    diagnostics.fieldsCoverage = coverage
+    diagnostics.missingCriticalFields = missing_critical
+    diagnostics.expectedRows = expected_rows
+    diagnostics.rowsOutput = len(rows)
+    diagnostics.listingPagesFetched = 1 if diagnostics.seedPageType else 0
+    diagnostics.detailPagesFetched = diagnostics.detailPagesAttempted
+    diagnostics.enrichmentPagesFetched = diagnostics.enrichmentPagesRendered
+    diagnostics.stoppedByRuntimeBudget = bool(
+        diagnostics.runtimeStoppedExecution
+        or diagnostics.runtimeLimitReached
+        or diagnostics.detailStopReason == "max_runtime_ms_exceeded"
+    )
+    diagnostics.stoppedByCap = bool(
+        diagnostics.detailRunMode == "capped"
+        and diagnostics.detailCapApplied
+        and (
+            diagnostics.detailPagesPlanned > diagnostics.detailCapApplied
+            or diagnostics.eligibleDetailCandidateCount > diagnostics.detailCapApplied
+        )
+    )
+    reasons: list[str] = []
+    if not rows:
+        status = "failed"
+        reasons.append("no final rows returned")
+    elif diagnostics.stoppedByRuntimeBudget:
+        status = "partial"
+        reasons.append("runtime budget stopped planned work")
+    elif diagnostics.stoppedByCap:
+        status = "partial"
+        reasons.append("page/detail cap limited planned work")
+    elif diagnostics.detailPagesFailed > 0:
+        status = "partial"
+        reasons.append("one or more detail pages failed")
+    elif diagnostics.detailPagesPlanned and diagnostics.detailPagesAttempted < diagnostics.detailPagesPlanned:
+        status = "partial"
+        reasons.append("not all queued detail pages were attempted")
+    elif expected_rows is not None and len(rows) < expected_rows:
+        status = "partial"
+        reasons.append("rows output lower than expected count")
+    elif expected_rows is None:
+        status = "unknown"
+        reasons.append("expected row count is unknown")
+    else:
+        status = "complete"
+        reasons.append("expected row count reconciled")
+    if missing_critical and rows:
+        reasons.append(
+            "missing critical field(s): " + ", ".join(missing_critical)
+        )
+        if status == "complete":
+            status = "partial"
+    diagnostics.completionStatus = status
+    diagnostics.universalComplete = status == "complete"
+    diagnostics.partial = status == "partial"
+    diagnostics.completionReasons = list(dict.fromkeys(reasons))
 
 
 def build_extraction_response_meta(
@@ -9719,7 +10173,14 @@ async def execute_unique_enrichment_pages(
         "totalRenderElapsedMs": 0,
         "totalModelElapsedMs": 0,
         "totalElapsedMs": 0,
+        "requestPacing": {},
     }
+    enrichment_pacer = UniversalRequestPacer(
+        enabled=bool(int(request.detail_delay_ms or 0) > 0),
+        base_delay_ms=int(request.detail_delay_ms or 0),
+        min_delay_ms=0,
+        max_delay_ms=max(0, min(5000, int(request.detail_delay_ms or 0) * 3)),
+    )
 
     pages = list((plan.get("pages") or {}).values())
     for page_index, page in enumerate(pages):
@@ -9763,6 +10224,7 @@ async def execute_unique_enrichment_pages(
         page_type = str(page.get("sourcePageType") or "support_enrichment")
         render_started = time.monotonic()
         try:
+            await enrichment_pacer.wait(page_url, phase="enrichment")
             render_coro = render_programme_detail_page_for_markdown(
                 context=browser_context,
                 url=page_url,
@@ -10031,6 +10493,7 @@ async def execute_unique_enrichment_pages(
             stats["pagesFailed"] += 1
 
     stats["totalElapsedMs"] = int((time.monotonic() - started) * 1000)
+    stats["requestPacing"] = enrichment_pacer.diagnostics()
     return stats
 
 
@@ -10567,6 +11030,12 @@ async def run_detail_extraction(
     pending_enrichment_inputs: list[dict] = []
     active_context = context
     recovery_contexts: list = []
+    detail_pacer = UniversalRequestPacer(
+        enabled=bool(int(request.detail_delay_ms or 0) > 0),
+        base_delay_ms=int(request.detail_delay_ms or 0),
+        min_delay_ms=0,
+        max_delay_ms=max(0, min(5000, int(request.detail_delay_ms or 0) * 3)),
+    )
 
     def finalize_task(diag: CrawlDetailExtractionDiagnostic, started: float):
         diag.taskElapsedMs = int((time.monotonic() - started) * 1000)
@@ -10667,6 +11136,12 @@ async def run_detail_extraction(
                     raise
 
                 summary.detailRetriesAttempted += 1
+                await detail_pacer.wait(
+                    candidate_url,
+                    phase="detail_retry",
+                    retry=True,
+                )
+                diagnostic.pacingRetryCount += 1
                 fresh_context, browser_restarted = (
                     await recover_detail_browser_context(active_context)
                 )
@@ -10716,6 +11191,10 @@ async def run_detail_extraction(
             continue
 
         diag.status = "running"
+        diag.pacingDelayAppliedMs = await detail_pacer.wait(
+            resolved_url,
+            phase="detail",
+        )
         summary.attempted += 1
         summary.detailPagesVisited += 1
 
@@ -10738,11 +11217,6 @@ async def run_detail_extraction(
             summary.detailPagesFailed += 1
             summary.failedStage = "detail_render"
             summary.failedTaskUrl = resolved_url
-            if request.detail_delay_ms and idx < len(selected_tasks) - 1:
-                try:
-                    await asyncio.sleep(int(request.detail_delay_ms) / 1000)
-                except Exception:
-                    pass
             finalize_task(diag, task_started)
             continue
         except Exception as e:
@@ -10754,11 +11228,6 @@ async def run_detail_extraction(
             summary.detailPagesFailed += 1
             summary.failedStage = "detail_render"
             summary.failedTaskUrl = resolved_url
-            if request.detail_delay_ms and idx < len(selected_tasks) - 1:
-                try:
-                    await asyncio.sleep(int(request.detail_delay_ms) / 1000)
-                except Exception:
-                    pass
             finalize_task(diag, task_started)
             continue
 
@@ -11283,11 +11752,6 @@ async def run_detail_extraction(
             summary.detailPagesFailed += 1
 
         finalize_task(diag, task_started)
-        if request.detail_delay_ms and idx < len(selected_tasks) - 1:
-            try:
-                await asyncio.sleep(int(request.detail_delay_ms) / 1000)
-            except Exception:
-                pass
 
     if enrichment_active and pending_enrichment_inputs:
         enrichment_started = time.monotonic()
@@ -11483,6 +11947,15 @@ async def run_detail_extraction(
         for row in extracted_catalog_rows:
             row.fees = clean_catalog_fee_values(row.fees)
 
+    summary.requestPacing = {
+        "detail": detail_pacer.diagnostics(),
+        "enrichment": (
+            execution_stats.get("requestPacing", {})
+            if "execution_stats" in locals()
+            and isinstance(execution_stats, dict)
+            else {}
+        ),
+    }
     summary.detailTotalTaskElapsedMs = sum(task.taskElapsedMs for task in diagnostics)
     summary.detailTotalRenderElapsedMs = sum(task.renderElapsedMs for task in diagnostics)
     summary.detailTotalAccordionExpansionElapsedMs = sum(
@@ -16128,7 +16601,14 @@ async def crawl(
     )
     warnings: list[str] = []
     diagnostics = CrawlDiagnostics()
+    universal_job = create_universal_job(url_str, source_type="generic")
+    universal_job.start()
+    universal_job.set_phase("classification", "universal crawl request started")
     diagnostics.extractDetailsRequested = bool(request.extract_details)
+    diagnostics.jobId = universal_job.job_id
+    diagnostics.sourceType = universal_job.source_type
+    diagnostics.status = universal_job.status
+    diagnostics.phase = universal_job.phase
     diagnostics.candidateDiscoveryOnly = False
     diagnostics.searchApiReplayEnabled = bool(getattr(request, "replay_search_apis", True))
     diagnostics.requestMaxRuntimeMs = (
@@ -16293,11 +16773,136 @@ async def crawl(
             seed_url=url_str,
             warnings=warnings,
         )
+        seed_h1 = ""
+        seed_title = ""
+        seed_text_sample = ""
+        try:
+            seed_h1 = " ".join(
+                (await page.locator("h1").first.inner_text(timeout=1500)).split()
+            ).strip()
+        except Exception:
+            seed_h1 = ""
+        try:
+            seed_title = " ".join((await page.title()).split()).strip()
+        except Exception:
+            seed_title = ""
+        try:
+            seed_text_sample = (
+                await page.locator("body").inner_text(timeout=2500)
+            )[:4000]
+        except Exception:
+            seed_text_sample = ""
+        seed_page_classification = classify_universal_page_type(
+            url_str,
+            title=seed_title,
+            h1=seed_h1,
+            nearby_text=seed_text_sample,
+            current_page_role=root_page_type,
+        ).as_dict()
+        if (
+            root_page_type == "detail"
+            and seed_page_classification.get("pageType") != "programme_detail"
+        ):
+            seed_page_classification = {
+                **seed_page_classification,
+                "pageType": "programme_detail",
+                "confidence": max(
+                    80,
+                    int(seed_page_classification.get("confidence") or 0),
+                ),
+                "reason": (
+                    "rendered seed detector classified this page as detail"
+                ),
+                "signals": list(
+                    dict.fromkeys(
+                        list(seed_page_classification.get("signals") or [])
+                        + ["rendered-page detector"]
+                    )
+                ),
+            }
+        diagnostics.seedPageType = str(
+            seed_page_classification.get("pageType") or "unknown"
+        )
+        diagnostics.seedPageTypeReason = str(
+            seed_page_classification.get("reason") or ""
+        )
+        diagnostics.seedPageClassifierConfidence = int(
+            seed_page_classification.get("confidence") or 0
+        )
+        diagnostics.pageTypeClassifierSignals = list(
+            seed_page_classification.get("signals") or []
+        )
+        diagnostics.directDetailMode = (
+            diagnostics.seedPageType == "programme_detail"
+            and not is_probable_homepage_url(url_str)
+        )
+        diagnostics.listingRequired = not diagnostics.directDetailMode
+        universal_job.diagnostics["seedPageType"] = diagnostics.seedPageType
+        universal_job.diagnostics["seedPageTypeReason"] = (
+            diagnostics.seedPageTypeReason
+        )
+        universal_job.diagnostics["directDetailMode"] = (
+            diagnostics.directDetailMode
+        )
+        universal_job.set_phase(
+            "listing" if diagnostics.listingRequired else "detail",
+            "seed page classification complete",
+        )
 
         filtered_links, rejected_links, diagnostics = await collect_and_filter_programme_links(
             page=page,
             seed_url=url_str,
             max_pages=request.max_pages,
+        )
+        diagnostics.extractDetailsRequested = bool(request.extract_details)
+        diagnostics.jobId = universal_job.job_id
+        diagnostics.sourceType = universal_job.source_type
+        diagnostics.status = universal_job.status
+        diagnostics.phase = universal_job.phase
+        diagnostics.seedPageType = str(
+            seed_page_classification.get("pageType") or "unknown"
+        )
+        diagnostics.seedPageTypeReason = str(
+            seed_page_classification.get("reason") or ""
+        )
+        diagnostics.seedPageClassifierConfidence = int(
+            seed_page_classification.get("confidence") or 0
+        )
+        diagnostics.pageTypeClassifierSignals = list(
+            seed_page_classification.get("signals") or []
+        )
+        diagnostics.directDetailMode = (
+            diagnostics.seedPageType == "programme_detail"
+            and not is_probable_homepage_url(url_str)
+        )
+        diagnostics.listingRequired = not diagnostics.directDetailMode
+        diagnostics.requestMaxRuntimeMs = (
+            int(request.max_runtime_ms)
+            if request_field_was_explicitly_set(request, "max_runtime_ms")
+            else None
+        )
+        diagnostics.requestMaxDetailRuntimeMs = (
+            int(request.max_detail_runtime_ms)
+            if request_field_was_explicitly_set(
+                request,
+                "max_detail_runtime_ms",
+            )
+            else None
+        )
+        diagnostics.modelCallCapRequested = request.max_model_calls_per_request
+        diagnostics.modelCallCapApplied = None
+        diagnostics.enrichmentEnabled = bool(
+            ENABLE_DETAIL_ENRICHMENT and request.enrich_detail_fields
+        )
+        diagnostics.enrichmentSkipped = bool(
+            request.extract_details and not diagnostics.enrichmentEnabled
+        )
+        diagnostics.enrichmentSkippedReason = (
+            "temporarily_disabled_for_depth_one_stabilization"
+            if request.extract_details and not ENABLE_DETAIL_ENRICHMENT
+            else "request_disabled"
+            if request.extract_details and not request.enrich_detail_fields
+            else ""
         )
 
         search_forms, search_inputs, search_buttons = await collect_search_ui_diagnostics(page)
@@ -16373,6 +16978,27 @@ async def crawl(
         api_listing_metrics["listingStateCandidateCount"] = int(api_listing_metrics.get("listingStateCandidateCount", 0)) + len(seed_embedded_state_candidates)
         api_listing_metrics["elapsedMs"] = int(api_listing_metrics.get("elapsedMs", 0)) + int(time.time() * 1000 - seed_api_listing_start_ms)
 
+        if diagnostics.directDetailMode:
+            programme_candidates, direct_candidate_added = (
+                ensure_direct_detail_seed_candidate(
+                    programme_candidates,
+                    seed_url=url_str,
+                    page_title=seed_h1 or seed_title,
+                    page_type_reason=diagnostics.seedPageTypeReason,
+                    page_type_confidence=(
+                        diagnostics.seedPageClassifierConfidence
+                    ),
+                )
+            )
+            if direct_candidate_added:
+                candidate_stats["fromAnchors"] = int(
+                    candidate_stats.get("fromAnchors", 0)
+                ) + 1
+                warnings.append(
+                    "Seed URL was treated as a direct programme detail page; "
+                    "listing discovery is not required for this run."
+                )
+
         discovery_mode = classify_crawl_discovery_mode(
             root_page_type=root_page_type,
             filtered_links=filtered_links,
@@ -16417,6 +17043,8 @@ async def crawl(
             count_healthy_seed_programme_candidates(programme_candidates)
         )
         should_run_source_discovery = bool(request.discover_sources)
+        if diagnostics.directDetailMode:
+            should_run_source_discovery = False
 
         if (
             request.discover_sources
@@ -16697,6 +17325,32 @@ async def crawl(
         diagnostics.searchApiReplayRecordsScanned = int(search_api_replay_metrics.get("recordsScanned", 0))
         diagnostics.searchApiReplayRecordsRejected = int(search_api_replay_metrics.get("recordsRejected", 0))
         diagnostics.searchApiReplayMs = int(search_api_replay_metrics.get("elapsedMs", 0))
+        universal_job.set_phase(
+            "pagination"
+            if debug_next_source_candidates
+            else "detail"
+            if request.extract_details or diagnostics.directDetailMode
+            else "validation",
+            "candidate queues prepared",
+        )
+        populate_universal_job_queues(
+            universal_job,
+            seed_url=url_str,
+            seed_classification=seed_page_classification,
+            candidates=programme_candidates,
+            next_sources=debug_next_source_candidates,
+            support_sources=debug_support_source_candidates,
+        )
+        update_universal_diagnostics_from_job(diagnostics, universal_job)
+        diagnostics.listingCandidatesFound = len(programme_candidates)
+        diagnostics.finalCandidatesFound = diagnostics.finalCandidateCount
+        diagnostics.paginationDetected = len(debug_next_source_candidates)
+        diagnostics.paginationSkipped = (
+            len(debug_next_source_candidates)
+            if not request.discover_sources
+            else 0
+        )
+        diagnostics.enrichmentPagesQueued = len(debug_support_source_candidates)
 
         detail_summary = None
         detail_diagnostics: list[CrawlDetailExtractionDiagnostic] = []
@@ -16818,6 +17472,8 @@ async def crawl(
                     "Detail extraction requested, but no ready programme candidates were available."
                 )
 
+            universal_job.set_phase("detail", "starting detail extraction queue")
+            update_universal_diagnostics_from_job(diagnostics, universal_job)
             (
                 extracted_programmes,
                 extracted_catalog_rows,
@@ -16831,6 +17487,12 @@ async def crawl(
                 runtime=runtime,
                 base_programmes=extracted_programmes,
                 base_catalog_rows=extracted_catalog_rows,
+            )
+            universal_job.set_phase(
+                "enrichment"
+                if detail_summary.enrichmentPagesPlanned > 0
+                else "validation",
+                "detail extraction queue finished",
             )
 
             if detail_summary.detailPagesFailed > 0:
@@ -16993,6 +17655,7 @@ async def crawl(
             diagnostics.detailRetriesSucceeded = (
                 detail_summary.detailRetriesSucceeded
             )
+            diagnostics.requestPacing = detail_summary.requestPacing
             diagnostics.failedStage = detail_summary.failedStage
             diagnostics.failedTaskUrl = detail_summary.failedTaskUrl
             diagnostics.finalOutputSource = "depth_one_detail_merge"
@@ -17270,6 +17933,47 @@ async def crawl(
             diagnostics.baseRowsCreated = final_output_count
         if final_output_count > 0:
             diagnostics.rowPreservationStatus = "complete"
+        final_rows_for_mode = (
+            extracted_catalog_rows
+            if extraction_mode == "catalog"
+            else extracted_programmes
+        )
+        diagnostics.sourceProvenanceSummary = apply_universal_row_provenance(
+            final_rows_for_mode,
+            extraction_mode=extraction_mode,
+            seed_url=url_str,
+            candidates=programme_candidates,
+            detail_diagnostics=detail_diagnostics,
+            direct_detail_mode=diagnostics.directDetailMode,
+            page_type_source=diagnostics.seedPageType or root_page_type,
+        )
+        update_universal_completeness(
+            diagnostics,
+            rows=final_rows_for_mode,
+            extraction_mode=extraction_mode,
+            expected_rows=None,
+        )
+        universal_job.field_coverage = dict(diagnostics.fieldsCoverage or {})
+        universal_job.final_rows = [
+            _record_to_dict(row) for row in final_rows_for_mode[:100]
+        ]
+        universal_job.diagnostics["completionStatus"] = (
+            diagnostics.completionStatus
+        )
+        universal_job.diagnostics["completionReasons"] = list(
+            diagnostics.completionReasons
+        )
+        universal_job.diagnostics["sourceProvenanceSummary"] = dict(
+            diagnostics.sourceProvenanceSummary or {}
+        )
+        universal_job.complete(
+            "partial"
+            if diagnostics.completionStatus == "partial"
+            else "failed"
+            if diagnostics.completionStatus == "failed"
+            else "complete"
+        )
+        update_universal_diagnostics_from_job(diagnostics, universal_job)
         frontend_diagnostics = build_frontend_diagnostics(
             extract_details=bool(request.extract_details),
             candidates=programme_candidates,

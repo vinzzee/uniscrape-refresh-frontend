@@ -694,6 +694,47 @@ class CrawlSourceDiscoverySummary(BaseModel):
     secondWaveBestCandidateCount: int = 0
     totalAnalysedSourcePages: int = 0
 class CrawlDiagnostics(BaseModel):
+    jobId: str = ""
+    sourceType: str = "generic"
+    status: str = ""
+    phase: str = ""
+    phaseTransitions: List[dict] = Field(default_factory=list)
+    seedPageType: str = ""
+    seedPageTypeReason: str = ""
+    seedPageClassifierConfidence: int = 0
+    pageTypeClassifierSignals: List[str] = Field(default_factory=list)
+    directDetailMode: bool = False
+    listingRequired: bool = True
+    listingQueueLength: int = 0
+    paginationQueueLength: int = 0
+    detailQueueLength: int = 0
+    enrichmentQueueLength: int = 0
+    queueCounts: dict = Field(default_factory=dict)
+    listingCandidatesFound: int = 0
+    finalCandidatesFound: int = 0
+    paginationDetected: int = 0
+    paginationFollowed: int = 0
+    paginationSkipped: int = 0
+    detailPagesQueued: int = 0
+    detailPagesFetched: int = 0
+    enrichmentPagesQueued: int = 0
+    enrichmentPagesFetched: int = 0
+    rowRejectionReasons: dict = Field(default_factory=dict)
+    universalComplete: bool = False
+    partial: bool = False
+    completionStatus: str = "unknown"
+    completionReasons: List[str] = Field(default_factory=list)
+    expectedRows: Optional[int] = None
+    rowsOutput: int = 0
+    listingPagesFetched: int = 0
+    fieldsCoverage: dict = Field(default_factory=dict)
+    missingCriticalFields: List[str] = Field(default_factory=list)
+    stoppedByRuntimeBudget: bool = False
+    stoppedByCap: bool = False
+    blockedOrErrorPages: List[dict] = Field(default_factory=list)
+    requestPacing: dict = Field(default_factory=dict)
+    sourceProvenanceSummary: dict = Field(default_factory=dict)
+    universalJob: dict = Field(default_factory=dict)
     extractDetailsRequested: bool = False
     normalExtractionAttempted: bool = False
     normalExtractionSucceeded: bool = False
@@ -980,6 +1021,8 @@ class CrawlDetailExtractionDiagnostic(BaseModel):
     parsedResult: dict = Field(default_factory=dict)
     taskStartedAt: str = ""
     taskElapsedMs: int = 0
+    pacingDelayAppliedMs: int = 0
+    pacingRetryCount: int = 0
     renderElapsedMs: int = 0
     htmlCleanupElapsedMs: int = 0
     accordionExpansionElapsedMs: int = 0
@@ -1089,6 +1132,7 @@ class CrawlDetailExtractionSummary(BaseModel):
     detailTotalCompactionElapsedMs: int = 0
     detailTotalFieldEnrichmentElapsedMs: int = 0
     detailTotalFieldEnrichmentModelElapsedMs: int = 0
+    requestPacing: dict = Field(default_factory=dict)
     enrichmentEnabled: bool = False
     enrichmentSkipped: bool = False
     enrichmentSkippedReason: str = ""
@@ -1159,6 +1203,17 @@ class CrawlSearchApiReplayDiagnostic(BaseModel):
 
 
 class CrawlFrontendDiagnostics(BaseModel):
+    jobId: str = ""
+    sourceType: str = "generic"
+    seedPageType: str = ""
+    directDetailMode: bool = False
+    listingRequired: bool = True
+    queueCounts: dict = Field(default_factory=dict)
+    completionStatus: str = "unknown"
+    completionReasons: List[str] = Field(default_factory=list)
+    universalComplete: bool = False
+    requestPacing: dict = Field(default_factory=dict)
+    sourceProvenanceSummary: dict = Field(default_factory=dict)
     extractDetailsRequested: bool = False
     normalExtractionAttempted: bool = False
     normalExtractionSucceeded: bool = False
