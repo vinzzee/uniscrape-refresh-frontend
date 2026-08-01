@@ -906,6 +906,11 @@ class CrawlDiagnostics(BaseModel):
     programmeCandidatesFromSecondWave: int = 0
     nextSourceCandidatesAfterExpansion: int = 0
     totalSeedRenderTimeMs: int = 0
+    seedAcquisition: dict = Field(default_factory=dict)
+    paginationStates: List[dict] = Field(default_factory=list)
+    paginationSummary: dict = Field(default_factory=dict)
+    configuredPaginationPageLimit: Optional[int] = None
+    depth1DiagnosticLimitations: List[str] = Field(default_factory=list)
     fatalErrors: List[dict] = Field(default_factory=list)
     recoverableErrors: List[dict] = Field(default_factory=list)
     detailPageCrashCount: int = 0

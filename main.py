@@ -126,6 +126,10 @@ from processing.universal_jobs import (
     UniversalRequestPacer,
     create_universal_job,
 )
+from processing.depth1_diagnostics import (
+    classify_failure_reason,
+    summarize_pagination_states,
+)
 from processing.ucas import (
     build_ucas_crawl_response,
     build_ucas_extract_response,
@@ -4001,10 +4005,13 @@ async def auto_scroll(page, max_scrolls: int = 10, delay_ms: int = 500) -> None:
         pass
 
 
-async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = None) -> None:
+async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = None) -> dict:
     if warnings is None:
         warnings = []
     found_any = False
+    attempted = 0
+    succeeded = 0
+    last_error = ""
     for _ in range(max_clicks):
         clicked_this_round = False
         for text in LOAD_MORE_TEXTS:
@@ -4012,26 +4019,78 @@ async def click_load_more_buttons(page, max_clicks: int = 5, warnings: list = No
                 locator = page.get_by_role("button", name=text, exact=False)
                 if await locator.first.is_visible(timeout=800):
                     found_any = True
+                    attempted += 1
                     await locator.first.click(timeout=2000)
                     await asyncio.sleep(POST_CLICK_WAIT_MS / 1000)
+                    succeeded += 1
                     clicked_this_round = True
                     break
-            except Exception:
-                pass
+            except Exception as exc:
+                last_error = str(exc)[:160]
             try:
                 locator = page.get_by_role("link", name=text, exact=False)
                 if await locator.first.is_visible(timeout=800):
                     found_any = True
+                    attempted += 1
                     await locator.first.click(timeout=2000)
                     await asyncio.sleep(POST_CLICK_WAIT_MS / 1000)
+                    succeeded += 1
                     clicked_this_round = True
                     break
-            except Exception:
-                pass
+            except Exception as exc:
+                last_error = str(exc)[:160]
         if not clicked_this_round:
             break
     # No warning if no load-more button exists. That is normal for many pages.
     # If a button exists and every click fails, the page interaction simply continues.
+    return {
+        "detected": bool(found_any),
+        "attempted": int(attempted),
+        "succeeded": int(succeeded),
+        "failureReason": last_error if found_any and attempted > succeeded else "",
+    }
+
+
+async def collect_current_programme_url_set(page, seed_url: str) -> set[str]:
+    """
+    Count likely programme URLs in the current rendered listing state.
+
+    This is diagnostics-only and deliberately reuses the existing scorer instead
+    of changing discovery behavior.
+    """
+    try:
+        raw_links = await page.eval_on_selector_all(
+            "a",
+            """
+            els => els.map(a => ({
+                text:  (a.innerText || a.textContent || a.title || a.getAttribute('aria-label') || '').trim().slice(0, 250),
+                href:  a.href || ''
+            })).filter(x => x.href && x.href.startsWith('http'))
+            """,
+        )
+    except Exception:
+        return set()
+
+    base_domain = urlparse(seed_url).netloc.replace("www.", "")
+    urls: set[str] = set()
+    for raw in raw_links or []:
+        href = str(raw.get("href") or "").strip()
+        text = str(raw.get("text") or "").strip()
+        if not href:
+            continue
+        try:
+            score, reject_reason = score_programme_link(
+                text=text,
+                href=href,
+                base_domain=base_domain,
+                parent_context_programme_bearing=True,
+            )
+        except Exception:
+            continue
+        if reject_reason or score < CRAWL_LINK_SCORE_THRESHOLD:
+            continue
+        urls.add(normalise_crawl_url(href))
+    return urls
 
 async def expand_details_and_tabs(
     page,
@@ -5194,6 +5253,15 @@ async def collect_and_filter_programme_links(
 
         if normalised in seen_normalised:
             diagnostics.linksSkippedDuplicate += 1
+            rejected.append(
+                {
+                    "text": text,
+                    "href": href,
+                    "score": 0,
+                    "reason": "duplicate_url",
+                    "duplicateOfUrl": normalised,
+                }
+            )
             continue
 
         seen_normalised.add(normalised)
@@ -16651,6 +16719,32 @@ async def crawl(
     api_listing_metrics: dict = {}
     debug_search_api_replay: list[CrawlSearchApiReplayDiagnostic] = []
     search_api_replay_metrics: dict = {}
+    diagnostics.configuredPaginationPageLimit = MAX_PAGINATION_PAGES
+    diagnostics.seedAcquisition = {
+        "acquisition_strategy": "playwright",
+        "request_started_at": response_started_at.isoformat(),
+        "request_finished_at": None,
+        "duration_ms": 0,
+        "http_status": None,
+        "initial_url": url_str,
+        "final_url": None,
+        "redirect_count": 0,
+        "response_content_type": "",
+        "response_byte_or_character_count": 0,
+        "rendered_dom_character_count": 0,
+        "page_title": "",
+        "programme_like_content_detected": False,
+        "captured_api_response_count": 0,
+        "timeout_indicator": False,
+        "block_indicator": False,
+        "captcha_indicator": False,
+        "empty_page_indicator": False,
+        "retry_count": 0,
+        "terminal_outcome": "started",
+        "evidence_snippets": [],
+    }
+    diagnostics.paginationStates = []
+    diagnostics.paginationSummary = {}
 
     context = None
     page = None
@@ -16702,12 +16796,59 @@ async def crawl(
             lambda route: route.abort(),
         )
 
-        await page.goto(
-            url_str,
-            timeout=NAVIGATION_TIMEOUT_MS,
-            wait_until="domcontentloaded",
-        )
+        seed_navigation_started = time.monotonic()
+        seed_response = None
+        try:
+            seed_response = await page.goto(
+                url_str,
+                timeout=NAVIGATION_TIMEOUT_MS,
+                wait_until="domcontentloaded",
+            )
+        except Exception as exc:
+            diagnostics.seedAcquisition.update({
+                "request_finished_at": datetime.now(timezone.utc).isoformat(),
+                "duration_ms": int((time.monotonic() - seed_navigation_started) * 1000),
+                "terminal_outcome": classify_failure_reason(
+                    stage="seed_acquisition",
+                    error=exc,
+                ),
+                "error": str(exc)[:500],
+                "timeout_indicator": bool(
+                    re.search(r"\btimeout|timed out\b", str(exc), re.IGNORECASE)
+                ),
+            })
+            raise
         canonical_seed_url = page.url or url_str
+        seed_redirect_count = 0
+        if seed_response is not None:
+            try:
+                request_cursor = seed_response.request
+                while request_cursor and request_cursor.redirected_from:
+                    seed_redirect_count += 1
+                    request_cursor = request_cursor.redirected_from
+            except Exception:
+                seed_redirect_count = 0
+            try:
+                diagnostics.seedAcquisition["http_status"] = seed_response.status
+            except Exception:
+                diagnostics.seedAcquisition["http_status"] = None
+            try:
+                headers = seed_response.headers or {}
+                diagnostics.seedAcquisition["response_content_type"] = (
+                    headers.get("content-type", "") or ""
+                )
+                content_length = headers.get("content-length")
+                if content_length:
+                    diagnostics.seedAcquisition["response_byte_or_character_count"] = int(content_length)
+            except Exception:
+                pass
+        diagnostics.seedAcquisition.update({
+            "request_finished_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": int((time.monotonic() - seed_navigation_started) * 1000),
+            "final_url": canonical_seed_url,
+            "redirect_count": seed_redirect_count,
+            "terminal_outcome": "partial_success",
+        })
 
         try:
             await page.wait_for_load_state(
@@ -16724,24 +16865,132 @@ async def crawl(
             warnings.append(f"Cookie dismissal skipped/failed: {str(e)[:100]}")
 
         try:
+            initial_programme_urls = await collect_current_programme_url_set(
+                page,
+                url_str,
+            )
+        except Exception:
+            initial_programme_urls = set()
+        diagnostics.paginationStates.append({
+            "state_index": len(diagnostics.paginationStates),
+            "url": page.url or canonical_seed_url or url_str,
+            "action_type": "initial",
+            "action_target": None,
+            "action_succeeded": True,
+            "programme_urls_before": 0,
+            "programme_urls_after": len(initial_programme_urls),
+            "new_unique_urls": len(initial_programme_urls),
+            "duration_ms": 0,
+            "failure_reason": None,
+        })
+        programme_urls_seen_for_pagination = set(initial_programme_urls)
+
+        scroll_before_urls = set(programme_urls_seen_for_pagination)
+        scroll_started = time.monotonic()
+        try:
             await auto_scroll(
                 page,
                 max_scrolls=10,
                 delay_ms=POST_SCROLL_WAIT_MS,
             )
+            scroll_after_urls = await collect_current_programme_url_set(
+                page,
+                url_str,
+            )
+            diagnostics.paginationStates.append({
+                "state_index": len(diagnostics.paginationStates),
+                "url": page.url or canonical_seed_url or url_str,
+                "action_type": "scroll",
+                "action_target": "auto_scroll listing page",
+                "action_succeeded": True,
+                "programme_urls_before": len(scroll_before_urls),
+                "programme_urls_after": len(scroll_after_urls),
+                "new_unique_urls": len(scroll_after_urls - programme_urls_seen_for_pagination),
+                "duration_ms": int((time.monotonic() - scroll_started) * 1000),
+                "failure_reason": None,
+            })
+            programme_urls_seen_for_pagination.update(scroll_after_urls)
         except Exception as e:
             warnings.append(f"Auto-scroll skipped/failed: {str(e)[:100]}")
+            diagnostics.paginationStates.append({
+                "state_index": len(diagnostics.paginationStates),
+                "url": page.url or canonical_seed_url or url_str,
+                "action_type": "scroll",
+                "action_target": "auto_scroll listing page",
+                "action_succeeded": False,
+                "programme_urls_before": len(scroll_before_urls),
+                "programme_urls_after": len(scroll_before_urls),
+                "new_unique_urls": 0,
+                "duration_ms": int((time.monotonic() - scroll_started) * 1000),
+                "failure_reason": "unexpected_error",
+            })
 
+        load_more_before_urls = set(programme_urls_seen_for_pagination)
+        load_more_started = time.monotonic()
         try:
-            await click_load_more_buttons(
+            load_more_result = await click_load_more_buttons(
                 page,
                 max_clicks=5,
                 warnings=warnings,
             )
+            load_more_after_urls = await collect_current_programme_url_set(
+                page,
+                url_str,
+            )
+            load_more_failure = None
+            if load_more_result.get("detected") and not load_more_result.get("succeeded"):
+                load_more_failure = "pagination_action_failed"
+            diagnostics.paginationStates.append({
+                "state_index": len(diagnostics.paginationStates),
+                "url": page.url or canonical_seed_url or url_str,
+                "action_type": "load_more",
+                "action_target": (
+                    f"{load_more_result.get('attempted', 0)} load-more click(s)"
+                    if load_more_result.get("detected")
+                    else "no load-more control detected"
+                ),
+                "action_succeeded": bool(
+                    not load_more_result.get("detected")
+                    or load_more_result.get("succeeded")
+                ),
+                "programme_urls_before": len(load_more_before_urls),
+                "programme_urls_after": len(load_more_after_urls),
+                "new_unique_urls": len(load_more_after_urls - programme_urls_seen_for_pagination),
+                "duration_ms": int((time.monotonic() - load_more_started) * 1000),
+                "failure_reason": load_more_failure,
+                "controls_detected": bool(load_more_result.get("detected")),
+                "actions_attempted": int(load_more_result.get("attempted", 0)),
+                "actions_succeeded": int(load_more_result.get("succeeded", 0)),
+            })
+            programme_urls_seen_for_pagination.update(load_more_after_urls)
         except NameError:
             warnings.append("click_load_more_buttons helper not found; skipped.")
+            diagnostics.paginationStates.append({
+                "state_index": len(diagnostics.paginationStates),
+                "url": page.url or canonical_seed_url or url_str,
+                "action_type": "load_more",
+                "action_target": "helper unavailable",
+                "action_succeeded": False,
+                "programme_urls_before": len(load_more_before_urls),
+                "programme_urls_after": len(load_more_before_urls),
+                "new_unique_urls": 0,
+                "duration_ms": int((time.monotonic() - load_more_started) * 1000),
+                "failure_reason": "unexpected_error",
+            })
         except Exception as e:
             warnings.append(f"Load-more clicking skipped/failed: {str(e)[:100]}")
+            diagnostics.paginationStates.append({
+                "state_index": len(diagnostics.paginationStates),
+                "url": page.url or canonical_seed_url or url_str,
+                "action_type": "load_more",
+                "action_target": "load-more controls",
+                "action_succeeded": False,
+                "programme_urls_before": len(load_more_before_urls),
+                "programme_urls_after": len(load_more_before_urls),
+                "new_unique_urls": 0,
+                "duration_ms": int((time.monotonic() - load_more_started) * 1000),
+                "failure_reason": "pagination_action_failed",
+            })
 
         try:
             try:
@@ -16791,6 +17040,53 @@ async def crawl(
             )[:4000]
         except Exception:
             seed_text_sample = ""
+        try:
+            rendered_dom = await page.content()
+        except Exception:
+            rendered_dom = ""
+        seed_content_blob = f"{seed_title}\n{seed_h1}\n{seed_text_sample}".lower()
+        captcha_indicator = bool(
+            re.search(r"\b(captcha|recaptcha|hcaptcha)\b", seed_content_blob)
+        )
+        block_indicator = bool(
+            re.search(
+                r"\b(access denied|blocked|cloudflare|security challenge|"
+                r"too many requests|verify you are human)\b",
+                seed_content_blob,
+            )
+        )
+        empty_indicator = bool(
+            len((rendered_dom or "").strip()) < 200
+            and len((seed_text_sample or "").strip()) < 80
+        )
+        if not diagnostics.seedAcquisition.get("response_byte_or_character_count"):
+            diagnostics.seedAcquisition["response_byte_or_character_count"] = len(
+                rendered_dom or ""
+            )
+        diagnostics.seedAcquisition.update({
+            "rendered_dom_character_count": len(rendered_dom or ""),
+            "page_title": seed_title,
+            "captcha_indicator": captcha_indicator,
+            "block_indicator": block_indicator,
+            "empty_page_indicator": empty_indicator,
+            "terminal_outcome": (
+                "captcha_detected"
+                if captcha_indicator
+                else "blocked_or_challenged"
+                if block_indicator
+                else "empty_rendered_dom"
+                if empty_indicator
+                else "success"
+            ),
+            "evidence_snippets": [
+                snippet
+                for snippet in [
+                    seed_h1[:250],
+                    seed_text_sample[:500],
+                ]
+                if snippet
+            ],
+        })
         seed_page_classification = classify_universal_page_type(
             url_str,
             title=seed_title,
@@ -17029,6 +17325,22 @@ async def crawl(
         diagnostics.programmeCandidatesFromTextBlocks = candidate_stats.get("fromTextBlocks", 0)
         diagnostics.programmeCandidatesDeduped = candidate_stats.get("dedupedRemoved", 0)
         diagnostics.totalSeedRenderTimeMs = int(time.time() * 1000 - start_ms)
+        diagnostics.seedAcquisition.update({
+            "captured_api_response_count": len(captured_seed_responses),
+            "programme_like_content_detected": bool(
+                programme_candidates
+                or filtered_links
+                or api_diagnostics
+                or programme_text_blocks
+                or diagnostics.seedPageType == "programme_detail"
+            ),
+            "terminal_outcome": (
+                diagnostics.seedAcquisition.get("terminal_outcome")
+                if diagnostics.seedAcquisition.get("terminal_outcome")
+                in {"captcha_detected", "blocked_or_challenged", "empty_rendered_dom"}
+                else "success"
+            ),
+        })
 
         debug_source_discovery = None
         debug_source_page_candidates: list[CrawlSourcePageCandidate] = []
@@ -17348,6 +17660,12 @@ async def crawl(
             len(debug_next_source_candidates)
             if not request.discover_sources
             else 0
+        )
+        diagnostics.paginationSummary = summarize_pagination_states(
+            diagnostics.paginationStates,
+            configured_page_limit=MAX_PAGINATION_PAGES,
+            detected_count=diagnostics.paginationDetected,
+            discovered_count=len(programme_candidates),
         )
         diagnostics.enrichmentPagesQueued = len(debug_support_source_candidates)
 
